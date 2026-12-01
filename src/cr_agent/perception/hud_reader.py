@@ -171,6 +171,98 @@ def _crown_pink(hue, saturation, value):
     return ((hue <= 20.0) | (hue >= 330.0)) & (saturation >= 0.31) & (value >= 0.31)
 
 
+_WIN_WORDS = ("獲勝者", "勝利", "獲勝")
+_LOSS_WORDS = ("失敗", "戰敗")
+_OUTCOME_TEMPLATES: list[tuple[str, object]] | None = None
+
+
+def _outcome_font():
+    from pathlib import Path
+
+    for name in ("msjh.ttc", "msyh.ttc", "mingliu.ttc", "msjhbd.ttc"):
+        path = Path("C:/Windows/Fonts") / name
+        if path.is_file():
+            return path
+    return None
+
+
+def _outcome_templates() -> list[tuple[str, object]]:
+    global _OUTCOME_TEMPLATES
+    if _OUTCOME_TEMPLATES is not None:
+        return _OUTCOME_TEMPLATES
+    loaded: list[tuple[str, object]] = []
+    font_path = _outcome_font()
+    if font_path is not None:
+        import numpy as np
+        from PIL import Image, ImageDraw, ImageFont
+
+        for kind, words in (("win", _WIN_WORDS), ("loss", _LOSS_WORDS)):
+            for word in words:
+                for size in (40, 52, 64):
+                    font = ImageFont.truetype(str(font_path), size)
+                    probe = ImageDraw.Draw(Image.new("L", (4, 4)))
+                    box = probe.textbbox((0, 0), word, font=font)
+                    width = max(8, box[2] - box[0] + 8)
+                    height = max(8, box[3] - box[1] + 8)
+                    plate = Image.new("L", (width, height), 0)
+                    ImageDraw.Draw(plate).text((4 - box[0], 4 - box[1]), word, fill=255, font=font)
+                    glyph = np.asarray(plate)
+                    loaded.append((kind, glyph[::2, ::2]))
+    _OUTCOME_TEMPLATES = loaded
+    return loaded
+
+
+def _bright_text(image):
+    import numpy as np
+
+    rgb = np.asarray(image)
+    if rgb.ndim != 3 or rgb.shape[2] < 3:
+        return None
+    peak = rgb.max(axis=2)
+    span = peak.astype(np.int16) - rgb.min(axis=2).astype(np.int16)
+    return np.where((peak >= 160) & (span <= 80), np.uint8(255), np.uint8(0))
+
+
+def read_match_outcome(frame_720x1280) -> str | None:
+    """結果畫面的勝負字在哪一半。
+
+    上半是對方、下半是我方。上半出現勝利字樣（獲勝者、勝利、獲勝）代表我方輸；
+    下半出現失敗字樣也是我方輸。讀不到字就回 None。
+    """
+
+    image = _frame_image(frame_720x1280)
+    templates = _outcome_templates()
+    if image is None or not templates:
+        return None
+    import cv2
+
+    mask = _bright_text(image)
+    if mask is None:
+        return None
+    mask = mask[::2, ::2]
+    halves = (("top", mask[20:310, 30:330]), ("bottom", mask[330:620, 30:330]))
+    best_score = 0.0
+    best_kind = None
+    best_half = None
+    for half, plate in halves:
+        for kind, templ in templates:
+            if templ.shape[0] >= plate.shape[0] or templ.shape[1] >= plate.shape[1]:
+                continue
+            scores = cv2.matchTemplate(plate, templ, cv2.TM_CCOEFF_NORMED)
+            score = float(scores.max())
+            if score != score:
+                continue
+            if score > best_score:
+                best_score = score
+                best_kind = kind
+                best_half = half
+    if best_kind is None or best_score < 0.36:
+        return None
+    if best_half == "bottom":
+        return "victory" if best_kind == "win" else "defeat"
+    return "defeat" if best_kind == "win" else "victory"
+
+
 def is_settlement_screen(frame_720x1280) -> bool:
     """三冠結算。手牌托盤消失，場中或右側出現一排皇冠。
 
@@ -197,11 +289,17 @@ def detect_screen_state(frame_720x1280) -> str:
     image = _frame_image(frame_720x1280)
     if image is None:
         return "non_battle"
-    if is_settlement_screen(image):
-        return "non_battle"
+    settlement = is_settlement_screen(image)
     bar = _fraction(crop(image, ELIXIR_BAR_ROI), _slot_pixel)
     icon = _fraction(crop(image, ELIXIR_ICON_ROI), is_elixir_pink)
-    if bar >= 0.72 and icon >= 0.28:
+    battle = bar >= 0.72 and icon >= 0.28
+    if settlement or not battle:
+        outcome = read_match_outcome(image)
+        if outcome in ("victory", "defeat"):
+            return outcome
+    if settlement:
+        return "non_battle"
+    if battle:
         return "battle"
     return "non_battle"
 

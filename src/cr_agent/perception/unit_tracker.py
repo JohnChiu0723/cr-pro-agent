@@ -1,4 +1,8 @@
-"""單位從畫面消失後最多再留 1 幀。只留上一幀 hp_ratio > 0.25 的單位，不套用出牌規則。"""
+"""單位從畫面消失後最多再留 max_hold_frames 幀。
+
+血量已經低於 0.25 的不留。讀不到血量的漏幀仍留，避免偵測閃一下就把同一隻拆成新軌。
+同一條軌的 side 黏住：對上了就沿用，不因單幀類別前綴翻轉。只有新軌才重定 side。
+"""
 
 from __future__ import annotations
 
@@ -46,7 +50,7 @@ class UnitTracker:
     def __init__(
         self,
         *,
-        max_hold_frames: int = 1,
+        max_hold_frames: int = 8,
         hp_keep: float = 0.25,
         match_radius: float = 1.75,
         iou_min: float = 0.15,
@@ -71,6 +75,7 @@ class UnitTracker:
         self,
         units: list[UnitState],
         boxes: list[tuple[float, float, float, float]] | None = None,
+        side_of_new=None,
     ) -> list[UnitState]:
         incoming = [
             (
@@ -82,13 +87,15 @@ class UnitTracker:
         pairs: list[tuple[float, int, int]] = []
         for track_index, track in enumerate(self._tracks):
             for unit_index, (unit, box) in enumerate(incoming):
-                if track.unit.name != unit.name or track.unit.side != unit.side:
+                if track.unit.name != unit.name:
                     continue
                 distance = ((track.unit.x - unit.x) ** 2 + (track.unit.y - unit.y) ** 2) ** 0.5
                 overlap = _iou(track.box, box)
                 if distance > self.match_radius and overlap < self.iou_min:
                     continue
-                pairs.append((distance - overlap, track_index, unit_index))
+                # 同一邊優先黏住。類別前綴翻轉時，距離夠近仍算同一隻。
+                side_penalty = 0.0 if track.unit.side == unit.side else 0.35
+                pairs.append((distance - overlap + side_penalty, track_index, unit_index))
         pairs.sort()
         used_tracks: set[int] = set()
         used_units: set[int] = set()
@@ -103,7 +110,8 @@ class UnitTracker:
         for track_index, track in enumerate(self._tracks):
             if track_index in matched:
                 unit, box = incoming[matched[track_index]]
-                output.append(_Track(self._carry_id(unit, track.unit.track_id), box, 0, 1.0))
+                kept = unit if unit.side == track.unit.side else replace(unit, side=track.unit.side)
+                output.append(_Track(self._carry_id(kept, track.unit.track_id), box, 0, 1.0))
                 continue
             if not _holdable(track.unit, self.hp_keep):
                 continue
@@ -115,6 +123,17 @@ class UnitTracker:
         for unit_index, (unit, box) in enumerate(incoming):
             if unit_index in used_units:
                 continue
+            if side_of_new is not None:
+                resolved = side_of_new(unit)
+                track_id = None
+                if isinstance(resolved, tuple):
+                    side, track_id = resolved
+                else:
+                    side = resolved
+                if side in ("ally", "enemy") and side != unit.side:
+                    unit = replace(unit, side=side)
+                if track_id is not None:
+                    unit = replace(unit, track_id=int(track_id))
             output.append(_Track(self._carry_id(unit, unit.track_id), box, 0, 1.0))
         self._tracks = output
         self.confidences = [item.confidence for item in output]
@@ -126,12 +145,15 @@ class UnitTracker:
         if track_id is None:
             track_id = self._next_id
             self._next_id += 1
+        elif int(track_id) >= self._next_id:
+            self._next_id = int(track_id) + 1
         if unit.track_id == track_id:
             return unit
         return replace(unit, track_id=track_id)
 
 
 def _holdable(unit: UnitState, hp_keep: float) -> bool:
-    if unit.hp_ratio is None or float(unit.hp_ratio) <= hp_keep:
+    if unit.hp_ratio is not None and float(unit.hp_ratio) <= hp_keep:
         return False
-    return 0.0 <= float(unit.x) <= BOARD_W and 0.0 <= float(unit.y) <= BOARD_H
+    # 線性校正會把畫面右緣放到 18 外面一點。還在場上的單位要留得住軌。
+    return -2.0 <= float(unit.x) <= BOARD_W + 2.0 and -2.0 <= float(unit.y) <= BOARD_H + 2.0

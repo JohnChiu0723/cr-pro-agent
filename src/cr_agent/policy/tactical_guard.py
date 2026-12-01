@@ -88,7 +88,8 @@ class TacticalGuard:
             return lethal
         action = self.inner.choose(state)
         if self.bypass_geometry_snap:
-            return action
+            # 風箏點、建築點的貼近吸點仍交給模型。沉進國王塔的落點遊戲不收，純模型也拉回塔前。
+            return self._clear_of_king(state, action)
         if action.kind != "play" or action.target_x is None or action.target_y is None:
             return action
         snapped = self._snap(state, action)

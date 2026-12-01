@@ -83,14 +83,31 @@ def write_sidecar(path: Path, record: dict) -> None:
     path.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
 
 
-def save_overlay_and_raw(overlay_dir: Path, frame_name: str, canvas, raw_rgb) -> tuple[Path, Path]:
-    """overlay 存帶字的 debug 圖。同層 raw/ 存這一幀沒畫上去的原圖。"""
+# 對戰迴圈大約 16fps。raw 只留每秒 2 張，避免一場灌出上萬張原圖。
+RAW_SAVE_INTERVAL_S = 0.5
+
+
+def should_save_raw(now: float, last_saved_at: float, *, interval_s: float = RAW_SAVE_INTERVAL_S) -> bool:
+    return last_saved_at <= 0.0 or (now - last_saved_at) >= interval_s
+
+
+def save_overlay_and_raw(
+    overlay_dir: Path,
+    frame_name: str,
+    canvas,
+    raw_rgb,
+    *,
+    save_raw: bool = True,
+) -> tuple[Path, Path | None]:
+    """overlay 存帶字的 debug 圖。save_raw 為真時，同層 raw/ 才存沒畫上去的原圖。"""
     import cv2
 
     overlay_dir = Path(overlay_dir)
     overlay_dir.mkdir(parents=True, exist_ok=True)
     overlay_path = overlay_dir / frame_name
     cv2.imwrite(str(overlay_path), canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+    if not save_raw:
+        return overlay_path, None
     raw_dir = overlay_dir.parent / "raw"
     raw_dir.mkdir(parents=True, exist_ok=True)
     raw_path = raw_dir / frame_name
@@ -380,6 +397,7 @@ class LiveMeter:
         self.matches_done = 0
         self.finished = False
         self._in_battle = False
+        self._end_screen = None
         self._frame = 0
         self._prev_names: tuple | None = None
         self._prev_next: str | None = None
@@ -400,6 +418,7 @@ class LiveMeter:
     def observe(self, state, action) -> None:
         self._frame += 1
         if state.screen != "battle":
+            self._end_screen = state.screen
             if self._in_battle:
                 self._close_match()
             self._in_battle = False
@@ -414,6 +433,7 @@ class LiveMeter:
             self._play(state, action)
 
     def _begin_match(self) -> None:
+        self._end_screen = None
         self._prev_names = None
         self._prev_next = None
         self._stable = 0
@@ -575,7 +595,8 @@ class LiveMeter:
             f"第 {self.matches_done} 局 "
             f"合法出牌 {summary['legal_plays']}/{summary['plays']} "
             f"牌序漂移 {summary['cycle_drifts']} "
-            f"落點誤差 {summary['placement_error_tiles']}",
+            f"落點誤差 {summary['placement_error_tiles']} "
+            f"結果 {summary['outcome'] or '未讀到'}",
             flush=True,
         )
         if self.max_matches and self.matches_done >= self.max_matches:
@@ -600,6 +621,7 @@ class LiveMeter:
             "placement_samples": len(errors),
             "placement_misses": misses,
             "placement_error_tiles": None if mean_error is None else round(mean_error, 3),
+            "outcome": self._end_screen if self._end_screen in ("victory", "defeat") else None,
         }
 
 
@@ -662,6 +684,7 @@ def run(args) -> int:
         )
     mode_label = "LIVE" if live else "DRY-RUN"
     overlay_index = 0
+    last_raw_at = 0.0
     try:
         source.open()
         while True:
@@ -723,7 +746,10 @@ def run(args) -> int:
             if overlay_dir is not None and canvas is not None and result is not None and result.state.screen == "battle":
                 overlay_index += 1
                 frame_name = f"f{overlay_index:06d}.jpg"
-                save_overlay_and_raw(overlay_dir, frame_name, canvas, frame.image)
+                save_raw = should_save_raw(now, last_raw_at)
+                save_overlay_and_raw(overlay_dir, frame_name, canvas, frame.image, save_raw=save_raw)
+                if save_raw:
+                    last_raw_at = now
                 record = prediction_record(result.state)
                 record["frame"] = frame_name
                 write_sidecar(sidecar_path(overlay_dir, frame_name), record)

@@ -37,6 +37,9 @@ LIVE_IMGSZ = 640
 # 720×1280 上，y <= 65 是頂部標題列，y >= 1015 是手牌與聖水。
 BATTLEFIELD_TOP_MAX_Y = 65
 BATTLEFIELD_BOTTOM_MIN_Y = 1015
+# 純競技場。左右是 arena_roi，上緣在獎盃數字下面，下緣在手牌藍托盤前面。
+# 偵測完再把框映回整張 720×1280，後面的競技場座標不用改。
+ARENA_CROP_XYXY = (58, 100, 662, 1032)
 # 塔的位置與血量由 hp_reader 固定座標追蹤，YOLO 不再把它們當場上單位。
 DEFENSE_TOWER_NAMES = frozenset(
     {
@@ -342,6 +345,50 @@ class YOLODetector(Detector):
         self.detect(blank)
         self.detect(blank)
 
+    def _rgb_to_bgr(self, array):
+        import cv2
+        import numpy as np
+
+        if array.ndim == 2:
+            rgb = np.stack([array, array, array], axis=-1)
+        else:
+            rgb = array[:, :, :3]
+        if rgb.dtype != np.uint8:
+            rgb = np.clip(rgb, 0, 255).astype(np.uint8)
+        return cv2.cvtColor(np.ascontiguousarray(rgb), cv2.COLOR_RGB2BGR)
+
+    def _arena_view(self, bgr):
+        """720×1280 才裁純競技場。比較小的圖維持原樣，給測試和暖機以外的呼叫。"""
+        import numpy as np
+
+        height, width = bgr.shape[:2]
+        x0, y0, x1, y1 = ARENA_CROP_XYXY
+        if height < y1 or width < x1:
+            return bgr, None
+        return np.ascontiguousarray(bgr[y0:y1, x0:x1]), (x0, y0, x1 - x0, y1 - y0)
+
+    def _remap_to_frame(self, det, origin, full_w: int, full_h: int):
+        if origin is None:
+            return det
+        x0, y0, crop_w, crop_h = origin
+        left, top, width, height = det.bbox
+        return Detection(
+            name=det.name,
+            category=det.category,
+            side=det.side,
+            confidence=det.confidence,
+            foot_x_norm=(x0 + det.foot_x_norm * crop_w) / full_w,
+            foot_y_norm=(y0 + det.foot_y_norm * crop_h) / full_h,
+            bbox=(
+                (x0 + left * crop_w) / full_w,
+                (y0 + top * crop_h) / full_h,
+                width * crop_w / full_w,
+                height * crop_h / full_h,
+            ),
+            air=det.air,
+            evolved=det.evolved,
+        )
+
     def _bgr_for_model(self, array):
         import cv2
         import numpy as np
@@ -487,23 +534,26 @@ class YOLODetector(Detector):
         array = np.asarray(image)
         if array.size == 0 or array.ndim < 2:
             return []
-        bgr = self._bgr_for_model(array)
+        bgr = self._rgb_to_bgr(array)
+        view, origin = self._arena_view(bgr)
         predictor = getattr(self._model, "predictor", None)
         if self._predictor_ready(predictor):
             try:
-                results = self._reuse_predict(predictor, bgr)
+                results = self._reuse_predict(predictor, view)
             except Exception as exc:
                 self._reuse_error = exc
-                results = self._call_predict(bgr)
+                results = self._call_predict(view)
         else:
-            results = self._call_predict(bgr)
+            results = self._call_predict(view)
         if not results:
             return []
         result = results[0]
         names = getattr(self._model, "names", None) or getattr(result, "names", None)
         specs = specs_from_names(names) if names else list(self.classes)
         rows = self._rows_from_boxes(getattr(result, "boxes", None))
-        return suppress_overlaps(decode_yolo(rows, specs, threshold=self.threshold))
+        found = suppress_overlaps(decode_yolo(rows, specs, threshold=self.threshold))
+        full_h, full_w = bgr.shape[:2]
+        return [self._remap_to_frame(det, origin, full_w, full_h) for det in found]
 
 
 class TensorRTDetector(YOLODetector):

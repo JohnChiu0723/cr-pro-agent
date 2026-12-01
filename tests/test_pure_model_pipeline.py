@@ -142,6 +142,74 @@ class PureModelTests(unittest.TestCase):
         self.assertEqual((kept.action.target_x, kept.action.target_y), (5.6, 8.1))
         self.assertTrue(killed.action.reason.startswith("lethal:"))
 
+    def test_a_rejected_bottom_tile_is_not_played_six_times(self):
+        class Repeat:
+            def __init__(self) -> None:
+                self.n = 0
+
+            def choose(self, state):
+                del state
+                self.n += 1
+                return play_action(3, 9.5 if self.n % 2 else 8.5, 0.5, reason="firstlight")
+
+        catalog = Catalog(
+            {
+                "giant": CardStats("giant", 5, "troop"),
+                "fireball": CardStats("fireball", 4, "spell"),
+            }
+        )
+        hand = (
+            CardSlot(0, "fireball", 4, True),
+            CardSlot(1, "mini_pekka", 4, True),
+            CardSlot(2, "arrows", 3, True),
+            CardSlot(3, "giant", 5, True),
+        )
+        engine = Engine(
+            BeliefEngine({"giant": 5}),
+            Repeat(),
+            catalog,
+            detector=object(),
+            bc_weights=None,
+            pure_model=True,
+        )
+        sent = []
+        for stamp in (0.02, 1.22, 1.9, 3.22, 4.03, 5.22):
+            result = engine.tick_observation(Observation(stamp, 9.6, hand, screen="battle"))
+            if result.action.kind == "play":
+                sent.append((stamp, result.action.target_y))
+        self.assertEqual([item[1] for item in sent], [4.5])
+        spell = Engine(
+            BeliefEngine({"fireball": 4}),
+            Repeat(),
+            catalog,
+            detector=object(),
+            bc_weights=None,
+            pure_model=True,
+        )
+        spell.policy.choose = lambda state: play_action(0, 9.0, 2.0, reason="spell")
+        kept = spell.tick_observation(Observation(0.2, 6.0, hand, screen="battle"))
+        self.assertEqual((kept.action.target_x, kept.action.target_y), (9.0, 2.0))
+        landed = Engine(
+            BeliefEngine({"giant": 5}),
+            Repeat(),
+            catalog,
+            detector=object(),
+            bc_weights=None,
+            pure_model=True,
+        )
+        first = landed.tick_observation(Observation(0.2, 9.6, hand, screen="battle"))
+        self.assertEqual(first.action.target_y, 4.5)
+        second = landed.tick_observation(Observation(1.6, 4.0, hand, screen="battle"))
+        self.assertEqual(second.action.kind, "play")
+        self.assertEqual(second.action.target_y, 4.5)
+        lifted = TacticalGuard(
+            Repeat(),
+            catalog,
+            {},
+            bypass_geometry_snap=True,
+        ).choose(_state(hand=hand, own_elixir=9.6))
+        self.assertEqual(lifted.target_y, 4.5)
+
     def test_ready_slots_stay_legal_without_a_recognized_name(self):
         adapter = FirstLightAdapter(ModelConfigV4(), {"knight": 4}, tuple(range(30)))
         hand = (
@@ -522,29 +590,54 @@ class CardCnnTests(unittest.TestCase):
 
 
 class UnitTrackerTests(unittest.TestCase):
-    def test_short_gaps_stay_for_one_frame_then_drop(self):
+    def test_short_gaps_stay_then_drop_after_the_hold(self):
         unit = UnitState("knight", "unit", "enemy", 4.0, 10.0, hp_ratio=0.8)
         tracker = UnitTracker()
+        self.assertEqual(tracker.max_hold_frames, 8)
         first = tracker.update([unit])
         self.assertEqual(len(first), 1)
         self.assertFalse(tracker.held[0])
-        held = tracker.update([])
-        self.assertEqual(len(held), 1)
-        self.assertEqual(held[0].track_id, first[0].track_id)
-        self.assertTrue(tracker.held[0])
-        self.assertLess(tracker.confidences[0], 1.0)
+        for _ in range(8):
+            held = tracker.update([])
+            self.assertEqual(len(held), 1)
+            self.assertEqual(held[0].track_id, first[0].track_id)
+            self.assertTrue(tracker.held[0])
         self.assertEqual(tracker.update([]), [])
+        brief = UnitTracker(max_hold_frames=1)
+        brief.update([unit])
+        self.assertEqual(len(brief.update([])), 1)
+        self.assertEqual(brief.update([]), [])
+
+    def test_a_flipped_prefix_keeps_the_track_side(self):
+        tracker = UnitTracker()
+        first = tracker.update([UnitState("giant", "unit", "enemy", 16.0, 20.0, hp_ratio=0.9)])
+        flipped = tracker.update([UnitState("giant", "unit", "ally", 16.2, 19.7, hp_ratio=0.9)])
+        self.assertEqual(flipped[0].track_id, first[0].track_id)
+        self.assertEqual(flipped[0].side, "enemy")
+
+    def test_a_new_track_takes_the_resolved_side(self):
+        tracker = UnitTracker()
+
+        def above_river(unit):
+            return "enemy" if unit.y >= 18.0 else "ally"
+
+        spawned = tracker.update(
+            [UnitState("giant", "unit", "ally", 16.0, 22.0, hp_ratio=0.9)],
+            side_of_new=above_river,
+        )
+        self.assertEqual(spawned[0].side, "enemy")
 
     def test_low_hp_and_off_board_are_not_held(self):
         dying = UnitTracker()
         dying.update([UnitState("knight", "unit", "enemy", 4.0, 10.0, hp_ratio=0.25)])
         self.assertEqual(dying.update([]), [])
-        wounded = UnitTracker()
+        wounded = UnitTracker(max_hold_frames=1)
         wounded.update([UnitState("knight", "unit", "enemy", 4.0, 10.0, hp_ratio=0.26)])
         self.assertEqual(len(wounded.update([])), 1)
         self.assertEqual(wounded.update([]), [])
-        missing_hp = UnitTracker()
+        missing_hp = UnitTracker(max_hold_frames=1)
         missing_hp.update([UnitState("knight", "unit", "enemy", 4.0, 10.0, hp_ratio=None)])
+        self.assertEqual(len(missing_hp.update([])), 1)
         self.assertEqual(missing_hp.update([]), [])
         outside = UnitTracker()
         outside.update([UnitState("knight", "unit", "enemy", 4.0, 40.0, hp_ratio=0.9)])
@@ -694,6 +787,9 @@ class DeterministicInferenceTests(unittest.TestCase):
             self.assertGreater(int(np.abs(stored_raw.astype(int) - stored_overlay.astype(int)).sum()), 1000)
             self.assertLess(int(np.abs(stored_raw[:, :, 2].astype(int) - 220).mean()), 25)
             self.assertGreater(int(stored_raw[:, :, 2].mean()), int(stored_raw[:, :, 1].mean()))
+        self.assertTrue(module.should_save_raw(1.0, 0.0))
+        self.assertFalse(module.should_save_raw(1.4, 1.0))
+        self.assertTrue(module.should_save_raw(1.5, 1.0))
 
 
 class TouchBackendTests(unittest.TestCase):

@@ -16,7 +16,9 @@ from cr_agent.perception.hud_reader import (
     HAND_TRAY_ROI,
     detect_screen_state,
     is_settlement_screen,
+    read_match_outcome,
 )
+from cr_agent.perception.side import PlayClaims, side_from_arena_y
 from cr_agent.state.schemas import CardSlot, UnitState, play_action, wait_action
 
 
@@ -180,6 +182,128 @@ class ScreenStateTests(unittest.TestCase):
         for index in range(BATTLE_EXIT_FRAMES - 1):
             self.assertEqual(engine.tick_frame(blank, 61.0 + index).state.screen, "battle")
         self.assertEqual(engine.tick_frame(blank, 90.0).state.screen, "non_battle")
+
+    def test_winner_banner_on_the_top_is_our_defeat(self):
+        top = _banner("獲勝者！", (180, 220))
+        self.assertEqual(read_match_outcome(top), "defeat")
+        self.assertEqual(detect_screen_state(top), "defeat")
+        bottom = _banner("失敗", (220, 860))
+        self.assertEqual(read_match_outcome(bottom), "defeat")
+        ours = _banner("勝利", (240, 860))
+        self.assertEqual(read_match_outcome(ours), "victory")
+        self.assertEqual(detect_screen_state(_battle_image()), "battle")
+        self.assertIsNone(read_match_outcome(_battle_image()))
+
+
+class _ScriptedDetector:
+    def __init__(self) -> None:
+        self.queue: list[list[Detection]] = []
+
+    def detect(self, frame):
+        del frame
+        if not self.queue:
+            return []
+        return self.queue.pop(0)
+
+
+def _giant_detection(side: str, x: float, y: float) -> list[Detection]:
+    return [Detection("giant", "unit", side, 0.9, x / 18.0, 1.0 - y / 32.0, (0.0, 0.0, 0.1, 0.1))]
+
+
+class SideTests(unittest.TestCase):
+    def test_an_unmatched_play_names_the_side_after_the_unit_has_walked(self):
+        self.assertEqual(side_from_arena_y(22.0), "enemy")
+        self.assertEqual(side_from_arena_y(10.0), "ally")
+        claims = PlayClaims()
+        claims.remember(1.0, "enemy", "giant", 16.0, 28.0, counted=True)
+        # 8 秒後人已經在河下，離落點很遠。牌序仍是敵方，不看現在站哪。
+        self.assertEqual(claims.side_for("giant", 16.0, 12.0, 9.0), "enemy")
+        self.assertIsNone(claims.side_for("giant", 16.0, 12.0, 12.0))
+        taken = UnitState("giant", "unit", "ally", 16.0, 12.0)
+        side, track_id = claims.resolve_new(taken, 9.0)
+        self.assertEqual((side, track_id), ("enemy", None))
+        self.assertIsNone(claims.side_for("giant", 16.0, 12.0, 9.0))
+
+        class TopGiant:
+            def detect(self, frame):
+                del frame
+                return [Detection("giant", "unit", "ally", 0.9, 0.8, 0.15, (0.72, 0.08, 0.16, 0.12))]
+
+        engine = Engine(BeliefEngine({"giant": 5}), AlwaysPlay(), detector=TopGiant())
+        frame = Frame(_battle_image(), 720, 1280, 0.0)
+        first = engine.tick_frame(frame, 1.0)
+        self.assertEqual(first.state.units[0].side, "enemy")
+        second = engine.tick_frame(frame, 1.2)
+        self.assertEqual(second.state.units[0].side, "enemy")
+        self.assertEqual(second.state.units[0].track_id, first.state.units[0].track_id)
+        engine.claims.remember(1.3, "ally", "giant", first.state.units[0].x, first.state.units[0].y)
+        # 舊軌還在，前綴再翻一次也不改 side。
+        third = engine.tick_frame(frame, 1.4)
+        self.assertEqual(third.state.units[0].side, "enemy")
+
+    def test_card_order_keeps_an_enemy_giant_after_it_crosses(self):
+        script = _ScriptedDetector()
+        engine = Engine(BeliefEngine({"giant": 5}), AlwaysPlay(), detector=script)
+        frame = Frame(_battle_image(), 720, 1280, 0.0)
+        engine.tick_frame(frame, 0.2)
+        engine.claims.remember(0.5, "enemy", "giant", 16.0, 28.0, counted=True)
+        below = _giant_detection("ally", 16.0, 12.0)
+        ids = []
+        for index in range(3):
+            script.queue.append(below)
+            state = engine.tick_frame(frame, 8.0 + index * 0.1).state
+            self.assertEqual(state.units[0].side, "enemy")
+            ids.append(state.units[0].track_id)
+        self.assertEqual(len(set(ids)), 1)
+        for index in range(10):
+            script.queue.append([])
+            engine.tick_frame(frame, 8.4 + index * 0.1)
+        script.queue.append(_giant_detection("ally", 16.4, 10.5))
+        again = engine.tick_frame(frame, 9.6).state
+        self.assertEqual(again.units[0].side, "enemy")
+        self.assertEqual(again.units[0].track_id, ids[0])
+        self.assertEqual(engine.belief.cycle_state().play_log, ())
+        self.assertEqual(engine.claims.deployments("giant"), 1)
+
+    def test_a_short_track_is_not_a_play_and_a_revived_one_is_not_another(self):
+        script = _ScriptedDetector()
+        engine = Engine(BeliefEngine({"giant": 5}), AlwaysPlay(), detector=script)
+        frame = Frame(_battle_image(), 720, 1280, 0.0)
+        engine.tick_frame(frame, 0.0)
+        script.queue.append(_giant_detection("enemy", 4.0, 24.0))
+        engine.tick_frame(frame, 1.0)
+        for index in range(10):
+            script.queue.append([])
+            engine.tick_frame(frame, 1.2 + index * 0.1)
+        self.assertEqual(engine.belief.cycle_state().play_log, ())
+        self.assertEqual(engine.claims.deployments("giant"), 0)
+        kept = None
+        for index in range(3):
+            script.queue.append(_giant_detection("ally", 4.2, 22.0))
+            state = engine.tick_frame(frame, 3.0 + index * 0.1).state
+            self.assertEqual(state.units[0].side, "enemy")
+            kept = state.units[0].track_id
+        self.assertEqual(engine.belief.cycle_state().play_log, ("giant",))
+        for index in range(10):
+            script.queue.append([])
+            engine.tick_frame(frame, 3.5 + index * 0.1)
+        script.queue.append(_giant_detection("ally", 4.6, 20.5))
+        revived = engine.tick_frame(frame, 5.0).state
+        self.assertEqual(revived.units[0].track_id, kept)
+        self.assertEqual(revived.units[0].side, "enemy")
+        self.assertEqual(engine.belief.cycle_state().play_log, ("giant",))
+        self.assertEqual(engine.claims.deployments("giant"), 1)
+
+
+def _banner(word: str, origin: tuple[int, int]):
+    import numpy as np
+    from PIL import Image, ImageDraw, ImageFont
+
+    image = np.zeros((1280, 720, 3), dtype=np.uint8)
+    plate = Image.fromarray(image)
+    font = ImageFont.truetype("C:/Windows/Fonts/msjh.ttc", 56)
+    ImageDraw.Draw(plate).text(origin, word, fill=(255, 255, 255), font=font)
+    return np.asarray(plate)
 
 
 class ToolbarCropTests(unittest.TestCase):

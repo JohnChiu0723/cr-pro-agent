@@ -1,0 +1,20 @@
+{
+  "raw_frames": 19374,
+  "sample_frames": 2422,
+  "sample_stride": 8,
+  "empty_frames": 195,
+  "counts": {
+    "ally_giant": 654,
+    "enemy_giant": 273,
+    "ally_knight": 356,
+    "enemy_knight": 77,
+    "ally_musketeer": 340,
+    "enemy_musketeer": 47,
+    "enemy_hog_rider": 6,
+    "enemy_goblins": 4,
+    "enemy_spear_goblins": 81,
+    "enemy_archers": 40,
+    "enemy_minions": 131,
+    "enemy_mini_pekka": 51
+  }
+}

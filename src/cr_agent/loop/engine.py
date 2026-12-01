@@ -17,9 +17,11 @@ from cr_agent.perception.hp_reader import (
     ratio_above_bbox,
 )
 from cr_agent.perception.hud_reader import HudReader, crop, detect_screen_state, is_settlement_screen
+from cr_agent.perception.side import PlayClaims
 from cr_agent.perception.tracks import DeploymentTracker
 from cr_agent.perception.unit_tracker import UnitTracker
 from cr_agent.policy.base import Policy
+from cr_agent.policy.rule_policy import MIN_DEPLOY_Y
 from cr_agent.estimator.opponent_elixir import collapse_swarm_plays
 from cr_agent.state.schemas import (
     ActionCommand,
@@ -28,6 +30,7 @@ from cr_agent.state.schemas import (
     GameState,
     TowerState,
     UnitState,
+    play_action,
     wait_action,
 )
 from cr_agent.state.tables import ArenaCalibration, Catalog, resolve_card_name
@@ -36,6 +39,10 @@ from cr_agent.state.tables import ArenaCalibration, Catalog, resolve_card_name
 # 拖牌、法術光或扣費閃白會讓聖水槽短暫對不上。進對戰立即生效；
 # 離開對戰要連續這麼多幀都判成非對戰，才真正切過去。
 BATTLE_EXIT_FRAMES = 20
+# 出牌後這麼久聖水還沒掉、牌也還在手上，視為遊戲沒收這格。
+REJECT_CONFIRM_S = 1.2
+# 沒收的 (卡, 落點) 在這段時間內不再送一次。
+REJECT_BAN_S = 8.0
 
 
 @dataclass
@@ -101,6 +108,10 @@ class Engine:
         self.pace = pace
         self.tracker = tracker or DeploymentTracker()
         self.unit_tracker = unit_tracker if unit_tracker is not None else UnitTracker()
+        self.claims = PlayClaims()
+        self._deploy_attempts: list[dict] = []
+        self._reject_until: dict[tuple, float] = {}
+        self.outcome: str | None = None
         self._spell_at: dict[str, float] = {}
         self._screen = "non_battle"
         self._non_battle_frames = 0
@@ -109,6 +120,8 @@ class Engine:
         started = time.perf_counter()
         if obs.screen != "battle":
             # 結算、寶箱、大廳沒有可出的牌。不記單位，也不把策略的出牌送出去。
+            self._deploy_attempts.clear()
+            self._reject_until.clear()
             quiet = Observation(
                 elapsed_s=obs.elapsed_s,
                 own_elixir=obs.own_elixir,
@@ -133,10 +146,21 @@ class Engine:
         state = self._state_from(obs)
         decided = time.perf_counter()
         # 感知每幀都更新。策略若自帶節拍閘，沒到點就回 wait，這裡不再改寫出牌。
-        action = self.policy.choose(state)
+        action = self._play_or_hold(state, self.policy.choose(state))
         decide_ms = (time.perf_counter() - decided) * 1000.0
         gesture = None
         exec_ms = 0.0
+        if action.kind == "play" and action.card_slot is not None and state.screen == "battle":
+            slot = state.hand[int(action.card_slot)]
+            if slot.name and action.target_x is not None and action.target_y is not None:
+                self.claims.remember(
+                    state.elapsed_s,
+                    "ally",
+                    slot.name,
+                    float(action.target_x),
+                    float(action.target_y),
+                    counted=True,
+                )
         if (
             self.humanizer is not None
             and self.calibration is not None
@@ -160,11 +184,17 @@ class Engine:
 
         三冠結算不套這段等待。聖水條還在的結算畫面要立刻停手。
         """
+        if detected in ("victory", "defeat"):
+            self.outcome = detected
+            self._screen = detected
+            self._non_battle_frames = 0
+            return detected
         if settlement:
             self._screen = "non_battle"
             self._non_battle_frames = 0
             return "non_battle"
         if detected == "battle":
+            self.outcome = None
             self._screen = "battle"
             self._non_battle_frames = 0
             return "battle"
@@ -189,29 +219,41 @@ class Engine:
             tracked = []
             fresh: list[UnitState] = []
             self.unit_tracker.reset()
+            self.claims.clear()
+            self._deploy_attempts.clear()
+            self._reject_until.clear()
         elif isinstance(self.detector, ColorBlobUnitDetector):
-            units = self.unit_tracker.update(self.detector.detect_units(frame))
+            units = self.unit_tracker.update(
+                self.detector.detect_units(frame),
+                side_of_new=lambda unit: self._resolve_new(unit, elapsed_s),
+            )
+            self.claims.observe(units, self.unit_tracker.held, elapsed_s)
             tracked, fresh = self.tracker.update(units)
         else:
             detections = self.detector.detect(frame)
-            units = self.unit_tracker.update([self._unit_from_detection(frame, det) for det in detections])
+            units = self.unit_tracker.update(
+                [self._unit_from_detection(frame, det) for det in detections],
+                side_of_new=lambda unit: self._resolve_new(unit, elapsed_s),
+            )
+            self.claims.observe(units, self.unit_tracker.held, elapsed_s)
             tracked, fresh = self.tracker.update(units)
         detect_ms = (time.perf_counter() - detected) * 1000.0
         enemy_plays: list[tuple[str, bool | None]] = []
         projectiles: list[str] = []
         own_plays: list[tuple[str, bool | None]] = []
         for unit in fresh:
-            if unit.category == "tower_troop" or not self._counts(unit.name):
+            if unit.category != "spell_projectile" or unit.side != "enemy":
                 continue
-            evolved: bool | None = True if unit.evolved or unit.category == "evolution" else None
-            if unit.category == "spell_projectile":
-                if unit.side == "enemy":
-                    projectiles.append(unit.name)
+            projectiles.append(unit.name)
+        for play in self.claims.ready():
+            if play.category in ("tower_troop", "spell_projectile") or not self._counts(play.name):
                 continue
-            if unit.side == "enemy":
-                enemy_plays.append((unit.name, evolved))
-            elif unit.side == "ally":
-                own_plays.append((unit.name, evolved))
+            # 已經在牌序裡的出牌（自己按下的、或更早記到的）不再加一筆。
+            # 偵測軌要活過最短幀數才會出現在 ready()，斷軌重連不會再進這裡。
+            if play.side == "enemy" and play.from_detection:
+                enemy_plays.append((play.name, play.evolved))
+            elif play.side == "ally":
+                own_plays.append((play.name, play.evolved))
         spawn_counts = self._spawn_counts()
         enemy_plays = collapse_swarm_plays(enemy_plays, spawn_counts)
         own_plays = collapse_swarm_plays(own_plays, spawn_counts)
@@ -299,6 +341,80 @@ class Engine:
             complexity=obs.complexity,
             mode=mode,
         )
+
+    def _resolve_new(self, unit: UnitState, elapsed_s: float) -> tuple[str, int | None]:
+        return self.claims.resolve_new(unit, elapsed_s)
+
+    def _is_spell(self, name: str | None) -> bool:
+        if not name or self.catalog is None:
+            return False
+        stats = self.catalog.get(name)
+        return stats is not None and stats.kind == "spell"
+
+    def _floor_deploy(self, state: GameState, action: ActionCommand) -> ActionCommand:
+        """國王塔碰撞箱會吃掉 y < 4.5 的兵。純模型也拉到塔前，法術仍可指塔。"""
+        if action.kind != "play" or action.target_y is None or action.card_slot is None:
+            return action
+        if float(action.target_y) >= MIN_DEPLOY_Y:
+            return action
+        name = state.hand[int(action.card_slot)].name
+        if self._is_spell(name):
+            return action
+        return play_action(
+            int(action.card_slot),
+            float(action.target_x or 0.0),
+            MIN_DEPLOY_Y,
+            drag=action.is_drag,
+            reason=action.reason,
+        )
+
+    def _review_deploys(self, state: GameState) -> None:
+        now = float(state.elapsed_s)
+        elixir = float(state.own_elixir)
+        names = {slot.name for slot in state.hand if slot.name}
+        kept: list[dict] = []
+        for attempt in self._deploy_attempts:
+            if now - float(attempt["t"]) < REJECT_CONFIRM_S:
+                kept.append(attempt)
+                continue
+            spent = elixir <= float(attempt["elixir"]) - 1.0
+            if spent or attempt["card"] not in names:
+                continue
+            until = now + REJECT_BAN_S
+            if attempt["sunk"]:
+                self._reject_until[("sunk", attempt["card"])] = until
+            else:
+                self._reject_until[("tile", attempt["card"], attempt["tile"])] = until
+        self._deploy_attempts = kept
+        self._reject_until = {key: until for key, until in self._reject_until.items() if until > now}
+
+    def _play_or_hold(self, state: GameState, action: ActionCommand) -> ActionCommand:
+        """落點先離開國王塔。聖水沒扣的同一張卡、同一格，短期內不再送。"""
+        self._review_deploys(state)
+        if action.kind != "play" or action.card_slot is None or action.target_y is None:
+            return action
+        sunk = float(action.target_y) < MIN_DEPLOY_Y
+        action = self._floor_deploy(state, action)
+        name = state.hand[int(action.card_slot)].name
+        if not name or self._is_spell(name):
+            return action
+        tile = (round(float(action.target_x or 0.0) * 2) / 2.0, round(float(action.target_y or 0.0) * 2) / 2.0)
+        now = float(state.elapsed_s)
+        banned = self._reject_until.get(("tile", name, tile), 0.0) > now
+        if sunk and self._reject_until.get(("sunk", name), 0.0) > now:
+            banned = True
+        if banned:
+            return ActionCommand("wait", reason="rejected")
+        self._deploy_attempts.append(
+            {
+                "t": now,
+                "card": name,
+                "elixir": float(state.own_elixir),
+                "tile": tile,
+                "sunk": sunk,
+            }
+        )
+        return action
 
     def _unit_from_detection(self, frame, det: Detection) -> UnitState:
         if self.calibration is not None:
