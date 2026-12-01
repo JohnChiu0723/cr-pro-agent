@@ -1,0 +1,22 @@
+# 實機單位標註。class_id 對 data/yolo_dataset/data.yaml，不新增、不重排。
+# 空場幀寫空標註，當 negative。
+# 我方 archers、minions、mini_pekka 沒有 id，這批不標。
+
+both_sides:
+  giant:
+    ally: 10
+    enemy: 78
+  knight:
+    ally: 20
+    enemy: 100
+  musketeer:
+    ally: 23
+    enemy: 116
+
+enemy_only:
+  hog_rider: 92
+  goblins: 86
+  spear_goblins: 140
+  archers: 34
+  minions: 111
+  mini_pekka: 110
