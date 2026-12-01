@@ -3,6 +3,9 @@ __pycache__/
 .venv/
 venv/
 data/*
+# 手標不能重生。這個目錄整棵進版控，之後的實機框標註也放這裡。
+!data/perception_labels/
+!data/perception_labels/**
 !data/yolo_dataset/
 data/yolo_dataset/*
 !data/yolo_dataset/README.md
