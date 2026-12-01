@@ -1,0 +1,842 @@
+[
+  {
+    "key": "knight",
+    "elixir": 3,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": true
+  },
+  {
+    "key": "archers",
+    "elixir": 3,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": false
+  },
+  {
+    "key": "goblins",
+    "elixir": 2,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": false
+  },
+  {
+    "key": "giant",
+    "elixir": 5,
+    "type": "Troop",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "pekka",
+    "elixir": 7,
+    "type": "Troop",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "minions",
+    "elixir": 3,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": false
+  },
+  {
+    "key": "balloon",
+    "elixir": 5,
+    "type": "Troop",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "witch",
+    "elixir": 5,
+    "type": "Troop",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "barbarians",
+    "elixir": 5,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": true
+  },
+  {
+    "key": "golem",
+    "elixir": 8,
+    "type": "Troop",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "skeletons",
+    "elixir": 1,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": true
+  },
+  {
+    "key": "valkyrie",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "skeleton-army",
+    "elixir": 3,
+    "type": "Troop",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "bomber",
+    "elixir": 2,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": false
+  },
+  {
+    "key": "musketeer",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "baby-dragon",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "prince",
+    "elixir": 5,
+    "type": "Troop",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "wizard",
+    "elixir": 5,
+    "type": "Troop",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "mini-pekka",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "spear-goblins",
+    "elixir": 2,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": false
+  },
+  {
+    "key": "giant-skeleton",
+    "elixir": 6,
+    "type": "Troop",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "hog-rider",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "minion-horde",
+    "elixir": 5,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": false
+  },
+  {
+    "key": "ice-wizard",
+    "elixir": 3,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "royal-giant",
+    "elixir": 6,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": true
+  },
+  {
+    "key": "guards",
+    "elixir": 3,
+    "type": "Troop",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "princess",
+    "elixir": 3,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "dark-prince",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "three-musketeers",
+    "elixir": 9,
+    "type": "Troop",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "lava-hound",
+    "elixir": 7,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "ice-spirit",
+    "elixir": 1,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": false
+  },
+  {
+    "key": "fire-spirit",
+    "elixir": 1,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": false
+  },
+  {
+    "key": "miner",
+    "elixir": 3,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "sparky",
+    "elixir": 6,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "bowler",
+    "elixir": 5,
+    "type": "Troop",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "lumberjack",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "battle-ram",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "inferno-dragon",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "ice-golem",
+    "elixir": 2,
+    "type": "Troop",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "mega-minion",
+    "elixir": 3,
+    "type": "Troop",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "dart-goblin",
+    "elixir": 3,
+    "type": "Troop",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "goblin-gang",
+    "elixir": 3,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": false
+  },
+  {
+    "key": "electro-wizard",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "elite-barbarians",
+    "elixir": 6,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": false
+  },
+  {
+    "key": "hunter",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "executioner",
+    "elixir": 5,
+    "type": "Troop",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "bandit",
+    "elixir": 3,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "royal-recruits",
+    "elixir": 7,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": true
+  },
+  {
+    "key": "night-witch",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "bats",
+    "elixir": 2,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": true
+  },
+  {
+    "key": "royal-ghost",
+    "elixir": 3,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "ram-rider",
+    "elixir": 5,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "zappies",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "rascals",
+    "elixir": 5,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": false
+  },
+  {
+    "key": "cannon-cart",
+    "elixir": 5,
+    "type": "Troop",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "mega-knight",
+    "elixir": 7,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "skeleton-barrel",
+    "elixir": 3,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": false
+  },
+  {
+    "key": "flying-machine",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "wall-breakers",
+    "elixir": 2,
+    "type": "Troop",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "royal-hogs",
+    "elixir": 5,
+    "type": "Troop",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "goblin-giant",
+    "elixir": 6,
+    "type": "Troop",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "fisherman",
+    "elixir": 3,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "magic-archer",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "electro-dragon",
+    "elixir": 5,
+    "type": "Troop",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "firecracker",
+    "elixir": 3,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": true
+  },
+  {
+    "key": "mighty-miner",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Champion",
+    "evolved": false
+  },
+  {
+    "key": "super-witch",
+    "elixir": 6,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "elixir-golem",
+    "elixir": 3,
+    "type": "Troop",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "battle-healer",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "skeleton-king",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Champion",
+    "evolved": false
+  },
+  {
+    "key": "super-lava-hound",
+    "elixir": 8,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "super-magic-archer",
+    "elixir": 5,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "archer-queen",
+    "elixir": 5,
+    "type": "Troop",
+    "rarity": "Champion",
+    "evolved": false
+  },
+  {
+    "key": "santa-hog-rider",
+    "elixir": 5,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "golden-knight",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Champion",
+    "evolved": false
+  },
+  {
+    "key": "super-ice-golem",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "monk",
+    "elixir": 5,
+    "type": "Troop",
+    "rarity": "Champion",
+    "evolved": false
+  },
+  {
+    "key": "super-archers",
+    "elixir": 3,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "skeleton-dragons",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": false
+  },
+  {
+    "key": "terry",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Champion",
+    "evolved": false
+  },
+  {
+    "key": "super-mini-pekka",
+    "elixir": 5,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "mother-witch",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "electro-spirit",
+    "elixir": 1,
+    "type": "Troop",
+    "rarity": "Common",
+    "evolved": false
+  },
+  {
+    "key": "electro-giant",
+    "elixir": 7,
+    "type": "Troop",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "raging-prince",
+    "elixir": 5,
+    "type": "Troop",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "phoenix",
+    "elixir": 4,
+    "type": "Troop",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "cannon",
+    "elixir": 3,
+    "type": "Building",
+    "rarity": "Common",
+    "evolved": false
+  },
+  {
+    "key": "goblin-hut",
+    "elixir": 5,
+    "type": "Building",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "mortar",
+    "elixir": 4,
+    "type": "Building",
+    "rarity": "Common",
+    "evolved": true
+  },
+  {
+    "key": "inferno-tower",
+    "elixir": 5,
+    "type": "Building",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "bomb-tower",
+    "elixir": 4,
+    "type": "Building",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "barbarian-hut",
+    "elixir": 6,
+    "type": "Building",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "tesla",
+    "elixir": 4,
+    "type": "Building",
+    "rarity": "Common",
+    "evolved": false
+  },
+  {
+    "key": "elixir-collector",
+    "elixir": 6,
+    "type": "Building",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "x-bow",
+    "elixir": 6,
+    "type": "Building",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "tombstone",
+    "elixir": 3,
+    "type": "Building",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "furnace",
+    "elixir": 4,
+    "type": "Building",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "goblin-cage",
+    "elixir": 4,
+    "type": "Building",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "goblin-drill",
+    "elixir": 4,
+    "type": "Building",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "party-hut",
+    "elixir": 5,
+    "type": "Building",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "fireball",
+    "elixir": 4,
+    "type": "Spell",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "arrows",
+    "elixir": 3,
+    "type": "Spell",
+    "rarity": "Common",
+    "evolved": false
+  },
+  {
+    "key": "rage",
+    "elixir": 2,
+    "type": "Spell",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "rocket",
+    "elixir": 6,
+    "type": "Spell",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "goblin-barrel",
+    "elixir": 3,
+    "type": "Spell",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "freeze",
+    "elixir": 4,
+    "type": "Spell",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "mirror",
+    "elixir": 1,
+    "type": "Spell",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "lightning",
+    "elixir": 6,
+    "type": "Spell",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "zap",
+    "elixir": 2,
+    "type": "Spell",
+    "rarity": "Common",
+    "evolved": false
+  },
+  {
+    "key": "poison",
+    "elixir": 4,
+    "type": "Spell",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "graveyard",
+    "elixir": 5,
+    "type": "Spell",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "the-log",
+    "elixir": 2,
+    "type": "Spell",
+    "rarity": "Legendary",
+    "evolved": false
+  },
+  {
+    "key": "tornado",
+    "elixir": 3,
+    "type": "Spell",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "clone",
+    "elixir": 3,
+    "type": "Spell",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "earthquake",
+    "elixir": 3,
+    "type": "Spell",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "barbarian-barrel",
+    "elixir": 2,
+    "type": "Spell",
+    "rarity": "Epic",
+    "evolved": false
+  },
+  {
+    "key": "heal-spirit",
+    "elixir": 1,
+    "type": "Troop",
+    "rarity": "Rare",
+    "evolved": false
+  },
+  {
+    "key": "giant-snowball",
+    "elixir": 2,
+    "type": "Spell",
+    "rarity": "Common",
+    "evolved": false
+  },
+  {
+    "key": "royal-delivery",
+    "elixir": 3,
+    "type": "Spell",
+    "rarity": "Common",
+    "evolved": false
+  },
+  {
+    "key": "party-rocket",
+    "elixir": 5,
+    "type": "Spell",
+    "rarity": "Legendary",
+    "evolved": false
+  }
+]

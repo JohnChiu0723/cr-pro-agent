@@ -1,0 +1,836 @@
+"""實機迴圈。dry-run 只畫辨識結果，live 才送點擊，F12 或游標到 (0, 0) 會停。"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
+if hasattr(sys.stdout, "reconfigure"):
+    sys.stdout.reconfigure(encoding="utf-8")
+
+from cr_agent.estimator.belief_engine import BeliefEngine
+from cr_agent.exec.humanizer import Humanizer
+from cr_agent.exec.input_driver import (
+    MaatouchDriver,
+    SendInputDriver,
+    emergency_stop_requested,
+)
+from cr_agent.loop.engine import Engine
+from cr_agent.perception.capture import WindowCaptureSource
+from cr_agent.perception.hud_reader import HudReader, build_card_classifier
+from cr_agent.state.schemas import wait_action
+from cr_agent.policy.bc_policy import BCPolicy
+from cr_agent.policy.firstlight_policy import FirstLightPolicy, available_firstlight, firstlight_weights
+from cr_agent.policy.rule_policy import RulePolicy
+from cr_agent.policy.tactical_guard import TacticalGuard
+from cr_agent.state.tables import load_arena, load_catalog
+
+
+def build_driver(kind: str, arena, host: str, port: int, window_title: str, adb_serial: str | None):
+    if kind == "maatouch":
+        return MaatouchDriver(host, port, arena.screen_to_device, adb_serial=adb_serial)
+    return SendInputDriver(window_title, arena.viewport_crop)
+
+
+def release_all(driver) -> None:
+    if driver is not None and hasattr(driver, "release"):
+        driver.release()
+    from cr_agent.exec.input_driver import _release_pressed_inputs
+
+    _release_pressed_inputs()
+
+
+def prediction_record(state) -> dict:
+    """這一幀的感知結果。評估讀這份，不再從 overlay 的字和框反解。"""
+
+    nxt = None
+    if state.next_card is not None and state.next_card.name:
+        nxt = state.next_card.name
+    towers = {}
+    for name, tower in state.towers.items():
+        towers[name] = None if tower.hp is None else int(round(float(tower.hp)))
+    units = []
+    for unit in state.units:
+        row = {
+            "name": unit.name,
+            "side": unit.side,
+            "x": round(float(unit.x), 2),
+            "y": round(float(unit.y), 2),
+        }
+        if getattr(unit, "bbox", None):
+            row["bbox"] = [round(float(v), 4) for v in unit.bbox]
+        units.append(row)
+    return {
+        "screen": state.screen,
+        "elixir": round(float(state.own_elixir), 1),
+        "next": nxt,
+        "hand": [{"name": slot.name, "ready": bool(slot.ready)} for slot in state.hand],
+        "towers": towers,
+        "units": units,
+    }
+
+
+def sidecar_path(overlay_dir: Path, frame_name: str) -> Path:
+    return Path(overlay_dir) / f"{Path(frame_name).stem}.jsonl"
+
+
+def write_sidecar(path: Path, record: dict) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(record, ensure_ascii=False) + "\n", encoding="utf-8")
+
+
+def save_overlay_and_raw(overlay_dir: Path, frame_name: str, canvas, raw_rgb) -> tuple[Path, Path]:
+    """overlay 存帶字的 debug 圖。同層 raw/ 存這一幀沒畫上去的原圖。"""
+    import cv2
+
+    overlay_dir = Path(overlay_dir)
+    overlay_dir.mkdir(parents=True, exist_ok=True)
+    overlay_path = overlay_dir / frame_name
+    cv2.imwrite(str(overlay_path), canvas, [int(cv2.IMWRITE_JPEG_QUALITY), 80])
+    raw_dir = overlay_dir.parent / "raw"
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    raw_path = raw_dir / frame_name
+    cv2.imwrite(
+        str(raw_path),
+        cv2.cvtColor(raw_rgb, cv2.COLOR_RGB2BGR),
+        [int(cv2.IMWRITE_JPEG_QUALITY), 95],
+    )
+    return overlay_path, raw_path
+
+
+def draw_debug(image, arena, state, gesture, mode_label="DRY-RUN"):
+    import cv2
+
+    canvas = cv2.cvtColor(image, cv2.COLOR_RGB2BGR)
+    for unit in state.units:
+        px, py = arena.arena_to_screen(unit.x, unit.y)
+        color = (40, 40, 220) if unit.side == "enemy" else (220, 140, 40)
+        left = int(px) - 14
+        top = int(py) - 28
+        cv2.rectangle(canvas, (left, top), (int(px) + 14, int(py)), color, 2)
+        hp = "" if unit.hp_ratio is None else f" {unit.hp_ratio:.0%}"
+        cv2.putText(
+            canvas,
+            f"{unit.side[0]}:{unit.name}{hp}",
+            (left, max(14, top - 4)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.4,
+            color,
+            1,
+            cv2.LINE_AA,
+        )
+    for index, slot in enumerate(state.hand):
+        if index >= len(arena.hand_rois):
+            break
+        left, top, _right, _bottom = (int(v) for v in arena.hand_rois[index])
+        name = slot.name or "?"
+        flag = "ready" if slot.ready else "cd"
+        cv2.putText(
+            canvas,
+            f"{index}:{name}/{flag}",
+            (left, top - 6),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            (40, 220, 40),
+            1,
+            cv2.LINE_AA,
+        )
+    for name, tower in state.towers.items():
+        roi = arena.tower_rois.get(name)
+        if roi is None:
+            continue
+        left, top, _right, _bottom = (int(v) for v in roi)
+        hp = "none" if tower.hp is None else str(int(tower.hp))
+        cv2.putText(
+            canvas,
+            hp,
+            (left, max(14, top - 4)),
+            cv2.FONT_HERSHEY_SIMPLEX,
+            0.45,
+            (40, 200, 240),
+            1,
+            cv2.LINE_AA,
+        )
+    if gesture is not None and gesture.samples:
+        points = [(int(sample.x), int(sample.y)) for sample in gesture.samples]
+        for start, end in zip(points, points[1:]):
+            cv2.line(canvas, start, end, (80, 255, 80), 2, cv2.LINE_AA)
+        cv2.circle(canvas, points[0], 5, (80, 255, 80), -1)
+        cv2.circle(canvas, points[-1], 6, (40, 40, 255), -1)
+    cv2.putText(canvas, mode_label, (16, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 220, 255), 2, cv2.LINE_AA)
+    label = "BATTLE" if state.screen == "battle" else "NON-BATTLE"
+    cv2.putText(canvas, label, (150, 28), cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 220, 255), 2, cv2.LINE_AA)
+    nxt = "-"
+    if state.next_card is not None and state.next_card.name:
+        nxt = state.next_card.name
+    hand = " ".join((slot.name or "?") for slot in state.hand)
+    cv2.putText(
+        canvas,
+        f"elixir {state.own_elixir:.1f} next {nxt}",
+        (16, 56),
+        cv2.FONT_HERSHEY_SIMPLEX,
+        0.5,
+        (0, 220, 255),
+        1,
+        cv2.LINE_AA,
+    )
+    cv2.putText(canvas, hand, (16, 78), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 220, 255), 1, cv2.LINE_AA)
+    return canvas
+
+
+def suppress_off_battle(state, action, gesture):
+    """不在對戰畫面時不畫軌跡、也不採用任何出牌。"""
+    if state.screen != "battle":
+        return wait_action(), None
+    return action, gesture
+
+
+def format_timings(timings: dict[str, float]) -> str:
+    keys = ("detect", "ingest", "decide", "execute")
+    return " ".join(f"{key}={timings.get(key, 0.0):.1f}ms" for key in keys)
+
+
+PREVIEW_SIZE = (450, 800)
+
+
+def scale_preview(canvas):
+    """顯示用 450×800。辨識仍用原本的 720×1280。"""
+    import cv2
+
+    return cv2.resize(canvas, PREVIEW_SIZE, interpolation=cv2.INTER_AREA)
+
+
+def blank_preview():
+    import numpy as np
+
+    return np.zeros((PREVIEW_SIZE[1], PREVIEW_SIZE[0], 3), dtype=np.uint8)
+
+
+def pump_preview(window_name, canvas, last_preview, *, imshow=None, wait_key=None):
+    """每輪都把 450×800 預覽畫上去，並呼叫 waitKey(1)。擷取失敗也不可跳過。"""
+    import cv2
+
+    show = cv2.imshow if imshow is None else imshow
+    wait = cv2.waitKey if wait_key is None else wait_key
+    if canvas is not None:
+        preview = scale_preview(canvas)
+    elif last_preview is not None:
+        preview = last_preview
+    else:
+        preview = blank_preview()
+    try:
+        show(window_name, preview)
+    finally:
+        key = int(wait(1)) & 0xFF
+    return key, preview
+
+
+def format_status_log(fps: float, cap_ms: float, timings: dict[str, float], state) -> str:
+    screen = state.screen if hasattr(state, "screen") else state
+    return (
+        f"fps={fps:.1f} cap={cap_ms:.1f}ms "
+        f"detect={timings.get('detect', 0.0):.1f}ms "
+        f"decide={timings.get('decide', 0.0):.1f}ms "
+        f"execute={timings.get('execute', 0.0):.1f}ms "
+        f"{screen}"
+    )
+
+
+def format_play_diag(action, detail, backend: str, hand=()) -> str | None:
+    """play 幀的一行診斷。wait 回 None，狀態列以外不額外組字。"""
+
+    if getattr(action, "kind", None) != "play":
+        return None
+    slot = -1 if getattr(action, "card_slot", None) is None else int(action.card_slot)
+    name = None if not detail else detail.get("card")
+    if not name and 0 <= slot < len(hand):
+        name = hand[slot].name or "unknown"
+    x = 0.0 if action.target_x is None else float(action.target_x)
+    y = 0.0 if action.target_y is None else float(action.target_y)
+    prob = 0.0 if not detail else float(detail.get("prob", 0.0) or 0.0)
+    legal = 0 if not detail else int(detail.get("legal_tiles", 0) or 0)
+    return (
+        f"card={name or 'unknown'} slot={slot} -> ({x:.1f}, {y:.1f}) "
+        f"prob={prob:.2f} legal={legal} driver={backend}"
+    )
+
+
+def format_live_log(timings: dict[str, float], state, action) -> str:
+    """狀態列。對戰中真的出牌時，末段附上卡名、槽位與落點。"""
+    line = f"{format_timings(timings)} {state.screen} {action.kind}"
+    if state.screen != "battle" or action.kind != "play" or action.card_slot is None:
+        return line
+    slot = action.card_slot
+    name = "unknown"
+    if 0 <= slot < len(state.hand) and state.hand[slot].name:
+        name = state.hand[slot].name
+    return f"{line} card={name} slot={slot} -> ({action.target_x:.1f}, {action.target_y:.1f})"
+
+
+def _unwrap_firstlight(policy):
+    current = policy
+    seen: set[int] = set()
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        if type(current).__name__ == "FirstLightPolicy":
+            return current
+        current = getattr(current, "inner", None)
+    return None
+
+
+def resolve_pure_model(kind: str, *, pure_model: bool, use_tactical_guard: bool) -> bool:
+    """firstlight 預設純模型。--use-tactical-guard 把斬殺與幾何吸點加回來。"""
+
+    if use_tactical_guard:
+        return False
+    if pure_model or kind == "firstlight":
+        return True
+    return False
+
+
+def build_policy(args, catalog, arena, root: Path):
+    """auto：有 FirstLight 權重就用它，否則 bc_policy.pt，最後才是規則。
+
+    純模型把網路的 (kind, card_slot, target_x, target_y) 直接交給 Humanizer。
+    """
+
+    def guard(inner, *, bypass: bool) -> TacticalGuard:
+        return TacticalGuard(
+            inner,
+            catalog,
+            arena.anchors,
+            snap_radius=arena.snap_radius,
+            spread_radius=arena.spread_radius,
+            spread_distance=arena.spread_distance,
+            kite_cards=arena.kite_cards,
+            building_cards=arena.building_cards,
+            bypass_geometry_snap=bypass,
+        )
+
+    kind = args.policy
+    if kind == "auto":
+        if available_firstlight(root, args.firstlight_model):
+            kind = "firstlight"
+        elif (root / "models" / "bc_policy.pt").is_file():
+            kind = "bc"
+        else:
+            kind = "rule"
+    pure = resolve_pure_model(
+        kind,
+        pure_model=bool(getattr(args, "pure_model", False)),
+        use_tactical_guard=bool(getattr(args, "use_tactical_guard", False)),
+    )
+    if kind == "firstlight":
+        path = firstlight_weights(root, args.firstlight_model)
+        if not path.is_file():
+            raise SystemExit(f"找不到 FirstLight 權重 {path}")
+        policy = FirstLightPolicy.load(str(path), catalog=catalog, temperature=float(args.temperature))
+        if pure:
+            print(f"決策 FirstLightPolicy {args.firstlight_model} 純模型", flush=True)
+            return policy
+        print(f"決策 FirstLightPolicy {args.firstlight_model} + TacticalGuard", flush=True)
+        return guard(policy, bypass=False)
+    if kind == "bc":
+        path = root / "models" / "bc_policy.pt"
+        if not path.is_file():
+            raise SystemExit(f"找不到 {path}")
+        policy = BCPolicy.load(str(path))
+        if pure:
+            print("決策 BCPolicy 純模型", flush=True)
+            return policy
+        print("決策 BCPolicy", flush=True)
+        return guard(policy, bypass=True)
+    policy = RulePolicy(catalog)
+    if pure:
+        print("決策 RulePolicy 純模型", flush=True)
+        return policy
+    print("決策 RulePolicy", flush=True)
+    return guard(policy, bypass=False)
+
+
+def play_is_hud_legal(state, action) -> bool:
+    """出牌當下：槽位亮著、聖水夠、落點在 18×32 場地內。"""
+
+    if action.kind != "play" or action.card_slot is None:
+        return False
+    slot = action.card_slot
+    if not 0 <= slot < len(state.hand):
+        return False
+    card = state.hand[slot]
+    if not card.ready or not card.name or card.cost <= 0:
+        return False
+    if state.own_elixir + 0.15 < card.cost:
+        return False
+    if action.target_x is None or action.target_y is None:
+        return False
+    return 0.0 <= float(action.target_x) <= 18.0 and 0.0 <= float(action.target_y) <= 32.0
+
+
+class LiveMeter:
+    """一局裡的合法出牌、牌序漂移、落點誤差。不改感知或決策。"""
+
+    def __init__(self, log_path: Path | None, catalog, *, max_matches: int = 0) -> None:
+        self.log_path = log_path
+        self.catalog = catalog
+        self.max_matches = int(max_matches)
+        self.matches_done = 0
+        self.finished = False
+        self._in_battle = False
+        self._frame = 0
+        self._prev_names: tuple | None = None
+        self._prev_next: str | None = None
+        self._stable = 0
+        self._prev_opp_log: tuple[str, ...] = ()
+        self._prev_opp_hand: tuple[str, ...] | None = None
+        self._seen_tracks: set[int] = set()
+        self.pending: list[dict] = []
+        self.plays: list[dict] = []
+        self.own_rotations = 0
+        self.own_mismatches = 0
+        self.opp_locked_plays = 0
+        self.opp_drifts = 0
+        if log_path is not None:
+            log_path.parent.mkdir(parents=True, exist_ok=True)
+            log_path.write_text("", encoding="utf-8")
+
+    def observe(self, state, action) -> None:
+        self._frame += 1
+        if state.screen != "battle":
+            if self._in_battle:
+                self._close_match()
+            self._in_battle = False
+            return
+        if not self._in_battle:
+            self._begin_match()
+        self._in_battle = True
+        self._rotations(state)
+        self._opponent(state)
+        self._spawns(state)
+        if action.kind == "play":
+            self._play(state, action)
+
+    def _begin_match(self) -> None:
+        self._prev_names = None
+        self._prev_next = None
+        self._stable = 0
+        self._prev_opp_log = ()
+        self._prev_opp_hand = None
+        self._seen_tracks = set()
+        self.pending = []
+
+    def _write(self, row: dict) -> None:
+        if self.log_path is None:
+            return
+        with self.log_path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+    def _rotations(self, state) -> None:
+        names = tuple(slot.name for slot in state.hand)
+        nxt = None if state.next_card is None else state.next_card.name
+        if self._prev_names is not None and names == self._prev_names and nxt == self._prev_next:
+            self._stable += 1
+        else:
+            if (
+                self._prev_names is not None
+                and self._stable >= 4
+                and names != self._prev_names
+            ):
+                for old, new in zip(self._prev_names, names):
+                    if not old or not new or old == new:
+                        continue
+                    self.own_rotations += 1
+                    mismatch = bool(self._prev_next) and new != self._prev_next
+                    if mismatch:
+                        self.own_mismatches += 1
+                    self._write(
+                        {
+                            "kind": "rotation",
+                            "match": self.matches_done + 1,
+                            "t": round(state.elapsed_s, 2),
+                            "left": old,
+                            "entered": new,
+                            "expected_next": self._prev_next,
+                            "mismatch": mismatch,
+                        }
+                    )
+            self._stable = 0
+        self._prev_names = names
+        self._prev_next = nxt
+
+    def _opponent(self, state) -> None:
+        cycle = state.opponent_cycle
+        log = tuple(cycle.play_log)
+        if len(log) > len(self._prev_opp_log) and self._prev_opp_hand:
+            for card in log[len(self._prev_opp_log) :]:
+                self.opp_locked_plays += 1
+                drift = card not in self._prev_opp_hand
+                if drift:
+                    self.opp_drifts += 1
+                self._write(
+                    {
+                        "kind": "opponent_play",
+                        "match": self.matches_done + 1,
+                        "t": round(state.elapsed_s, 2),
+                        "card": card,
+                        "predicted_hand": list(self._prev_opp_hand),
+                        "drift": drift,
+                    }
+                )
+        self._prev_opp_log = log
+        self._prev_opp_hand = cycle.hand
+
+    def _play(self, state, action) -> None:
+        slot = int(action.card_slot)
+        card = state.hand[slot]
+        legal = play_is_hud_legal(state, action)
+        kind = ""
+        if self.catalog is not None and card.name:
+            stats = self.catalog.get(card.name)
+            kind = "" if stats is None else stats.kind
+        row = {
+            "kind": "play",
+            "match": self.matches_done + 1,
+            "t": round(state.elapsed_s, 2),
+            "slot": slot,
+            "card": card.name,
+            "ready": bool(card.ready),
+            "cost": int(card.cost),
+            "elixir": round(float(state.own_elixir), 2),
+            "x": None if action.target_x is None else round(float(action.target_x), 2),
+            "y": None if action.target_y is None else round(float(action.target_y), 2),
+            "hud_legal": legal,
+            "card_kind": kind,
+        }
+        self.plays.append(row)
+        self._write(row)
+        if kind != "spell":
+            self.pending.append(
+                {
+                    "t": float(state.elapsed_s),
+                    "name": card.name,
+                    "x": float(action.target_x or 0.0),
+                    "y": float(action.target_y or 0.0),
+                    "matched": False,
+                    "expired": False,
+                    "error": None,
+                }
+            )
+
+    def _spawns(self, state) -> None:
+        now = float(state.elapsed_s)
+        for unit in state.units:
+            if unit.side != "ally" or unit.track_id is None:
+                continue
+            if unit.track_id in self._seen_tracks:
+                continue
+            self._seen_tracks.add(unit.track_id)
+            for item in self.pending:
+                if item["matched"] or item["expired"]:
+                    continue
+                delay = now - item["t"]
+                if delay < 0.35 or delay > 2.2:
+                    continue
+                if item["name"] and unit.name != item["name"]:
+                    continue
+                error = ((unit.x - item["x"]) ** 2 + (unit.y - item["y"]) ** 2) ** 0.5
+                item["matched"] = True
+                item["error"] = error
+                self._write(
+                    {
+                        "kind": "spawn",
+                        "match": self.matches_done + 1,
+                        "t": round(now, 2),
+                        "card": unit.name,
+                        "error_tiles": round(error, 3),
+                    }
+                )
+                break
+        for item in self.pending:
+            if item["matched"] or item["expired"]:
+                continue
+            if now - item["t"] > 2.2:
+                item["expired"] = True
+                self._write(
+                    {
+                        "kind": "spawn_miss",
+                        "match": self.matches_done + 1,
+                        "t": round(now, 2),
+                        "card": item["name"],
+                    }
+                )
+
+    def _close_match(self) -> None:
+        for item in self.pending:
+            if not item["matched"] and not item["expired"]:
+                item["expired"] = True
+        self.matches_done += 1
+        summary = self.summary()
+        summary["kind"] = "match"
+        self._write(summary)
+        print(
+            f"第 {self.matches_done} 局 "
+            f"合法出牌 {summary['legal_plays']}/{summary['plays']} "
+            f"牌序漂移 {summary['cycle_drifts']} "
+            f"落點誤差 {summary['placement_error_tiles']}",
+            flush=True,
+        )
+        if self.max_matches and self.matches_done >= self.max_matches:
+            self.finished = True
+
+    def summary(self) -> dict:
+        plays = len(self.plays)
+        legal = sum(1 for row in self.plays if row["hud_legal"])
+        errors = [item["error"] for item in self.pending if item.get("error") is not None]
+        misses = sum(1 for item in self.pending if item.get("expired"))
+        mean_error = None if not errors else sum(errors) / len(errors)
+        return {
+            "matches": self.matches_done if self.matches_done else (1 if self._in_battle else 0),
+            "plays": plays,
+            "legal_plays": legal,
+            "legal_ratio": None if plays == 0 else legal / plays,
+            "own_rotations": self.own_rotations,
+            "own_draw_mismatches": self.own_mismatches,
+            "opponent_locked_plays": self.opp_locked_plays,
+            "opponent_cycle_drifts": self.opp_drifts,
+            "cycle_drifts": self.own_mismatches + self.opp_drifts,
+            "placement_samples": len(errors),
+            "placement_misses": misses,
+            "placement_error_tiles": None if mean_error is None else round(mean_error, 3),
+        }
+
+
+def run(args) -> int:
+    import cv2
+
+    root = Path(__file__).resolve().parents[1]
+    arena = load_arena(args.arena)
+    catalog = load_catalog(args.cards)
+    source = WindowCaptureSource(args.window_title, viewport_crop=arena.viewport_crop)
+    policy = build_policy(args, catalog, arena, root)
+    belief = BeliefEngine(catalog.costs(), catalog.evo_map(), catalog.crown_table())
+    hud = HudReader(catalog, build_card_classifier(root / "assets" / "cards"))
+    pure = resolve_pure_model(
+        "firstlight" if type(policy).__name__ == "FirstLightPolicy" else args.policy,
+        pure_model=bool(args.pure_model),
+        use_tactical_guard=bool(args.use_tactical_guard),
+    )
+    live = args.mode == "live"
+    driver = (
+        build_driver(
+            args.driver,
+            arena,
+            args.maatouch_host,
+            args.maatouch_port,
+            args.window_title,
+            args.adb_serial,
+        )
+        if live
+        else None
+    )
+    engine = Engine(
+        belief,
+        policy,
+        catalog,
+        arena,
+        hud=hud,
+        humanizer=Humanizer(),
+        driver=driver,
+        execute=live,
+        pace=live,
+        bc_weights=None,
+        pure_model=pure,
+    )
+    started = time.perf_counter()
+    last_print = started
+    fps_origin = started
+    fps_frames = 0
+    last_preview = None
+    window = "cr-agent dry-run"
+    overlay_dir = Path(args.overlay_dir) if args.overlay_dir else None
+    if overlay_dir is not None:
+        overlay_dir.mkdir(parents=True, exist_ok=True)
+    meter = None
+    if args.metrics_log or args.max_matches:
+        meter = LiveMeter(
+            Path(args.metrics_log) if args.metrics_log else None,
+            catalog,
+            max_matches=args.max_matches,
+        )
+    mode_label = "LIVE" if live else "DRY-RUN"
+    overlay_index = 0
+    try:
+        source.open()
+        while True:
+            frame = None
+            result = None
+            failure = None
+            action = wait_action()
+            gesture = None
+            canvas = None
+            try:
+                if live and emergency_stop_requested():
+                    print("緊急停止")
+                    release_all(driver)
+                    return 0
+                frame = source.grab()
+                elapsed = time.perf_counter() - started
+                result = engine.tick_frame(frame, elapsed)
+                action, gesture = suppress_off_battle(result.state, result.action, result.gesture)
+                if not live or overlay_dir is not None:
+                    canvas = draw_debug(frame.image, arena, result.state, gesture, mode_label)
+            except KeyboardInterrupt:
+                raise
+            except Exception as exc:
+                failure = exc
+                if not live and frame is not None and getattr(frame, "image", None) is not None:
+                    canvas = cv2.cvtColor(frame.image, cv2.COLOR_RGB2BGR)
+            now = time.perf_counter()
+            fps_frames += 1
+            fps_span = now - fps_origin
+            fps_value = fps_frames / fps_span if fps_span > 0 else 0.0
+            played = result is not None and result.state.screen == "battle" and action.kind == "play"
+            due = now - last_print >= 1.0
+            if result is not None and (played or due):
+                cap_ms = float(result.timings_ms.get("cap", source.last_capture_ms))
+                print(format_status_log(fps_value, cap_ms, result.timings_ms, result.state))
+                if played:
+                    decided = _unwrap_firstlight(policy)
+                    detail = getattr(decided, "last_decision", {}) if decided is not None else {}
+                    backend = "none"
+                    if driver is not None and hasattr(driver, "backend_name"):
+                        backend = driver.backend_name()
+                    line = format_play_diag(action, detail, backend, result.state.hand)
+                    if line is not None:
+                        print(line)
+                if due:
+                    fps_frames = 0
+                    fps_origin = now
+                last_print = now
+            elif due:
+                print(f"fps={fps_value:.1f} cap={source.last_capture_ms:.1f}ms capture_failed {failure}")
+                fps_frames = 0
+                fps_origin = now
+                last_print = now
+            if meter is not None and result is not None:
+                meter.observe(result.state, action)
+                if meter.finished:
+                    print(json.dumps(meter.summary(), ensure_ascii=False), flush=True)
+                    return 0
+            if overlay_dir is not None and canvas is not None and result is not None and result.state.screen == "battle":
+                overlay_index += 1
+                frame_name = f"f{overlay_index:06d}.jpg"
+                save_overlay_and_raw(overlay_dir, frame_name, canvas, frame.image)
+                record = prediction_record(result.state)
+                record["frame"] = frame_name
+                write_sidecar(sidecar_path(overlay_dir, frame_name), record)
+            if not live:
+                key, last_preview = pump_preview(window, canvas, last_preview)
+                if key in (27, ord("q")):
+                    return 0
+    except KeyboardInterrupt:
+        print("中斷")
+        return 0
+    finally:
+        if live:
+            release_all(driver)
+        source.close()
+        if not live:
+            cv2.destroyAllWindows()
+
+
+def replay_overlay_dir(overlay_dir: str | Path, arena_path: str, cards_path: str) -> int:
+    """把已存的畫面再跑一次感知，逐幀寫 sidecar。給評估用，不送點擊。"""
+
+    import cv2
+
+    from cr_agent.perception.capture import Frame
+    from cr_agent.policy.base import WaitPolicy
+
+    folder = Path(overlay_dir)
+    files = sorted(folder.glob("f*.jpg"))
+    if not files:
+        raise SystemExit(f"{folder} 沒有 f*.jpg")
+    root = Path(__file__).resolve().parents[1]
+    arena = load_arena(arena_path)
+    catalog = load_catalog(cards_path)
+    belief = BeliefEngine(catalog.costs(), catalog.evo_map(), catalog.crown_table())
+    hud = HudReader(catalog, build_card_classifier(root / "assets" / "cards"))
+    engine = Engine(
+        belief,
+        WaitPolicy(),
+        catalog,
+        arena,
+        hud=hud,
+        execute=False,
+        pace=False,
+    )
+    written = 0
+    for index, path in enumerate(files, start=1):
+        bgr = cv2.imread(str(path))
+        if bgr is None:
+            raise SystemExit(f"讀不到 {path.name}")
+        rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+        elapsed = index / 20.0
+        frame = Frame(rgb, int(rgb.shape[1]), int(rgb.shape[0]), elapsed)
+        result = engine.tick_frame(frame, elapsed)
+        record = prediction_record(result.state)
+        record["frame"] = path.name
+        write_sidecar(sidecar_path(folder, path.name), record)
+        written += 1
+        if index == 1 or index % 50 == 0 or index == len(files):
+            print(f"sidecar {index}/{len(files)} {path.name} {record['screen']}", flush=True)
+    return written
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description="實機感知與操作。預設 dry-run，不送點擊。")
+    parser.add_argument("--window-title", required=True, help="模擬器視窗標題關鍵字")
+    parser.add_argument("--driver", choices=("sendinput", "maatouch"), default="sendinput")
+    parser.add_argument("--mode", choices=("dry-run", "live"), default="dry-run")
+    parser.add_argument(
+        "--policy",
+        choices=("auto", "firstlight", "bc", "rule"),
+        default="auto",
+        help="auto 依序嘗試 FirstLight 權重、bc_policy.pt、規則",
+    )
+    parser.add_argument(
+        "--firstlight-model",
+        choices=("everlight", "hog26", "general", "il", "everlight_vision_ppo"),
+        default="everlight",
+    )
+    parser.add_argument(
+        "--pure-model",
+        action="store_true",
+        help="跳過 TacticalGuard。--policy 解析成 firstlight 時本來就會開。",
+    )
+    parser.add_argument(
+        "--use-tactical-guard",
+        action="store_true",
+        help="即使是 FirstLight 也套用斬殺接管與幾何吸點。",
+    )
+    parser.add_argument("--arena", default="configs/arena_calibration.yaml")
+    parser.add_argument("--cards", default="configs/cards.yaml")
+    parser.add_argument("--maatouch-host", default="127.0.0.1")
+    parser.add_argument("--maatouch-port", type=int, default=1111)
+    parser.add_argument(
+        "--adb-serial",
+        default=None,
+        help="手動指定 ADB 序號。未指定時先看 adb devices，再試 MuMu 常見埠。",
+    )
+    parser.add_argument("--temperature", type=float, default=0.0, help="0 為確定性 argmax；大於 0 才做溫度採樣。")
+    parser.add_argument("--overlay-dir", default=None, help="對戰中把帶讀數的畫面逐幀存成 jpg。")
+    parser.add_argument("--metrics-log", default=None, help="合法出牌、牌序、落點的 jsonl。")
+    parser.add_argument("--max-matches", type=int, default=0, help="打完這麼多局就停。0 表示一直跑。")
+    return parser
+
+
+def main() -> int:
+    return run(build_parser().parse_args())
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())

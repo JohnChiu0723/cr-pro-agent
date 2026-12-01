@@ -1,0 +1,424 @@
+"""主迴圈：觀測進來，信念與決策出去。預設不送觸控。"""
+
+from __future__ import annotations
+
+import time
+from dataclasses import dataclass, field
+
+from cr_agent.estimator.belief_engine import BeliefEngine
+from cr_agent.estimator.clock import multiplier
+from cr_agent.exec.humanizer import Gesture, Humanizer
+from cr_agent.perception.detector import ColorBlobUnitDetector, Detection, Detector, select_detector
+from cr_agent.perception.hp_reader import (
+    DigitTemplateReader,
+    digit_band_roi,
+    estimate_tower_abs_hp,
+    hp_ratio,
+    ratio_above_bbox,
+)
+from cr_agent.perception.hud_reader import HudReader, crop, detect_screen_state, is_settlement_screen
+from cr_agent.perception.tracks import DeploymentTracker
+from cr_agent.perception.unit_tracker import UnitTracker
+from cr_agent.policy.base import Policy
+from cr_agent.estimator.opponent_elixir import collapse_swarm_plays
+from cr_agent.state.schemas import (
+    ActionCommand,
+    CardSlot,
+    DamageEvent,
+    GameState,
+    TowerState,
+    UnitState,
+    wait_action,
+)
+from cr_agent.state.tables import ArenaCalibration, Catalog, resolve_card_name
+
+
+# 拖牌、法術光或扣費閃白會讓聖水槽短暫對不上。進對戰立即生效；
+# 離開對戰要連續這麼多幀都判成非對戰，才真正切過去。
+BATTLE_EXIT_FRAMES = 20
+
+
+@dataclass
+class Observation:
+    elapsed_s: float
+    own_elixir: float
+    hand: tuple[CardSlot, ...]
+    overtime: bool = False
+    time_left_s: float | None = None
+    next_card: CardSlot | None = None
+    units: tuple[UnitState, ...] = ()
+    towers: dict = field(default_factory=dict)
+    screen: str = "battle"
+    projectiles: tuple[str, ...] = ()
+    enemy_plays: tuple[tuple[str, bool | None], ...] = ()
+    damages: tuple[DamageEvent, ...] = ()
+    own_plays: tuple[tuple[str, bool | None], ...] = ()
+    complexity: float = 0.0
+
+
+@dataclass
+class TickResult:
+    state: GameState
+    action: ActionCommand
+    gesture: Gesture | None
+    timings_ms: dict[str, float]
+
+
+class Engine:
+    def __init__(
+        self,
+        belief: BeliefEngine,
+        policy: Policy,
+        catalog: Catalog | None = None,
+        calibration: ArenaCalibration | None = None,
+        detector: Detector | None = None,
+        hud: HudReader | None = None,
+        humanizer: Humanizer | None = None,
+        driver=None,
+        *,
+        execute: bool = False,
+        pace: bool = True,
+        tracker: DeploymentTracker | None = None,
+        digit_reader: DigitTemplateReader | None = None,
+        engine_path: str = "models/detector.engine",
+        bc_weights: str | None = "models/bc_policy.pt",
+        pure_model: bool = False,
+        unit_tracker: UnitTracker | None = None,
+    ) -> None:
+        self.belief = belief
+        self.pure_model = bool(pure_model)
+        self.policy = adopt_bc_policy(policy, bc_weights, pure_model=self.pure_model)
+        self.catalog = catalog
+        self.calibration = calibration
+        if detector is None:
+            detector = select_detector(engine_path, calibration)
+        self.detector = detector
+        self.hud = hud
+        self.digit_reader = digit_reader if digit_reader is not None else DigitTemplateReader()
+        self.humanizer = humanizer
+        self.driver = driver
+        self.execute = execute
+        self.pace = pace
+        self.tracker = tracker or DeploymentTracker()
+        self.unit_tracker = unit_tracker if unit_tracker is not None else UnitTracker()
+        self._spell_at: dict[str, float] = {}
+        self._screen = "non_battle"
+        self._non_battle_frames = 0
+
+    def tick_observation(self, obs: Observation) -> TickResult:
+        started = time.perf_counter()
+        if obs.screen != "battle":
+            # 結算、寶箱、大廳沒有可出的牌。不記單位，也不把策略的出牌送出去。
+            quiet = Observation(
+                elapsed_s=obs.elapsed_s,
+                own_elixir=obs.own_elixir,
+                hand=obs.hand,
+                overtime=obs.overtime,
+                time_left_s=obs.time_left_s,
+                next_card=obs.next_card,
+                units=(),
+                towers={},
+                screen=obs.screen,
+            )
+            state = self._state_from(quiet)
+            ingest_ms = (time.perf_counter() - started) * 1000.0
+            return TickResult(
+                state,
+                wait_action(),
+                None,
+                {"ingest": ingest_ms, "decide": 0.0, "execute": 0.0},
+            )
+        self._ingest(obs)
+        ingest_ms = (time.perf_counter() - started) * 1000.0
+        state = self._state_from(obs)
+        decided = time.perf_counter()
+        # 感知每幀都更新。策略若自帶節拍閘，沒到點就回 wait，這裡不再改寫出牌。
+        action = self.policy.choose(state)
+        decide_ms = (time.perf_counter() - decided) * 1000.0
+        gesture = None
+        exec_ms = 0.0
+        if (
+            self.humanizer is not None
+            and self.calibration is not None
+            and action.kind == "play"
+            and state.screen == "battle"
+        ):
+            began = time.perf_counter()
+            gesture = self._gesture(state, action, obs)
+            if gesture is not None and self.execute and self.driver is not None:
+                self.driver.send(gesture, pace=self.pace)
+            exec_ms = (time.perf_counter() - began) * 1000.0
+        return TickResult(
+            state,
+            action,
+            gesture,
+            {"ingest": ingest_ms, "decide": decide_ms, "execute": exec_ms},
+        )
+
+    def _hold_battle(self, detected: str, *, settlement: bool = False) -> str:
+        """進 battle 立刻算。已經在 battle 時，要連續多幀 non_battle 才離開。
+
+        三冠結算不套這段等待。聖水條還在的結算畫面要立刻停手。
+        """
+        if settlement:
+            self._screen = "non_battle"
+            self._non_battle_frames = 0
+            return "non_battle"
+        if detected == "battle":
+            self._screen = "battle"
+            self._non_battle_frames = 0
+            return "battle"
+        if self._screen != "battle":
+            self._screen = "non_battle"
+            self._non_battle_frames = 0
+            return "non_battle"
+        self._non_battle_frames += 1
+        if self._non_battle_frames < BATTLE_EXIT_FRAMES:
+            return "battle"
+        self._screen = "non_battle"
+        self._non_battle_frames = 0
+        return "non_battle"
+
+    def tick_frame(self, frame, elapsed_s: float, *, overtime: bool = False) -> TickResult:
+        image = None if frame is None else getattr(frame, "image", None)
+        settlement = is_settlement_screen(image) if image is not None else False
+        detected_screen = detect_screen_state(image) if image is not None else "non_battle"
+        screen = self._hold_battle(detected_screen, settlement=settlement)
+        detected = time.perf_counter()
+        if screen != "battle":
+            tracked = []
+            fresh: list[UnitState] = []
+            self.unit_tracker.reset()
+        elif isinstance(self.detector, ColorBlobUnitDetector):
+            units = self.unit_tracker.update(self.detector.detect_units(frame))
+            tracked, fresh = self.tracker.update(units)
+        else:
+            detections = self.detector.detect(frame)
+            units = self.unit_tracker.update([self._unit_from_detection(frame, det) for det in detections])
+            tracked, fresh = self.tracker.update(units)
+        detect_ms = (time.perf_counter() - detected) * 1000.0
+        enemy_plays: list[tuple[str, bool | None]] = []
+        projectiles: list[str] = []
+        own_plays: list[tuple[str, bool | None]] = []
+        for unit in fresh:
+            if unit.category == "tower_troop" or not self._counts(unit.name):
+                continue
+            evolved: bool | None = True if unit.evolved or unit.category == "evolution" else None
+            if unit.category == "spell_projectile":
+                if unit.side == "enemy":
+                    projectiles.append(unit.name)
+                continue
+            if unit.side == "enemy":
+                enemy_plays.append((unit.name, evolved))
+            elif unit.side == "ally":
+                own_plays.append((unit.name, evolved))
+        spawn_counts = self._spawn_counts()
+        enemy_plays = collapse_swarm_plays(enemy_plays, spawn_counts)
+        own_plays = collapse_swarm_plays(own_plays, spawn_counts)
+        hand, nxt, elixir = self._read_hud(frame)
+        towers = self._read_towers(frame)
+        obs = Observation(
+            elapsed_s=elapsed_s,
+            own_elixir=elixir,
+            hand=hand,
+            overtime=overtime,
+            next_card=nxt,
+            units=() if screen != "battle" else tuple(tracked),
+            towers={} if screen != "battle" else towers,
+            screen=screen,
+            projectiles=() if screen != "battle" else tuple(projectiles),
+            enemy_plays=tuple(enemy_plays),
+            own_plays=tuple(own_plays),
+        )
+        result = self.tick_observation(obs)
+        result.timings_ms["detect"] = detect_ms
+        grab_s = 0.0 if frame is None else float(getattr(frame, "grab_s", 0.0) or 0.0)
+        result.timings_ms["cap"] = grab_s * 1000.0
+        return result
+
+    def _counts(self, name: str) -> bool:
+        if self.catalog is None:
+            return True
+        stats = self.catalog.get(name)
+        return stats is not None and stats.counts_as_play and stats.cost > 0
+
+    def _ingest(self, obs: Observation) -> None:
+        for name, evolved in obs.enemy_plays:
+            self.belief.observe_card(obs.elapsed_s, name, evolved)
+        for spell in obs.projectiles:
+            self._note_spell(obs.elapsed_s, spell)
+        # 同一幀已經看到投射物時，掉血算它造成的，不再反推第二張法術。
+        if not obs.projectiles:
+            for damage in obs.damages:
+                self.belief.attribute_damage(
+                    obs.elapsed_s,
+                    damage.amount,
+                    explained_by_unit=damage.explained_by_unit,
+                )
+        if self.hud is not None:
+            for name, evolved in obs.own_plays:
+                self.hud.note_play(name, evolved)
+        self.belief.advance_to(obs.elapsed_s)
+
+    def _note_spell(self, elapsed_s: float, spell: str) -> None:
+        last = self._spell_at.get(spell, -999.0)
+        if elapsed_s - last < 0.5:
+            return
+        self._spell_at[spell] = elapsed_s
+        self.belief.observe_card(elapsed_s, spell)
+
+    def _state_from(self, obs: Observation) -> GameState:
+        return GameState(
+            elapsed_s=self.belief.elapsed,
+            phase=multiplier(self.belief.elapsed),
+            own_elixir=obs.own_elixir,
+            hand=obs.hand,
+            opponent_elixir=self.belief.elixir_interval(),
+            opponent_cycle=self.belief.cycle_state(),
+            time_left_s=obs.time_left_s,
+            overtime=obs.overtime,
+            next_card=obs.next_card,
+            units=obs.units,
+            towers=dict(obs.towers),
+            screen=obs.screen,
+        )
+
+    def _gesture(self, state: GameState, action: ActionCommand, obs: Observation) -> Gesture | None:
+        assert self.humanizer is not None and self.calibration is not None
+        assert action.card_slot is not None and action.target_x is not None and action.target_y is not None
+        slot_xy = self.calibration.slots[action.card_slot]
+        target_xy = self.calibration.arena_to_screen(action.target_x, action.target_y)
+        names = tuple(slot.name for slot in state.hand)
+        mode = "drag" if type(self.driver).__name__ == "MaatouchDriver" else None
+        return self.humanizer.plan(
+            action,
+            slot_xy,
+            target_xy,
+            state.own_elixir,
+            names,
+            complexity=obs.complexity,
+            mode=mode,
+        )
+
+    def _unit_from_detection(self, frame, det: Detection) -> UnitState:
+        if self.calibration is not None:
+            px = frame.origin_x + det.foot_x_norm * frame.width
+            py = frame.origin_y + det.foot_y_norm * frame.height
+            x, y = self.calibration.screen_to_arena(px, py)
+        else:
+            x = det.foot_x_norm * 18.0
+            y = (1.0 - det.foot_y_norm) * 32.0
+        hp = None
+        image = getattr(frame, "image", None)
+        if image is not None:
+            hp = ratio_above_bbox(image, det.bbox)
+        return UnitState(
+            name=resolve_card_name(det.name),
+            category=det.category,
+            side=det.side or "unknown",
+            x=x,
+            y=y,
+            hp_ratio=hp,
+            evolved=det.evolved,
+            air=det.air,
+            bbox=tuple(float(v) for v in det.bbox),
+        )
+
+    def _read_hud(self, frame) -> tuple[tuple[CardSlot, ...], CardSlot | None, float]:
+        blank = tuple(CardSlot(index, None, 0, False) for index in range(4))
+        if self.hud is None or self.calibration is None or len(self.calibration.hand_rois) != 4:
+            return blank, None, 0.0
+        image = getattr(frame, "image", None)
+        if image is None:
+            return blank, None, 0.0
+        slots = tuple(
+            self.hud.read_slot(crop(image, roi), index)
+            for index, roi in enumerate(self.calibration.hand_rois)
+        )
+        nxt = None
+        if self.calibration.next_roi is not None:
+            nxt = self.hud.read_slot(crop(image, self.calibration.next_roi), -1)
+        elixir = 0.0
+        if self.calibration.elixir_roi is not None:
+            value = self.hud.read_elixir(image, self.calibration.elixir_roi)
+            if value is not None:
+                elixir = value
+        return slots, nxt, elixir
+
+    def _spawn_counts(self) -> dict[str, int]:
+        if self.catalog is None:
+            return {}
+        return {name: card.spawn_count for name, card in self.catalog.cards.items()}
+
+    def _read_towers(self, frame) -> dict[str, TowerState]:
+        if self.calibration is None:
+            return {}
+        image = getattr(frame, "image", None)
+        if image is None:
+            return {}
+        level = self.calibration.tower_level
+        towers: dict[str, TowerState] = {}
+        for name, roi in self.calibration.tower_rois.items():
+            patch = crop(image, roi)
+            ratio = hp_ratio(patch)
+            digits = None
+            if self.digit_reader is not None:
+                digits = self.digit_reader.read(crop(image, digit_band_roi(roi)))
+            hp = digits
+            if hp is None and ratio is not None:
+                hp = estimate_tower_abs_hp(ratio, name, level)
+            troop = "king" if "king" in name else "princess"
+            towers[name] = TowerState(hp=None if hp is None else float(hp), hp_ratio=ratio, troop=troop)
+        return towers
+
+
+def _bc_weights_path(weights_path: str | None):
+    from pathlib import Path
+
+    if not weights_path:
+        return None
+    path = Path(weights_path)
+    if path.is_file():
+        return path
+    packaged = Path(__file__).resolve().parents[3] / weights_path
+    if packaged.is_file():
+        return packaged
+    return None
+
+
+def adopt_bc_policy(policy: Policy, weights_path: str | None, *, pure_model: bool = False) -> Policy:
+    """models/bc_policy.pt 存在時，用 BCPolicy 換掉過渡期的 RulePolicy，並保留神經網路落點。
+
+    純模型模式把 FirstLight 從 TacticalGuard 裡拆出來，斬殺與幾何吸點都不介入。
+    """
+    inner = getattr(policy, "inner", None)
+    if pure_model:
+        if type(policy).__name__ == "FirstLightPolicy":
+            return policy
+        if inner is not None and type(inner).__name__ == "FirstLightPolicy":
+            return inner
+    if inner is not None and type(inner).__name__ == "FirstLightPolicy":
+        # 手動留下護欄時，FirstLight 的落點仍做貼近幾何校準。
+        policy.bypass_geometry_snap = False
+        return policy
+    from cr_agent.policy.bc_policy import BCPolicy
+    from cr_agent.policy.rule_policy import RulePolicy
+    from cr_agent.policy.tactical_guard import TacticalGuard
+
+    if isinstance(policy, TacticalGuard) and isinstance(policy.inner, BCPolicy):
+        policy.bypass_geometry_snap = True
+        return policy
+    replaces_rule = isinstance(policy, RulePolicy) or (
+        isinstance(policy, TacticalGuard) and isinstance(policy.inner, RulePolicy)
+    )
+    if not replaces_rule:
+        return policy
+    path = _bc_weights_path(weights_path)
+    if path is None:
+        return policy
+    loaded = BCPolicy.load(str(path))
+    if isinstance(policy, RulePolicy):
+        return loaded
+    policy.inner = loaded
+    policy.bypass_geometry_snap = True
+    return policy

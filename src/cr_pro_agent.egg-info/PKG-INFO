@@ -1,0 +1,18 @@
+Metadata-Version: 2.4
+Name: cr-pro-agent
+Version: 0.1.0
+Summary: 本地端皇室戰爭視覺決策與擬人化操作
+Requires-Python: >=3.12
+Requires-Dist: numpy>=1.26
+Requires-Dist: opencv-python>=4.9
+Requires-Dist: pyyaml>=6
+Requires-Dist: bettercam>=1.0.0; sys_platform == "win32"
+Provides-Extra: config
+Requires-Dist: pyyaml>=6; extra == "config"
+Provides-Extra: vision
+Requires-Dist: bettercam>=1.0.0; extra == "vision"
+Provides-Extra: train
+Requires-Dist: torch>=2.2; extra == "train"
+Provides-Extra: dev
+Requires-Dist: pytest>=8; extra == "dev"
+Requires-Dist: pyyaml>=6; extra == "dev"

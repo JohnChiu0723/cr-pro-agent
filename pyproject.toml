@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cr-pro-agent"
+version = "0.1.0"
+description = "本地端皇室戰爭視覺決策與擬人化操作"
+requires-python = ">=3.12"
+dependencies = [
+  "numpy>=1.26",
+  "opencv-python>=4.9",
+  "pyyaml>=6",
+  "bettercam>=1.0.0; sys_platform == 'win32'",
+  "mss>=9.0; sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+config = ["pyyaml>=6"]
+vision = ["bettercam>=1.0.0"]
+train = ["torch>=2.2", "torchvision>=0.17", "ultralytics>=8.3"]
+dev = ["pytest>=8", "pyyaml>=6"]
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+pythonpath = ["src"]
+testpaths = ["tests"]

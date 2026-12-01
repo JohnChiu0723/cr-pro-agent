@@ -1,0 +1,69 @@
+{
+  "models": {
+    "general": {
+      "file": "general.pt",
+      "source_branch": "main",
+      "source_commit": "4c82496ad5af49a3c7ea2392f26ff7bac33d9707",
+      "source_path": "checkpoints/General/checkpoint-step-00000460.pt",
+      "has_20_tick_delay": false,
+      "network": {
+        "lstm_hidden_dim": 512,
+        "lstm_input_dim": 512,
+        "spatial_hidden_channels": 64,
+        "spatial_res_blocks": 3,
+        "card_runtime_feature_dim": 16,
+        "transformer_layers": 4,
+        "decoder_hidden_dim": 512
+      }
+    },
+    "il": {
+      "file": "il.pt",
+      "source_branch": "main",
+      "source_commit": "4c82496ad5af49a3c7ea2392f26ff7bac33d9707",
+      "source_path": "checkpoints/IL/checkpoint-step-00029396.pt",
+      "has_20_tick_delay": false,
+      "network": {
+        "lstm_hidden_dim": 512,
+        "lstm_input_dim": 512,
+        "spatial_hidden_channels": 64,
+        "spatial_res_blocks": 3,
+        "card_runtime_feature_dim": 16,
+        "transformer_layers": 4,
+        "decoder_hidden_dim": 512
+      }
+    },
+    "hog26": {
+      "file": "hog26.pt",
+      "source_branch": "main",
+      "source_commit": "4c82496ad5af49a3c7ea2392f26ff7bac33d9707",
+      "source_path": "checkpoints/2_6hog_expert/hog26-specialist2.pt",
+      "has_20_tick_delay": false,
+      "network": {
+        "lstm_hidden_dim": 512,
+        "lstm_input_dim": 512,
+        "spatial_hidden_channels": 64,
+        "spatial_res_blocks": 3,
+        "card_runtime_feature_dim": 16,
+        "transformer_layers": 4,
+        "decoder_hidden_dim": 512
+      }
+    },
+    "everlight": {
+      "file": "everlight.pt",
+      "source_branch": "yes-delay",
+      "source_commit": "d29716d57ee32a9d39ff92bf513aea1b0f3f1d23",
+      "source_path": "checkpoints/Everlight/v15-general-il100-kl5e-2-v80.pt",
+      "has_20_tick_delay": true,
+      "network": {
+        "lstm_hidden_dim": 768,
+        "lstm_input_dim": 768,
+        "spatial_hidden_channels": 128,
+        "spatial_res_blocks": 5,
+        "card_runtime_feature_dim": 21,
+        "transformer_layers": 4,
+        "decoder_hidden_dim": 512,
+        "delay_aware_legality": true
+      }
+    }
+  }
+}

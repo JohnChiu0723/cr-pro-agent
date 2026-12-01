@@ -1,0 +1,19 @@
+numpy>=1.26
+opencv-python>=4.9
+pyyaml>=6
+
+[:sys_platform == "win32"]
+bettercam>=1.0.0
+
+[config]
+pyyaml>=6
+
+[dev]
+pytest>=8
+pyyaml>=6
+
+[train]
+torch>=2.2
+
+[vision]
+bettercam>=1.0.0
