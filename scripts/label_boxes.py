@@ -110,6 +110,22 @@ def save_boxes(path: Path, boxes, width: int, height: int) -> None:
 
 
 def main() -> int:
+    import argparse
+
+    parser = argparse.ArgumentParser(description="只用滑鼠的標框工具")
+    parser.add_argument(
+        "--workdir",
+        default=str(ROOT / "data" / "annotation"),
+        help="標註工作區（內含 images/ 與 labels/）。預設 data/annotation",
+    )
+    args = parser.parse_args()
+    global IMAGES, LABELS
+    IMAGES = Path(args.workdir) / "images"
+    LABELS = Path(args.workdir) / "labels"
+
+    if not IMAGES.is_dir():
+        print(f"找不到圖片目錄：{IMAGES}\n請用 --workdir 指向正確工作區（例如 data/annotation 或 data/annotation_spear）")
+        return 2
     files = sorted(IMAGES.glob("*.jpg"), key=lambda path: path.name)
     if not files:
         print(f"{IMAGES} 沒有 jpg")
