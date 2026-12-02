@@ -418,8 +418,10 @@ class Engine:
 
     def _unit_from_detection(self, frame, det: Detection) -> UnitState:
         if self.calibration is not None:
-            px = frame.origin_x + det.foot_x_norm * frame.width
-            py = frame.origin_y + det.foot_y_norm * frame.height
+            # Detection 腳點是擷取畫面內的正規化位置，arena ROI 也是畫面內座標。
+            # 桌面客戶區原點（Frame.origin_*）不得加進來，否則會把整張棋盤偏移。
+            px = det.foot_x_norm * frame.width
+            py = det.foot_y_norm * frame.height
             x, y = self.calibration.screen_to_arena(px, py)
         else:
             x = det.foot_x_norm * 18.0

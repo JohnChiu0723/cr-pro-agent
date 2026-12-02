@@ -41,6 +41,10 @@ class FirstLightPolicy:
         self.policy_steps = 0
         self.last_decision: dict[str, float | int | str | None] = {}
         self.rollout_sink: list | None = None
+        # 預設關閉的逐幀決策追蹤。只有 trace_enabled 時才填 last_trace。
+        self.trace_enabled = False
+        self.last_trace: dict = {}
+        self._last_backend = ""
 
     @classmethod
     def load(
@@ -99,10 +103,22 @@ class FirstLightPolicy:
         last = self._last_policy_s
         rewound = last is not None and elapsed + 1e-3 < float(last)
         if state.screen == "battle" and not rewound and not self._policy_due(elapsed):
+            if self.trace_enabled:
+                self.last_trace = {
+                    "inferred": False,
+                    "reason": "policy_clock",
+                    "policy_steps": self.policy_steps,
+                }
             return ActionCommand("wait", reason="policy_clock")
         if state.screen != "battle":
             self._reset_memory()
             self.adapter.note_time(state)
+            if self.trace_enabled:
+                self.last_trace = {
+                    "inferred": False,
+                    "reason": "non_battle",
+                    "policy_steps": self.policy_steps,
+                }
             return wait_action()
         if self.adapter.needs_reset(state):
             self._reset_memory()
@@ -117,13 +133,25 @@ class FirstLightPolicy:
                 cell=self._recurrent.cell.detach().float().cpu().clone(),
             )
         self.net.eval()
-        with torch.inference_mode():
-            output = self._act(batch)
-            self._keep_state(output.next_state)
+        try:
+            with torch.inference_mode():
+                output = self._act(batch)
+                self._keep_state(output.next_state)
+        except Exception as exc:
+            if self.trace_enabled:
+                self.last_trace = {
+                    "inferred": False,
+                    "reason": "exception",
+                    "exception": f"{type(exc).__name__}: {exc}",
+                    "policy_steps": self.policy_steps,
+                }
+            raise
         self._last_policy_s = float(state.elapsed_s)
         self.policy_steps += 1
         self._remember_decision(output, plan)
         command = self.adapter.command_from(output, plan)
+        if self.trace_enabled:
+            self.last_trace = self._decision_trace(batch, output, command)
         if prior is not None:
             self._stash_rollout(batch, output, prior)
         return command
@@ -170,16 +198,19 @@ class FirstLightPolicy:
         sample = self.temperature > 0.0
         if self._graphs_disabled or self.device.type != "cuda":
             moved = batch.to(self.device) if batch.groups.mask.device != self.device else batch
+            self._last_backend = "cpu" if self.device.type != "cuda" else "eager"
             return self._run_net(moved, sample=sample)
         key = _shape_key(batch)
         slot = self._graphs.get(key)
         if sample:
             seed = batch if batch.groups.mask.device.type == "cuda" else batch.to(self.device)
+            self._last_backend = "eager_sample"
             return self._run_net(seed, sample=True)
         if slot is None:
             seed = batch if batch.groups.mask.device.type == "cuda" else batch.to(self.device)
             slot = self._capture(seed, key)
             if slot is None:
+                self._last_backend = "eager"
                 return self._run_net(seed, sample=False)
         try:
             _copy_into(slot["batch"], batch)
@@ -191,7 +222,9 @@ class FirstLightPolicy:
             self._graphs_disabled = True
             self._graphs.clear()
             seed = batch if batch.groups.mask.device.type == "cuda" else batch.to(self.device)
+            self._last_backend = "eager_fallback"
             return self._run_net(seed, sample=False)
+        self._last_backend = "cuda_graph"
         return slot["output"]
 
     def _run_net(self, batch, *, sample: bool):
@@ -240,6 +273,52 @@ class FirstLightPolicy:
             "card": item.get("name"),
             "legal_tiles": int(item.get("legal_tiles", 0)),
         }
+
+    def _decision_trace(self, batch, output, command) -> dict:
+        """推論成功那一幀的追蹤：gate、有效候選、解碼結果與後端。"""
+        gate = int(output.actions.gate[0].item())
+        count = int(output.actions.micro_action_count[0].item())
+        legal_candidates, can_play = self._shadow_legal(batch)
+        decoded = None
+        if command.kind == "play" and command.card_slot is not None:
+            decoded = {
+                "slot": int(command.card_slot),
+                "x": round(float(command.target_x), 2),
+                "y": round(float(command.target_y), 2),
+            }
+        return {
+            "inferred": True,
+            "policy_steps": self.policy_steps,
+            "backend": self._last_backend,
+            "gate": gate,
+            "micro_actions": count,
+            "model_kind": "play" if gate == 1 and count > 0 else "wait",
+            "legal_candidates": legal_candidates,
+            "can_play": can_play,
+            "decoded": decoded,
+        }
+
+    def _shadow_legal(self, batch):
+        """用模型自己的 ShadowCandidateLegality 算有效候選數，不另寫近似規則。"""
+        try:
+            from cr_agent.policy.firstlight_v4.decoding import (
+                ShadowCandidateLegality,
+                elixir_multiplier_from_match_scalars,
+            )
+
+            net = self.net
+            shadow = ShadowCandidateLegality(
+                batch.candidates,
+                net.config,
+                elixir_multiplier=elixir_multiplier_from_match_scalars(batch.match_scalars),
+                allowed_delay_bins=getattr(net, "_inference_delay_offset_mask", None),
+            )
+            mask = shadow.candidate_mask()
+            count = int(mask.sum().item())
+            return count, bool(count > 0)
+        except Exception:
+            # 拿不到就標未知，不憑 ready 槽數或初步 plan 冒充。
+            return None, None
 
     def _capture(self, batch, key):
         import torch

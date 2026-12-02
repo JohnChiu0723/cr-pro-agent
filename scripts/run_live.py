@@ -85,6 +85,8 @@ def write_sidecar(path: Path, record: dict) -> None:
 
 # 對戰迴圈大約 16fps。raw 只留每秒 2 張，避免一場灌出上萬張原圖。
 RAW_SAVE_INTERVAL_S = 0.5
+# 離開對戰後，等這麼久（單調時鐘）還沒讀到明確勝負，才結成 outcome=null。
+SETTLE_TIMEOUT_S = 5.0
 
 
 def should_save_raw(now: float, last_saved_at: float, *, interval_s: float = RAW_SAVE_INTERVAL_S) -> bool:
@@ -117,6 +119,24 @@ def save_overlay_and_raw(
         [int(cv2.IMWRITE_JPEG_QUALITY), 95],
     )
     return overlay_path, raw_path
+
+
+def save_ending_raw(ending_dir: Path, raw_rgb, screen: str, now: float, seq: int) -> Path:
+    """把沒有 overlay 的 viewport 原圖存進 ending/。檔名帶順序、screen 與單調時間。"""
+    import cv2
+
+    ending_dir = Path(ending_dir)
+    ending_dir.mkdir(parents=True, exist_ok=True)
+    name = f"e{seq:06d}_{screen}_{now:.3f}.jpg"
+    path = ending_dir / name
+    ok = cv2.imwrite(
+        str(path),
+        cv2.cvtColor(raw_rgb, cv2.COLOR_RGB2BGR),
+        [int(cv2.IMWRITE_JPEG_QUALITY), 95],
+    )
+    if not ok:
+        raise RuntimeError(f"寫入終局原圖失敗：{path}")
+    return path
 
 
 def draw_debug(image, arena, state, gesture, mode_label="DRY-RUN"):
@@ -390,7 +410,7 @@ def play_is_hud_legal(state, action) -> bool:
 class LiveMeter:
     """一局裡的合法出牌、牌序漂移、落點誤差。不改感知或決策。"""
 
-    def __init__(self, log_path: Path | None, catalog, *, max_matches: int = 0) -> None:
+    def __init__(self, log_path: Path | None, catalog, *, max_matches: int = 0, clock=None) -> None:
         self.log_path = log_path
         self.catalog = catalog
         self.max_matches = int(max_matches)
@@ -411,29 +431,70 @@ class LiveMeter:
         self.own_mismatches = 0
         self.opp_locked_plays = 0
         self.opp_drifts = 0
+        # 終局判定：進過 battle 才結算，用單調時鐘，不用可能凍結的 state.elapsed_s。
+        self._clock = clock if clock is not None else time.perf_counter
+        self._pending_since: float | None = None
+        self._match_outcome: str | None = None
+        self._terminal_timeout = False
+        self._events: list[dict] = []
         if log_path is not None:
             log_path.parent.mkdir(parents=True, exist_ok=True)
             log_path.write_text("", encoding="utf-8")
 
     def observe(self, state, action) -> None:
         self._frame += 1
-        if state.screen != "battle":
-            self._end_screen = state.screen
-            if self._in_battle:
-                self._close_match()
-            self._in_battle = False
+        screen = state.screen
+        if screen == "battle":
+            if not self._in_battle:
+                self._begin_match()
+            self._in_battle = True
+            # 瞬間誤判又回到原戰鬥：取消待結算，不計局。
+            self._pending_since = None
+            self._rotations(state)
+            self._opponent(state)
+            self._spawns(state)
+            if action.kind == "play":
+                self._play(state, action)
             return
+        # 非對戰畫面
         if not self._in_battle:
-            self._begin_match()
-        self._in_battle = True
-        self._rotations(state)
-        self._opponent(state)
-        self._spawns(state)
-        if action.kind == "play":
-            self._play(state, action)
+            # 開局前的大廳、寶箱等，沒進過 battle，不產生虛構比賽。
+            self._end_screen = screen
+            return
+        if screen in ("victory", "defeat"):
+            self._settle(screen)
+            return
+        # 普通非對戰畫面：先進入待結算，不立即寫 outcome=null。
+        now = self._clock()
+        if self._pending_since is None:
+            self._pending_since = now
+            self._end_screen = None
+            self._events.append({"kind": "non_battle"})
+            return
+        if now - self._pending_since >= SETTLE_TIMEOUT_S:
+            self._settle(None, terminal_timeout=True)
+
+    def _settle(self, outcome: str | None, *, terminal_timeout: bool = False) -> None:
+        self._match_outcome = outcome
+        self._terminal_timeout = terminal_timeout
+        self._end_screen = outcome
+        self._in_battle = False
+        self._pending_since = None
+        self._events.append(
+            {"kind": "outcome", "outcome": outcome} if outcome is not None else {"kind": "timeout"}
+        )
+        self._close_match()
+
+    def take_events(self) -> list[dict]:
+        """跑者迴圈取走這幾幀的終局事件（存原圖用），取走即清空。"""
+        events, self._events = self._events, []
+        return events
 
     def _begin_match(self) -> None:
         self._end_screen = None
+        self._match_outcome = None
+        self._terminal_timeout = False
+        self._pending_since = None
         self._prev_names = None
         self._prev_next = None
         self._stable = 0
@@ -621,8 +682,57 @@ class LiveMeter:
             "placement_samples": len(errors),
             "placement_misses": misses,
             "placement_error_tiles": None if mean_error is None else round(mean_error, 3),
-            "outcome": self._end_screen if self._end_screen in ("victory", "defeat") else None,
+            "outcome": self._match_outcome,
+            "terminal_timeout": self._terminal_timeout,
         }
+
+
+class DecisionTrace:
+    """預設關閉的逐幀決策診斷，跟 metrics 的 jsonl 分開存、格式隔離。"""
+
+    def __init__(self, path: Path | None) -> None:
+        self.path = path
+        self._frame = 0
+        if path is not None:
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.write_text("", encoding="utf-8")
+
+    def next_frame(self) -> int:
+        self._frame += 1
+        return self._frame
+
+    def record(self, row: dict) -> None:
+        if self.path is None:
+            return
+        with self.path.open("a", encoding="utf-8") as handle:
+            handle.write(json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def decision_trace_row(frame_no, mono, state, action, gesture, policy, *, driver_called: bool) -> dict:
+    """同一幀串起：畫面 → 推論 → 模型輸出 → 解碼 → engine 最終動作 → 手勢/驅動。"""
+    hand = [{"name": slot.name, "ready": bool(slot.ready), "cost": int(slot.cost)} for slot in state.hand]
+    row = {
+        "kind": "decision",
+        "frame": frame_no,
+        "mono": round(float(mono), 4),
+        "elapsed_s": round(float(state.elapsed_s), 3),
+        "screen": state.screen,
+        "elixir": round(float(state.own_elixir), 2),
+        "hand": hand,
+    }
+    if policy is not None:
+        row["policy"] = dict(getattr(policy, "last_trace", None) or {})
+    row["engine"] = {
+        "action": action.kind,
+        "reason": getattr(action, "reason", ""),
+        "slot": None if getattr(action, "card_slot", None) is None else int(action.card_slot),
+        "target": None
+        if getattr(action, "target_x", None) is None
+        else [round(float(action.target_x), 2), round(float(action.target_y), 2)],
+    }
+    row["gesture"] = gesture is not None and bool(getattr(gesture, "samples", ()))
+    row["driver_called"] = bool(driver_called)
+    return row
 
 
 def run(args) -> int:
@@ -633,6 +743,10 @@ def run(args) -> int:
     catalog = load_catalog(args.cards)
     source = WindowCaptureSource(args.window_title, viewport_crop=arena.viewport_crop)
     policy = build_policy(args, catalog, arena, root)
+    decision_trace = DecisionTrace(Path(args.decision_trace) if args.decision_trace else None)
+    fl_policy = _unwrap_firstlight(policy)
+    if fl_policy is not None and decision_trace.path is not None:
+        fl_policy.trace_enabled = True
     belief = BeliefEngine(catalog.costs(), catalog.evo_map(), catalog.crown_table())
     hud = HudReader(catalog, build_card_classifier(root / "assets" / "cards"))
     pure = resolve_pure_model(
@@ -676,12 +790,16 @@ def run(args) -> int:
     if overlay_dir is not None:
         overlay_dir.mkdir(parents=True, exist_ok=True)
     meter = None
-    if args.metrics_log or args.max_matches:
+    if args.metrics_log or args.max_matches or overlay_dir is not None:
         meter = LiveMeter(
             Path(args.metrics_log) if args.metrics_log else None,
             catalog,
             max_matches=args.max_matches,
         )
+    ending_dir = None
+    ending_seq = 0
+    if overlay_dir is not None:
+        ending_dir = overlay_dir / "ending"
     mode_label = "LIVE" if live else "DRY-RUN"
     overlay_index = 0
     last_raw_at = 0.0
@@ -740,9 +858,27 @@ def run(args) -> int:
                 last_print = now
             if meter is not None and result is not None:
                 meter.observe(result.state, action)
+                # 終局轉場／勝負／逾時：先存沒有 overlay 的原圖，再判斷是否提前退出。
+                if ending_dir is not None and frame is not None and getattr(frame, "image", None) is not None:
+                    for event in meter.take_events():
+                        ending_seq += 1
+                        save_ending_raw(ending_dir, frame.image, result.state.screen, now, ending_seq)
                 if meter.finished:
                     print(json.dumps(meter.summary(), ensure_ascii=False), flush=True)
                     return 0
+            if decision_trace.path is not None and result is not None:
+                trace_no = decision_trace.next_frame()
+                decision_trace.record(
+                    decision_trace_row(
+                        trace_no,
+                        now,
+                        result.state,
+                        result.action,
+                        result.gesture,
+                        fl_policy,
+                        driver_called=live and result.gesture is not None,
+                    )
+                )
             if overlay_dir is not None and canvas is not None and result is not None and result.state.screen == "battle":
                 overlay_index += 1
                 frame_name = f"f{overlay_index:06d}.jpg"
@@ -851,6 +987,11 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--overlay-dir", default=None, help="對戰中把帶讀數的畫面逐幀存成 jpg。")
     parser.add_argument("--metrics-log", default=None, help="合法出牌、牌序、落點的 jsonl。")
     parser.add_argument("--max-matches", type=int, default=0, help="打完這麼多局就停。0 表示一直跑。")
+    parser.add_argument(
+        "--decision-trace",
+        default=None,
+        help="逐幀決策診斷 jsonl（預設關閉）：推論、gate mask、解碼、engine 最終動作。",
+    )
     return parser
 
 
