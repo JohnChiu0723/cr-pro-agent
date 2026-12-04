@@ -16,7 +16,6 @@ from cr_agent.perception.hud_reader import (
     HAND_TRAY_ROI,
     detect_screen_state,
     is_settlement_screen,
-    read_match_outcome,
 )
 from cr_agent.perception.side import PlayClaims, side_from_arena_y
 from cr_agent.state.schemas import CardSlot, UnitState, play_action, wait_action
@@ -183,16 +182,15 @@ class ScreenStateTests(unittest.TestCase):
             self.assertEqual(engine.tick_frame(blank, 61.0 + index).state.screen, "battle")
         self.assertEqual(engine.tick_frame(blank, 90.0).state.screen, "non_battle")
 
-    def test_winner_banner_on_the_top_is_our_defeat(self):
+    def test_winner_banner_alone_does_not_fabricate_outcome(self):
+        # 舊文字 OCR 已移除：單獨的文字橫幅（無色帶/皇冠）不得報勝負。
         top = _banner("獲勝者！", (180, 220))
-        self.assertEqual(read_match_outcome(top), "defeat")
-        self.assertEqual(detect_screen_state(top), "defeat")
+        self.assertEqual(detect_screen_state(top), "non_battle")
         bottom = _banner("失敗", (220, 860))
-        self.assertEqual(read_match_outcome(bottom), "defeat")
+        self.assertEqual(detect_screen_state(bottom), "non_battle")
         ours = _banner("勝利", (240, 860))
-        self.assertEqual(read_match_outcome(ours), "victory")
+        self.assertEqual(detect_screen_state(ours), "non_battle")
         self.assertEqual(detect_screen_state(_battle_image()), "battle")
-        self.assertIsNone(read_match_outcome(_battle_image()))
 
 
 class _ScriptedDetector:

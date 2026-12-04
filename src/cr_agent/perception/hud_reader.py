@@ -92,6 +92,24 @@ SETTLEMENT_TRAY_BLUE_MAX = 4000
 SETTLEMENT_CROWN_ROW_MIN = 1200
 SETTLEMENT_CROWN_SCORE_MIN = 700
 
+# 完整結算（數皇冠）：上/下色帶與上/下皇冠列 ROI（720×1280）。
+# 色帶只用來辨認「完整結算版面」與「哪列是紅(敵)/藍(我)」，不單獨決定勝負。
+SETTLE_TOP_ROI = (40, 320, 680, 420)
+SETTLE_BOTTOM_ROI = (40, 640, 680, 800)
+CROWN_TOP_ROI = (60, 150, 680, 330)
+CROWN_BOTTOM_ROI = (60, 550, 680, 700)
+# 色帶主色覆蓋比例下限、帶內對色比例上限（以該帶面積為分母）。
+BAND_MAIN_MIN = 0.55
+BAND_OTHER_MAX = 0.10
+# 皇冠模板比對門檻（TM_CCOEFF_NORMED）。
+CROWN_SCORE_MIN = 0.80
+# 皇冠列左錨定三槽（皇冠模板左上 x≈148/313/478，間距 165，槽界取相鄰中點）。
+SLOT_X = ((60, 230), (230, 395), (395, 680))
+# 遮擋判定：槽內「平坦（近均勻）」像素比例（右、下灰階差皆 < FLAT_TOL）超過
+# OCCLUSION_FLAT_MIN 即為被遮擋，無法確認。顏色無關：黑 0／灰 128／棕 (120,70,20) 皆判。
+FLAT_TOL = 3
+OCCLUSION_FLAT_MIN = 0.70
+
 
 def is_elixir_track(red: int, green: int, blue: int) -> bool:
     """聖水條還沒灌到的藍色槽。"""
@@ -171,96 +189,141 @@ def _crown_pink(hue, saturation, value):
     return ((hue <= 20.0) | (hue >= 330.0)) & (saturation >= 0.31) & (value >= 0.31)
 
 
-_WIN_WORDS = ("獲勝者", "勝利", "獲勝")
-_LOSS_WORDS = ("失敗", "戰敗")
-_OUTCOME_TEMPLATES: list[tuple[str, object]] | None = None
+_CROWN_TEMPLATE = None
+_CROWN_TEMPLATE_LOADED = False
 
 
-def _outcome_font():
-    from pathlib import Path
+def _crown_template_gray():
+    """皇冠模板（灰階，遊戲固定金皇冠精靈）。找不到資產回 None（不當空墊）。"""
+    global _CROWN_TEMPLATE, _CROWN_TEMPLATE_LOADED
+    if not _CROWN_TEMPLATE_LOADED:
+        _CROWN_TEMPLATE_LOADED = True
+        import cv2
 
-    for name in ("msjh.ttc", "msyh.ttc", "mingliu.ttc", "msjhbd.ttc"):
-        path = Path("C:/Windows/Fonts") / name
+        path = Path(__file__).resolve().parents[3] / "assets" / "crown_template.png"
         if path.is_file():
-            return path
+            _CROWN_TEMPLATE = cv2.cvtColor(cv2.imread(str(path)), cv2.COLOR_BGR2GRAY)
+    return _CROWN_TEMPLATE
+
+
+def _band_fractions(image):
+    top = crop(image, SETTLE_TOP_ROI)
+    bot = crop(image, SETTLE_BOTTOM_ROI)
+    top_warm = _hue_count(top, _crown_pink)
+    top_blue = _hue_count(top, _tray_blue)
+    bot_warm = _hue_count(bot, _crown_pink)
+    bot_blue = _hue_count(bot, _tray_blue)
+    top_area = (SETTLE_TOP_ROI[2] - SETTLE_TOP_ROI[0]) * (SETTLE_TOP_ROI[3] - SETTLE_TOP_ROI[1])
+    bot_area = (SETTLE_BOTTOM_ROI[2] - SETTLE_BOTTOM_ROI[0]) * (SETTLE_BOTTOM_ROI[3] - SETTLE_BOTTOM_ROI[1])
+    return (
+        top_warm / top_area, top_blue / top_area,
+        bot_warm / bot_area, bot_blue / bot_area,
+    )
+
+
+def settlement_orientation(frame_720x1280) -> str | None:
+    """完整結算版面與隊伍方向。
+
+    回傳 'top_red'（上列紅=敵、下列藍=我）、'top_blue'（鏡像），或 None（非完整結算）。
+    """
+    image = _frame_image(frame_720x1280)
+    if image is None:
+        return None
+    tw, tb, bw, bb = _band_fractions(image)
+    red_top = tw >= BAND_MAIN_MIN and tb <= BAND_OTHER_MAX
+    blue_bottom = bb >= BAND_MAIN_MIN and bw <= BAND_OTHER_MAX
+    blue_top = tb >= BAND_MAIN_MIN and tw <= BAND_OTHER_MAX
+    red_bottom = bw >= BAND_MAIN_MIN and bb <= BAND_OTHER_MAX
+    if red_top and blue_bottom:
+        return "top_red"
+    if blue_top and red_bottom:
+        return "top_blue"
     return None
 
 
-def _outcome_templates() -> list[tuple[str, object]]:
-    global _OUTCOME_TEMPLATES
-    if _OUTCOME_TEMPLATES is not None:
-        return _OUTCOME_TEMPLATES
-    loaded: list[tuple[str, object]] = []
-    font_path = _outcome_font()
-    if font_path is not None:
-        import numpy as np
-        from PIL import Image, ImageDraw, ImageFont
-
-        for kind, words in (("win", _WIN_WORDS), ("loss", _LOSS_WORDS)):
-            for word in words:
-                for size in (40, 52, 64):
-                    font = ImageFont.truetype(str(font_path), size)
-                    probe = ImageDraw.Draw(Image.new("L", (4, 4)))
-                    box = probe.textbbox((0, 0), word, font=font)
-                    width = max(8, box[2] - box[0] + 8)
-                    height = max(8, box[3] - box[1] + 8)
-                    plate = Image.new("L", (width, height), 0)
-                    ImageDraw.Draw(plate).text((4 - box[0], 4 - box[1]), word, fill=255, font=font)
-                    glyph = np.asarray(plate)
-                    loaded.append((kind, glyph[::2, ::2]))
-    _OUTCOME_TEMPLATES = loaded
-    return loaded
+def is_full_settlement(frame_720x1280) -> bool:
+    return settlement_orientation(frame_720x1280) is not None
 
 
-def _bright_text(image):
+def _slot_flat_fraction(image, roi) -> float:
+    """槽內「平坦（近均勻）」像素比例：右、下鄰近灰階差皆 < FLAT_TOL。
+
+    遮罩是純均勻區域（任何顏色），平坦比例高；正常皇冠列（皇冠/空墊/色帶）有紋理，
+    平坦比例低。此為顏色無關的遮擋訊號。
+    """
+    import cv2
     import numpy as np
 
-    rgb = np.asarray(image)
-    if rgb.ndim != 3 or rgb.shape[2] < 3:
-        return None
-    peak = rgb.max(axis=2)
-    span = peak.astype(np.int16) - rgb.min(axis=2).astype(np.int16)
-    return np.where((peak >= 160) & (span <= 80), np.uint8(255), np.uint8(0))
+    rgb = as_rgb_array(crop(image, roi))
+    if rgb is None or rgb.shape[0] < 2 or rgb.shape[1] < 2:
+        return 0.0
+    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.int16)
+    gx = np.abs(np.diff(gray, axis=1))
+    gy = np.abs(np.diff(gray, axis=0))
+    flat = (gx[:-1, :] < FLAT_TOL) & (gy[:, :-1] < FLAT_TOL)
+    return float(flat.mean())
 
 
-def read_match_outcome(frame_720x1280) -> str | None:
-    """結果畫面的勝負字在哪一半。
-
-    上半是對方、下半是我方。上半出現勝利字樣（獲勝者、勝利、獲勝）代表我方輸；
-    下半出現失敗字樣也是我方輸。讀不到字就回 None。
-    """
-
-    image = _frame_image(frame_720x1280)
-    templates = _outcome_templates()
-    if image is None or not templates:
-        return None
+def _slot_has_crown(image, roi, tmpl) -> bool:
+    """槽內是否有皇冠（模板比對最大分數 >= CROWN_SCORE_MIN）。"""
     import cv2
 
-    mask = _bright_text(image)
-    if mask is None:
+    gray = cv2.cvtColor(as_rgb_array(crop(image, roi)), cv2.COLOR_RGB2GRAY)
+    if gray.shape[0] < tmpl.shape[0] or gray.shape[1] < tmpl.shape[1]:
+        return False
+    res = cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED)
+    score = float(res.max())
+    return score == score and score >= CROWN_SCORE_MIN
+
+
+def classify_slots(image, roi) -> list[str] | None:
+    """把皇冠列的三個槽各歸為 'crown' / 'unclear' / 'empty'。
+
+    正面辨識到皇冠才算 crown、正面辨識到空墊（有紋理）才算 empty、其餘 unclear。
+    模板資產載入失敗時回 None（整列都無法確認，不視為空）。
+    """
+    tmpl = _crown_template_gray()
+    if tmpl is None:
         return None
-    mask = mask[::2, ::2]
-    halves = (("top", mask[20:310, 30:330]), ("bottom", mask[330:620, 30:330]))
-    best_score = 0.0
-    best_kind = None
-    best_half = None
-    for half, plate in halves:
-        for kind, templ in templates:
-            if templ.shape[0] >= plate.shape[0] or templ.shape[1] >= plate.shape[1]:
-                continue
-            scores = cv2.matchTemplate(plate, templ, cv2.TM_CCOEFF_NORMED)
-            score = float(scores.max())
-            if score != score:
-                continue
-            if score > best_score:
-                best_score = score
-                best_kind = kind
-                best_half = half
-    if best_kind is None or best_score < 0.36:
+    left, top, right, bottom = roi
+    states = []
+    for x0, x1 in SLOT_X:
+        slot_roi = (max(left, x0), top, min(right, x1), bottom)
+        if _slot_has_crown(image, slot_roi, tmpl):
+            states.append("crown")
+        elif _slot_flat_fraction(image, slot_roi) >= OCCLUSION_FLAT_MIN:
+            states.append("unclear")
+        else:
+            states.append("empty")
+    return states
+
+
+def settle_outcome(frame_720x1280) -> str | None:
+    """完整結算下的勝負：紅列皇冠數 vs 藍列皇冠數。
+
+    任一槽 'unclear'、模板資產載入失敗、非完整結算、或兩列皇冠數相等，都回 None。
+    """
+    image = _frame_image(frame_720x1280)
+    if image is None:
         return None
-    if best_half == "bottom":
-        return "victory" if best_kind == "win" else "defeat"
-    return "defeat" if best_kind == "win" else "victory"
+    orient = settlement_orientation(frame_720x1280)
+    if orient is None:
+        return None
+    top_states = classify_slots(image, CROWN_TOP_ROI)
+    bottom_states = classify_slots(image, CROWN_BOTTOM_ROI)
+    if top_states is None or bottom_states is None:
+        return None
+    if "unclear" in top_states or "unclear" in bottom_states:
+        return None
+    top_count = sum(1 for s in top_states if s == "crown")
+    bottom_count = sum(1 for s in bottom_states if s == "crown")
+    if orient == "top_red":
+        red, blue = top_count, bottom_count
+    else:
+        blue, red = top_count, bottom_count
+    if red == blue:
+        return None  # 無皇冠(0==0)、平手 → 未知
+    return "defeat" if red > blue else "victory"
 
 
 def is_settlement_screen(frame_720x1280) -> bool:
@@ -285,23 +348,22 @@ def detect_screen_state(frame_720x1280) -> str:
 
     槽的比例含洋紅、還沒灌到的深藍，以及槽內 V > 200 的高亮度白光。
     三冠、獎盃結算即使聖水條還在，也算 non_battle。
+    勝負只來自完整結算（色帶俱在）＋皇冠數不等；大廳/VS/皇冠動畫/平手/遮擋一律不猜。
     """
     image = _frame_image(frame_720x1280)
     if image is None:
         return "non_battle"
-    settlement = is_settlement_screen(image)
+    if is_full_settlement(image):
+        outcome = settle_outcome(image)
+        if outcome in ("victory", "defeat"):
+            return outcome
+        return "non_battle"  # 完整結算但皇冠數不清/平手 → 保留未知
+    if is_settlement_screen(image):
+        return "non_battle"  # 結算/獎盃/動畫（非完整結算）→ 停手，不猜勝負
     bar = _fraction(crop(image, ELIXIR_BAR_ROI), _slot_pixel)
     icon = _fraction(crop(image, ELIXIR_ICON_ROI), is_elixir_pink)
     battle = bar >= 0.72 and icon >= 0.28
-    if settlement or not battle:
-        outcome = read_match_outcome(image)
-        if outcome in ("victory", "defeat"):
-            return outcome
-    if settlement:
-        return "non_battle"
-    if battle:
-        return "battle"
-    return "non_battle"
+    return "battle" if battle else "non_battle"
 
 
 def elixir_from_image(image) -> float | None:
