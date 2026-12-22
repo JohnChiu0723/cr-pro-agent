@@ -131,15 +131,12 @@ def test_train_command_matches_current_overnight_options():
     assert command[command.index("--hours") + 1] == "8"
     separator = command.index("--")
     extra = command[separator + 1 :]
-    assert extra == [
-        "--actors", "8",
-        "--envs", "32",
-        "--decisions-per-actor", "5120",
-        "--minibatch-sequences", "32",
-        "--policy-lr", "2e-5",
-        "--critic-warmup", "2",
-        "--snapshot-every", "10",
-    ]
+    from training.crforge_rl.train_ppo import _parser
+
+    options = _parser().parse_args(extra)  # rejects unknown or malformed options
+    assert options.trainable == "heads"
+    baseline = command[command.index("--baseline") + 1]
+    assert options.base.as_posix() == baseline == start.TRAIN_BASE
     half = start.build_train_command(0.5)
     assert half[half.index("--hours") + 1] == "0.5"
 

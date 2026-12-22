@@ -1,5 +1,5 @@
 {
-  "policy_weights": null,
-  "temperature": 0.0,
+  "policy_weights": "runs/crforge/base/everlight_sharp.pt",
+  "temperature": 1.0,
   "deck": null
 }

@@ -26,22 +26,14 @@ WINDOW_TITLE = "Android Device"
 DETECTOR_REL = Path("runs") / "detector_real" / "detector_v2.pt"
 DEFAULT_POLICY_WEIGHTS = "models/firstlight/everlight.pt"
 TRAIN_OUT = Path("runs") / "crforge" / "overnight"
-TRAIN_EXTRA = [
-    "--actors",
-    "8",
-    "--envs",
-    "32",
-    "--decisions-per-actor",
-    "5120",
-    "--minibatch-sequences",
-    "32",
-    "--policy-lr",
-    "2e-5",
-    "--critic-warmup",
-    "2",
-    "--snapshot-every",
-    "10",
-]
+TRAIN_BASE = "runs/crforge/base/everlight_sharp.pt"
+TRAIN_EVAL = ["--block", "10", "--pairs", "200", "--baseline", TRAIN_BASE]
+TRAIN_EXTRA = (
+    f"--base {TRAIN_BASE} --trainable heads --replay-chunk 8 --actors 8 --envs 32 "
+    "--decisions-per-actor 10240 --minibatch-sequences 320 --epochs 2 --policy-lr 2.5e-5 --target-kl 0.004 "
+    "--lam 0.95 --entropy-coef 0.002 --kl-initial 0.1 --no-vision-noise --league 0.35 0.45 0.1 0.1 "
+    "--critic-warmup 3 --snapshot-every 10"
+).split()
 DEFAULT_PLAY_CONFIG = {"policy_weights": None, "temperature": 0.0, "deck": None}
 PLAY_TIP = "請先在遊戲內自行進入訓練營或好友對戰（程式不會自己按大廳按鈕）。按 Ctrl+C 可停止。"
 EVAL_FILE_RE = re.compile(r"^eval-random-(\d+)\.json$")
@@ -233,6 +225,7 @@ def build_train_command(
         out_value,
         "--hours",
         f"{float(hours):g}",
+        *TRAIN_EVAL,
         "--",
         *TRAIN_EXTRA,
     ]

@@ -95,6 +95,8 @@ MAX_SNAPSHOTS = 8
 ADAM_EPS = 1e-5
 POLICY_LR_WARMUP_STEPS = 20
 KL_STOP_MULTIPLIER = 1.5
+CRITIC_BATCH = 1024
+CRITIC_EPOCHS = 4
 ADVANTAGE_CLIP = 5.0
 # Only parameters read by first_distribution after encoding and advance_core.
 DECISION_HEADS = {
@@ -402,10 +404,10 @@ def _compute_values_gae(streams: list[dict], critic: Critic, device: torch.devic
 def _train_critic(critic: Critic, critic_opt, x: torch.Tensor, y: torch.Tensor,
                   settings: dict, device: torch.device) -> float:
     count = x.shape[0]
-    batch = max(1, settings["minibatch_sequences"] * settings["sequence_length"])
+    batch = CRITIC_BATCH  # independent of the policy minibatch, which may be the whole rollout
     rng = random.Random(settings["seed"] + 1_000_000)
     final = 0.0
-    for _ in range(settings["epochs"]):
+    for _ in range(CRITIC_EPOCHS):
         idx = list(range(count))
         rng.shuffle(idx)
         losses = []
