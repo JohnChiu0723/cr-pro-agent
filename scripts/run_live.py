@@ -359,6 +359,14 @@ def _unwrap_firstlight(policy):
     return None
 
 
+def resolve_firstlight_path(root: Path, args) -> Path:
+    """--firstlight-weights 直接指定檔案；否則照 --firstlight-model 解析。"""
+    explicit = getattr(args, "firstlight_weights", None)
+    if explicit:
+        return Path(explicit).expanduser()
+    return firstlight_weights(root, args.firstlight_model)
+
+
 def resolve_pure_model(kind: str, *, pure_model: bool, use_tactical_guard: bool) -> bool:
     """firstlight 預設純模型。--use-tactical-guard 把斬殺與幾何吸點加回來。"""
 
@@ -390,7 +398,9 @@ def build_policy(args, catalog, arena, root: Path):
 
     kind = args.policy
     if kind == "auto":
-        if available_firstlight(root, args.firstlight_model):
+        if getattr(args, "firstlight_weights", None):
+            kind = "firstlight"
+        elif available_firstlight(root, args.firstlight_model):
             kind = "firstlight"
         elif (root / "models" / "bc_policy.pt").is_file():
             kind = "bc"
@@ -402,14 +412,14 @@ def build_policy(args, catalog, arena, root: Path):
         use_tactical_guard=bool(getattr(args, "use_tactical_guard", False)),
     )
     if kind == "firstlight":
-        path = firstlight_weights(root, args.firstlight_model)
+        path = resolve_firstlight_path(root, args)
         if not path.is_file():
             raise SystemExit(f"找不到 FirstLight 權重 {path}")
         policy = FirstLightPolicy.load(str(path), catalog=catalog, temperature=float(args.temperature))
         if pure:
-            print(f"決策 FirstLightPolicy {args.firstlight_model} 純模型", flush=True)
+            print(f"決策 FirstLightPolicy {path} 純模型", flush=True)
             return policy
-        print(f"決策 FirstLightPolicy {args.firstlight_model} + TacticalGuard", flush=True)
+        print(f"決策 FirstLightPolicy {path} + TacticalGuard", flush=True)
         return guard(policy, bypass=False)
     if kind == "bc":
         path = root / "models" / "bc_policy.pt"
@@ -1039,6 +1049,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--firstlight-model",
         choices=("everlight", "hog26", "general", "il", "everlight_vision_ppo"),
         default="everlight",
+    )
+    parser.add_argument(
+        "--firstlight-weights",
+        default=None,
+        help="直接指定 FirstLight 決策權重檔，覆蓋 --firstlight-model 的路徑解析。",
     )
     parser.add_argument(
         "--pure-model",
