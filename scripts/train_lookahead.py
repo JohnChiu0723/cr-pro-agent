@@ -31,6 +31,7 @@ STAGE_LIMITS = {"bootstrap": 7200, "collect": 7200, "distill": 7200,
 STAGE_ESTIMATES = {"distill": 60, "fit-value": 60, "eval-best": 120, "eval-base": 120}
 COLLECT_GRACE = 20  # Collector's timed stop plus watchdog polling/exit overhead.
 MIN_COLLECTION = 60
+ACCEPT_WIN_RATE = .52  # About one standard error above even at 400 games.
 
 
 class StageError(RuntimeError):
@@ -242,7 +243,7 @@ class Supervisor:
         if result["win_rate"] is None:
             raise StageError(f"no valid games; logs={attempt}")
         if stage == "eval-best":
-            result["accepted"] = result["win_rate"] >= 0.5
+            result["accepted"] = result["win_rate"] >= ACCEPT_WIN_RATE
         atomic_json(target, report | {
             "pairs_per_cell": args.pairs, "seed_offset": seed, "results": [result],
             "shards": [{"seed_offset": s, "pairs": n} for _, s, n in shards],

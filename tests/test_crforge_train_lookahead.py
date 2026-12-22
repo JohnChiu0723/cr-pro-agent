@@ -90,7 +90,7 @@ class FakeChildren:
             pairs = int(flags["--pairs"][0])
             rows = [
                 dict(game=i + 1, pair=i // 2 + 1,
-                     result="win" if round_number == 1 and i % 2 == 0 else "loss",
+                     result="win" if round_number == 1 and i % 5 < 3 else "loss",
                      a=stats, b=stats) for i in range(2 * pairs)
             ]
             path.write_text(json.dumps({"pairs_per_cell": pairs, "results": [{"per_game": rows}]}),
@@ -132,7 +132,7 @@ def test_accept_reject_and_resume_with_immutable_checkpoints(fake):
     assert (fake.out / "value.pt").read_bytes() == b"value"
     for k in (1, 2):
         assert read_json(fake.out / f"round-{k}" / "policy.metrics.json")["round"] == k
-    assert read_json(fake.out / "eval-best-1.json")["results"][0]["win_rate"] == 0.5
+    assert read_json(fake.out / "eval-best-1.json")["results"][0]["win_rate"] == 0.6
     assert read_json(fake.out / "eval-best-2.json")["results"][0]["win_rate"] == 0
     for k in (1, 2):
         data = read_json(fake.out / f"eval-base-{k}.json")
