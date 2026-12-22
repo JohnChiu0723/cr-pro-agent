@@ -306,7 +306,7 @@ def _collect_worker(args, worker, quota, stop, deadline, stats, stack):
     base = [vector(1, 1) for _ in range(args.envs)]
     deck_cache = DeckRowCache(base[0])
     matches = [Match(v, None, wrapper, deck_cache) for v in base]
-    branches = vector(args.branch_batch * args.options * args.repeats, 2)
+    branches = vector(args.branch_batch * args.options * args.repeats, 2) if args.branch_prob else None
     collector = Collector(args, wrapper, deck_cache.names, CleanFeatures(base[0]), stats, stop, deadline)
     rng = random.Random(args.seed + 1_000_003 * worker)
     cards, states, games, pending = Counter(), [], [], []
@@ -316,7 +316,7 @@ def _collect_worker(args, worker, quota, stop, deadline, stats, stack):
 
     def flush(count, *, final=False):
         nonlocal shard
-        if count or (final and games):
+        if count or (games and (final or branches is None)):
             atomic_save({"version": 1, "marks": args.marks, "horizon": args.horizon,
                          "states": states[:count], "base_games": games},
                         args.out / f"worker-{worker}-{shard:05d}.pt")
@@ -348,7 +348,8 @@ def _collect_worker(args, worker, quota, stop, deadline, stats, stack):
         for j, match in enumerate(ready):
             side = match.seat
             row = 2 * j + side
-            can_branch = (len(pending) < args.branch_batch and stats[STATES] + len(pending) < quota
+            can_branch = (branches is not None and len(pending) < args.branch_batch
+                          and stats[STATES] + len(pending) < quota
                           and match.decisions >= match.warmup and valid[row]
                           and match.vector.actions[0, side] != WAIT and rng.random() < args.branch_prob)
             if not can_branch:
@@ -370,6 +371,8 @@ def _collect_worker(args, worker, quota, stop, deadline, stats, stack):
             )
             pending.append((match, obs, record))
             paused.add(match)
+        if branches is None and len(games) >= args.shard_states:
+            flush(0)
         if pending and (len(pending) >= min(args.branch_batch, len(matches))
                         or stats[STATES] + len(pending) == quota):
             if not branch_ready:
@@ -426,7 +429,7 @@ def _parser():
     p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--weights", type=Path, required=True)
     p.add_argument("--out", type=Path, default=Path("runs/crforge/lookahead"))
-    p.add_argument("--states", type=int, required=True)
+    p.add_argument("--states", type=int, help="branch-state quota (required unless --branch-prob 0)")
     for name, default in (("workers", 8), ("envs", 24), ("options", 6), ("repeats", 4),
                           ("horizon", 120), ("branch-batch", 4), ("seed", 0), ("shard-states", 64)):
         p.add_argument(f"--{name}", type=int, default=default)
@@ -439,19 +442,27 @@ def _parser():
     return p
 
 
+def _default_marks(horizon):
+    return [m for m in (20, 40, 80, 120) if m <= horizon] or [horizon]
+
+
 def main(argv=None):
     p = _parser()
     args = p.parse_args(argv)
-    if min(args.states, args.workers, args.envs, args.repeats, args.horizon,
+    if min(args.workers, args.envs, args.repeats, args.horizon,
            args.branch_batch, args.shard_states) < 1 or args.options < 2:
         p.error("counts must be positive and --options at least 2")
     if args.marks is None:
-        args.marks = [m for m in (20, 40, 80, 120) if m <= args.horizon]
+        args.marks = _default_marks(args.horizon)
     if len(set(args.marks)) != len(args.marks) or any(not 1 <= m <= args.horizon for m in args.marks):
         p.error("--marks must be distinct decisions in [1, horizon]")
-    if not 0 < args.branch_prob <= 1 or not (math.isfinite(args.proposal_temperature)
-                                            and args.proposal_temperature > 0):
-        p.error("require 0 < --branch-prob <= 1 and a positive finite --proposal-temperature")
+    if not 0 <= args.branch_prob <= 1 or not (math.isfinite(args.proposal_temperature)
+                                             and args.proposal_temperature > 0):
+        p.error("require 0 <= --branch-prob <= 1 and a positive finite --proposal-temperature")
+    if (args.states is not None and args.states < 1) or (args.branch_prob and args.states is None):
+        p.error("--states must be positive and is required when collecting branches")
+    if args.branch_prob == 0 and args.minutes is None:
+        p.error("--minutes is required with --branch-prob 0")
     if any(not math.isfinite(x) or x < 0 for x in args.deck_mix) or not any(args.deck_mix):
         p.error("--deck-mix must be finite nonnegative weights with a positive sum")
     if args.minutes is not None and not (math.isfinite(args.minutes) and args.minutes > 0):
@@ -467,14 +478,16 @@ def main(argv=None):
     start = perf_counter()
     deadline = math.inf if args.minutes is None else start + args.minutes * 60
     processes, counters = [], []
-    quota, extra = divmod(args.states, args.workers)
+    quota, extra = divmod(args.states, args.workers) if args.branch_prob else (math.inf, 0)
+    workers = min(args.workers, args.states) if args.branch_prob else args.workers
 
     def progress(last=None):
         totals = [sum(column) for column in zip(*counters, strict=True)]
         now, rows = perf_counter(), totals[ROWS]
         elapsed = now - start
         prev, previous_rows = last if last else (start, 0)
-        print(f"{int(totals[STATES])}/{args.states} states | {int(rows)} seat inferences "
+        label = f"{int(totals[STATES])}/{args.states} states" if args.branch_prob else "base only"
+        print(f"{label} | {int(rows)} seat inferences "
               f"({int(totals[BRANCH_ROWS])} branch) | {(rows - previous_rows) / (now - prev):.1f}/s "
               f"interval, {rows / elapsed:.1f}/s overall | {elapsed:.1f}s | "
               f"GPU reserved {totals[VRAM] / 2**20:.0f} MiB (sum of peaks {totals[PEAK] / 2**20:.0f} MiB) | "
@@ -483,7 +496,7 @@ def main(argv=None):
         return now, rows
 
     try:
-        for worker in range(min(args.workers, args.states)):
+        for worker in range(workers):
             stats = ctx.Array("d", 8, lock=False)
             child = ctx.Process(target=_worker, args=(args, worker, quota + (worker < extra), stop, deadline, stats))
             child.start()

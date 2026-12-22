@@ -15,6 +15,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
+from threading import Event
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_FAILURES = 5
@@ -28,8 +29,11 @@ def say(out: Path, text: str) -> None:
         handle.write(line + "\n")
 
 
-def run_watched(command: list[str], log: Path, silence: float, limit: float) -> int:
-    """Run a command; end its whole process tree when its log goes quiet or time runs out."""
+def run_watched(command: list[str], log: Path, silence: float, limit: float,
+                *, cancel: Event | None = None) -> int:
+    """Run a command; end its process tree on cancellation, silence, or timeout."""
+    if cancel is not None and cancel.is_set():
+        return -1
     with log.open("ab") as handle:
         process = subprocess.Popen(command, cwd=ROOT, stdout=handle, stderr=subprocess.STDOUT,
                                    stdin=subprocess.DEVNULL)
@@ -37,7 +41,10 @@ def run_watched(command: list[str], log: Path, silence: float, limit: float) -> 
         size = log.stat().st_size
         try:
             while process.poll() is None:
-                time.sleep(5)
+                if cancel is None:
+                    time.sleep(5)
+                elif cancel.wait(5):
+                    return -1
                 now, current = time.monotonic(), log.stat().st_size
                 if current != size:
                     size, changed = current, now

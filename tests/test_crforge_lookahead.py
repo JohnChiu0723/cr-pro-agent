@@ -266,3 +266,41 @@ def test_terminal_rejects_done_fault_with_stale_info():
     failed = SimpleNamespace(dones=[1], fault=lambda index: fault)
     assert _terminal(running, 0, stale_info) == (False, True)
     assert _terminal(failed, 0, stale_info) == (True, False)
+
+
+def test_base_only_cli_requires_minutes(capsys):
+    from training.crforge_rl.lookahead import main
+
+    with pytest.raises(SystemExit, match="2"):
+        main(["--weights", "unused.pt", "--branch-prob", "0"])
+    assert "--minutes is required with --branch-prob 0" in capsys.readouterr().err
+
+
+def test_default_marks_keep_short_horizons_scorable():
+    from training.crforge_rl.lookahead import _default_marks
+
+    assert _default_marks(6) == [6]
+    assert _default_marks(120) == [20, 40, 80, 120]
+
+
+def test_base_only_cli_writes_game_trajectories(local_engine, tmp_path):
+    import torch
+
+    weights = ROOT / "runs/crforge/base/everlight_sharp.pt"
+    if not weights.is_file() or not (ROOT / "models/firstlight/catalog_bundle.pt").is_file():
+        pytest.skip("local Everlight model or catalog bundle is missing")
+    out = tmp_path / "base"
+    run = subprocess.run(
+        [sys.executable, "-m", MODULE, "--weights", str(weights), "--out", str(out),
+         "--workers", "1", "--device", "cpu", "--envs", "1", "--branch-prob", "0",
+         "--deck-mix", "1", "0", "0", "--minutes", "0.16"],
+        cwd=ROOT, capture_output=True, text=True, timeout=20,
+        env={**os.environ, "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"},
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    assert "(0 branch)" in run.stdout
+    shards = [torch.load(path, weights_only=True) for path in sorted(out.glob("worker-*.pt"))]
+    assert shards and all(not shard["states"] for shard in shards), run.stdout + run.stderr
+    games = [game for shard in shards for game in shard["base_games"]]
+    assert games and all(game["features"].shape[0] == 2 and game["features"].shape[2] == 24
+                         for game in games)

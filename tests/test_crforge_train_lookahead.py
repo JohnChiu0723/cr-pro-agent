@@ -1,0 +1,298 @@
+import json
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from subprocess import TimeoutExpired
+from threading import Barrier
+
+import pytest
+
+from scripts import train_lookahead as train
+
+
+def read_json(path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+class FakeChildren:
+    def __init__(self, root):
+        self.out = root / "out"
+        self.base = root / "base.pt"
+        self.base.write_bytes(b"base")
+        self.now = 0
+        self.calls = []
+        self.stop_at = None
+        self.interrupt_round = None
+        self.fail = None
+        self.raise_timeout = None
+        self.fail_eval_shard = False
+        self.interrupt_eval = None
+        self.cancelled_shards = []
+        self.expire_after_round = None
+        self.expiry_left = 1
+
+    def main(self, *extra):
+        return train.main([
+            "--out", str(self.out), "--base", str(self.base), "--hours", "1",
+            "--value-minutes", "1", "--states-per-round", "20", "--pairs", "5", *extra,
+        ])
+
+    def __call__(self, command, log, silence, limit, *, cancel=None):
+        kind = command[command.index("-m") + 1].split(".")[-1]
+        start = command.index("-m") + 2
+        flags = {}
+        for item in command[start:]:
+            if item.startswith("--"):
+                name = item
+                flags[name] = []
+            else:
+                flags[name].append(item)
+        path = Path(flags["--out"][0])
+        round_number = next((int(part[6:]) for part in path.parts if part.startswith("round-")), 0)
+        self.calls.append((kind, round_number, flags))
+        assert limit > 0 and silence > 0
+
+        if self.raise_timeout == kind:
+            self.raise_timeout = None
+            raise TimeoutExpired(command, limit)
+        if kind == "lookahead":
+            assert path.is_dir()
+            assert not list(path.glob("worker-*.pt"))
+            states = int(flags["--states"][0]) if "--states" in flags else 0
+            log.write_text(f"{states}/{states} states | progress\n", encoding="utf-8")
+            (path / "worker-0-00000.pt").write_bytes(b"shard")
+            self.now += 60
+            if self.interrupt_round == round_number:
+                self.interrupt_round = None
+                raise KeyboardInterrupt
+            if self.stop_at == round_number:
+                self.now += 3600
+                return -1
+        elif self.fail == kind:
+            return 17
+        elif kind == "evaluate":
+            if self.interrupt_eval is not None:
+                self.interrupt_eval.wait(timeout=5)
+                if cancel is not None and cancel.wait(timeout=5):
+                    self.cancelled_shards.append(path.stem)
+                    return -1
+            if self.fail_eval_shard and path.stem == "shard-1":
+                return 17
+            assert flags["--opponent"] == ["random"]
+            assert flags["--temperature"] == ["1"]
+            assert flags["--condition"] == ["clean"]
+            assert flags["--workers"] == ["1"]
+            assert Path(flags["--weights"][0]).read_bytes() == f"policy-{round_number}".encode()
+            baseline = Path(flags["--baseline"][0])
+            assert baseline.name == "policy.pt"
+            assert baseline.read_bytes() in (b"base", b"policy-1")
+            stats = dict(plays=1, waits_at_full_elixir=0, full_elixir_decisions=0,
+                         full_elixir_waits=0, full_elixir_decisions_with_legal_play=0)
+            pairs = int(flags["--pairs"][0])
+            rows = [
+                dict(game=i + 1, pair=i // 2 + 1,
+                     result="win" if round_number == 1 and i % 2 == 0 else "loss",
+                     a=stats, b=stats) for i in range(2 * pairs)
+            ]
+            path.write_text(json.dumps({"pairs_per_cell": pairs, "results": [{"per_game": rows}]}),
+                            encoding="utf-8")
+        elif kind == "distill":
+            path.write_bytes(f"policy-{round_number}".encode())
+            path.with_suffix(".metrics.json").write_text(json.dumps({"round": round_number}), encoding="utf-8")
+        elif kind == "value":
+            path.write_bytes(b"value")
+        else:
+            pytest.fail(f"unexpected module {kind}")
+        return 0
+
+
+@pytest.fixture
+def fake(monkeypatch, tmp_path):
+    children = FakeChildren(tmp_path)
+    monkeypatch.setattr(train, "run_watched", children)
+    monkeypatch.setattr(train, "monotonic", lambda: children.now)
+    monkeypatch.setattr(train, "sleep", lambda _: None)
+    say = train.say
+
+    def log(out, message):
+        say(out, message)
+        if message.startswith(f"round={children.expire_after_round} stage=eval-base completed"):
+            children.now = 3600 - children.expiry_left
+
+    monkeypatch.setattr(train, "say", log)
+    return children
+
+
+def test_accept_reject_and_resume_with_immutable_checkpoints(fake):
+    fake.stop_at = 3
+    assert fake.main() == 0
+    state = read_json(fake.out / "state.json")
+    assert state["round"] == 3
+    assert state["best_round"] == 1
+    assert (fake.out / "best.pt").read_bytes() == b"policy-1"
+    assert (fake.out / "value.pt").read_bytes() == b"value"
+    for k in (1, 2):
+        assert read_json(fake.out / f"round-{k}" / "policy.metrics.json")["round"] == k
+    assert read_json(fake.out / "eval-best-1.json")["results"][0]["win_rate"] == 0.5
+    assert read_json(fake.out / "eval-best-2.json")["results"][0]["win_rate"] == 0
+    for k in (1, 2):
+        data = read_json(fake.out / f"eval-base-{k}.json")
+        assert data["pairs_per_cell"] == 5
+        assert [row["pair"] for row in data["results"][0]["per_game"]] == [
+            i // 2 + 1 for i in range(10)
+        ]
+    eval_calls = [flags for kind, _, flags in fake.calls if kind == "evaluate"]
+    assert len({flags["--seed"][0] for flags in eval_calls}) == 16
+    for (_, k, flags) in (call for call in fake.calls if call[0] == "evaluate"):
+        baseline = Path(flags["--baseline"][0]).parent.name
+        compare_to_best = "/.eval-best-" in Path(flags["--out"][0]).as_posix()
+        assert baseline == ("round-1" if k == 2 and compare_to_best else "round-0")
+    base_only = fake.calls[0][2]
+    assert base_only["--branch-prob"] == ["0"]
+    assert "--states" not in base_only
+    assert float(base_only["--minutes"][0]) == 1
+
+    # Simulate best.pt missing after state was committed but before publishing.
+    (fake.out / "best.pt").unlink()
+    fake.base.unlink()  # Comparisons/resume use the immutable round-0 copy.
+    fake.stop_at = 5
+    fake.calls.clear()
+    assert fake.main() == 0
+    assert (fake.out / "best.pt").read_bytes() == b"policy-1"
+    assert all(k >= 3 for _, k, _ in fake.calls)
+    distill = next(flags for kind, k, flags in fake.calls if (kind, k) == ("distill", 4))
+    assert [Path(p).parent.name for p in distill["--data"]] == ["round-2", "round-3", "round-4"]
+    assert Path(distill["--weights"][0]).parent.name == "round-1"
+    refit = next(flags for kind, k, flags in fake.calls if (kind, k) == ("value", 4))
+    assert [Path(p).parent.name for p in refit["--data"]] == [f"round-{i}" for i in range(5)]
+
+
+def test_interrupted_collection_restarts_in_fresh_source_directory(fake):
+    fake.interrupt_round = 1
+    assert fake.main() == 130
+    state = read_json(fake.out / "state.json")
+    assert state["stage"] == "collect"
+    assert state["round"] == 1
+    first = fake.calls[-1][2]["--out"][0]
+    assert not (fake.out / "round-1" / "data").exists()
+
+    fake.stop_at = 2
+    fake.calls.clear()
+    assert fake.main() == 0
+    kind, k, flags = fake.calls[0]
+    assert (kind, k) == ("lookahead", 1)
+    assert flags["--out"][0] != first
+    assert (fake.out / "round-1" / "data" / "worker-0-00000.pt").is_file()
+
+
+def test_five_failures_then_resume_without_recollecting(fake):
+    fake.fail = "distill"
+    assert fake.main() == 1
+    state = read_json(fake.out / "state.json")
+    assert (state["stage"], state["failures"]) == ("distill", 5)
+    assert [kind for kind, _, _ in fake.calls].count("distill") == 5
+    assert not (fake.out / "round-1" / "policy.pt").exists()
+    assert "code=17" in (fake.out / "supervisor.log").read_text(encoding="utf-8")
+
+    fake.stop_at = 2
+    fake.fail = None
+    fake.calls.clear()
+    assert fake.main() == 0
+    assert fake.calls[0][:2] == ("distill", 1)
+
+
+def test_does_not_start_collection_when_time_is_exhausted(fake):
+    fake.expire_after_round = 1
+    assert fake.main() == 0
+    assert [k for kind, k, _ in fake.calls if kind == "lookahead"] == [0, 1]
+    assert read_json(fake.out / "state.json")["stage"] == "collect"
+
+
+def test_shortens_collection_when_measured_full_quota_would_not_fit(fake):
+    fake.expire_after_round = 1
+    fake.expiry_left = 445
+    fake.stop_at = 2
+    assert fake.main() == 0
+    flags = next(flags for kind, k, flags in fake.calls if (kind, k) == ("lookahead", 2))
+    assert 0 < int(flags["--states"][0]) < 20
+    assert float(flags["--minutes"][0]) == pytest.approx(65 / 60)
+
+
+def test_incomplete_evaluation_cannot_promote(fake):
+    fake.fail_eval_shard = True
+    assert fake.main() == 1
+    state = read_json(fake.out / "state.json")
+    assert (state["stage"], state["failures"], state["best_round"]) == ("eval-best", 5, 0)
+    assert (fake.out / "best.pt").read_bytes() == b"base"
+    assert not (fake.out / "eval-best-1.json").exists()
+    fake.fail_eval_shard = False
+    fake.stop_at = 2
+    fake.calls.clear()
+    assert fake.main() == 0
+    assert fake.calls[0][:2] == ("evaluate", 1)
+    assert (fake.out / "best.pt").read_bytes() == b"policy-1"
+
+
+def test_resume_interrupted_best_publication(fake, monkeypatch):
+    copy = train.atomic_copy
+
+    def interrupt(source, target):
+        if target.name == "best.pt" and source.parent.name == "round-1":
+            raise KeyboardInterrupt
+        copy(source, target)
+
+    monkeypatch.setattr(train, "atomic_copy", interrupt)
+    assert fake.main() == 130
+    state = read_json(fake.out / "state.json")
+    assert (state["stage"], state["best_round"]) == ("eval-base", 1)
+    assert (fake.out / "best.pt").read_bytes() == b"base"
+
+    monkeypatch.setattr(train, "atomic_copy", copy)
+    fake.stop_at = 2
+    fake.calls.clear()
+    assert fake.main() == 0
+    assert (fake.out / "best.pt").read_bytes() == b"policy-1"
+    assert fake.calls[0][:2] == ("evaluate", 1)
+    assert "eval-base" in fake.calls[0][2]["--out"][0]
+
+
+def test_timeout_retries_and_resume_rejects_changed_mark(fake, capsys):
+    fake.raise_timeout = "distill"
+    fake.stop_at = 2
+    assert fake.main() == 0
+    assert [kind for kind, _, _ in fake.calls].count("distill") == 2
+    log = (fake.out / "supervisor.log").read_text(encoding="utf-8")
+    assert "stage=distill failure=1/5" in log and "timed out" in log
+    fake.calls.clear()
+    assert fake.main("--mark", "40") == 1
+    assert "same --base, --mark" in capsys.readouterr().err
+    assert not fake.calls
+
+
+def test_interrupt_cancels_eval_children_and_resumes_same_stage(fake, monkeypatch):
+    fake.interrupt_eval = Barrier(train.EVAL_SHARDS + 1)
+
+    class InterruptingPool(ThreadPoolExecutor):
+        def map(self, play, shards):
+            for shard in shards:
+                self.submit(play, shard)
+            fake.interrupt_eval.wait(timeout=5)
+            raise KeyboardInterrupt
+
+        def __exit__(self, *exc):
+            # Shutdown must wait for workers only after their cancellation is requested.
+            super().__exit__(*exc)
+            assert sorted(fake.cancelled_shards) == [f"shard-{i}" for i in range(train.EVAL_SHARDS)]
+
+    monkeypatch.setattr(train, "ThreadPoolExecutor", InterruptingPool)
+    assert fake.main() == 130
+    state = read_json(fake.out / "state.json")
+    assert (state["round"], state["stage"], state["failures"]) == (1, "eval-best", 0)
+    assert not (fake.out / "eval-best-1.json").exists()
+
+    monkeypatch.setattr(train, "ThreadPoolExecutor", ThreadPoolExecutor)
+    fake.interrupt_eval = None
+    fake.stop_at = 2
+    fake.calls.clear()
+    assert fake.main() == 0
+    assert fake.calls[0][:2] == ("evaluate", 1)
+    assert "eval-best" in fake.calls[0][2]["--out"][0]
