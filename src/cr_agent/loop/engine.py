@@ -92,7 +92,9 @@ class Engine:
         bc_weights: str | None = "models/bc_policy.pt",
         pure_model: bool = False,
         unit_tracker: UnitTracker | None = None,
+        own_deck: tuple[str, ...] = (),
     ) -> None:
+        self.own_deck = tuple(own_deck)
         self.belief = belief
         self.pure_model = bool(pure_model)
         self.policy = adopt_bc_policy(policy, bc_weights, pure_model=self.pure_model)
@@ -361,6 +363,7 @@ class Engine:
             units=obs.units,
             towers=dict(obs.towers),
             screen=obs.screen,
+            own_deck=self.own_deck,
         )
 
     def _gesture(self, state: GameState, action: ActionCommand, obs: Observation) -> Gesture | None:

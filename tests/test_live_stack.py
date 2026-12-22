@@ -91,18 +91,13 @@ class AliasAndCatalogTests(unittest.TestCase):
         self.assertIn(1, cycles)
         self.assertIn(2, cycles)
         self.assertEqual(self.arena.tower_level, 11)
-        self.assertEqual(self.arena.next_roi[0], 75)
+        self.assertEqual(tuple(self.arena.next_roi), (42, 1198, 90, 1252))
 
-    def test_mini_pekka_template_matches_shrunk_roi(self):
-        try:
-            import cv2
-        except ImportError:
-            self.skipTest("需要 opencv")
-        image = cv2.imread(str(ROOT / "assets" / "cards" / "mini_pekka.png"), cv2.IMREAD_COLOR)
-        self.assertIsNotNone(image)
-        left, top, right, bottom = (int(v) for v in self.arena.next_roi)
-        self.assertEqual(image.shape[1], right - left)
-        self.assertEqual(image.shape[0], bottom - top)
+    def test_next_roi_frames_the_card_like_a_hand_slot(self):
+        # 舊框 75..104 只切到小卡右半。新框的長寬比要和手牌槽一致，才能共用同一組卡面模板。
+        left, top, right, bottom = self.arena.next_roi
+        h_left, h_top, h_right, h_bottom = self.arena.hand_rois[0]
+        self.assertAlmostEqual((right - left) / (bottom - top), (h_right - h_left) / (h_bottom - h_top), delta=0.05)
 
     def test_swarm_is_charged_once(self):
         plays = collapse_swarm_plays([("skeleton_army", None)] * 15, {"skeleton_army": 15})

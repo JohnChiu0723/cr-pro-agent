@@ -23,7 +23,7 @@ from cr_agent.exec.input_driver import (
 )
 from cr_agent.loop.engine import Engine
 from cr_agent.perception.capture import WindowCaptureSource
-from cr_agent.perception.hud_reader import HudReader, build_card_classifier, detect_screen_state
+from cr_agent.perception.hud_reader import HudReader, LiveCardClassifier, build_card_classifier, detect_screen_state
 from cr_agent.state.schemas import wait_action
 from cr_agent.policy.bc_policy import BCPolicy
 from cr_agent.policy.firstlight_policy import FirstLightPolicy, available_firstlight, firstlight_weights
@@ -220,6 +220,17 @@ def draw_debug(image, arena, state, gesture, mode_label="DRY-RUN"):
     )
     cv2.putText(canvas, hand, (16, 78), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 220, 255), 1, cv2.LINE_AA)
     return canvas
+
+
+def parse_deck(text: str | None, catalog) -> tuple[str, ...]:
+    """逗號分隔的 8 張牌。給了就必須完整且都在卡表內。"""
+    if not text:
+        return ()
+    names = tuple(part.strip() for part in text.split(",") if part.strip())
+    unknown = [name for name in names if catalog.get(name) is None]
+    if len(names) != 8 or len(set(names)) != 8 or unknown:
+        raise SystemExit(f"--deck 要剛好 8 張不重複、卡表內的牌。讀到 {len(names)} 張，未知：{unknown}")
+    return names
 
 
 def tick_match(engine, clock: MatchClock, frame, now: float):
@@ -791,7 +802,9 @@ def run(args) -> int:
     if trace_policy is not None:
         trace_policy.trace_enabled = True
     belief = BeliefEngine(catalog.costs(), catalog.evo_map(), catalog.crown_table())
-    hud = HudReader(catalog, build_card_classifier(root / "assets" / "cards"))
+    deck = parse_deck(args.deck, catalog)
+    classifier = build_card_classifier(root / "assets" / "cards")
+    hud = HudReader(catalog, LiveCardClassifier(deck, classifier) if deck else classifier)
     pure = resolve_pure_model(
         "firstlight" if type(policy).__name__ == "FirstLightPolicy" else args.policy,
         pure_model=bool(args.pure_model),
@@ -822,6 +835,7 @@ def run(args) -> int:
         pace=live,
         bc_weights=None,
         pure_model=pure,
+        own_deck=deck,
     )
     if decision_trace.path is not None:
         def trace_execution_failure(state, action, gesture, driver_called: bool, error: Exception) -> None:
@@ -1024,6 +1038,7 @@ def build_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="即使是 FirstLight 也套用斬殺接管與幾何吸點。",
     )
+    parser.add_argument("--deck", default=None, help="自己的 8 張牌，逗號分隔。給了就用實機卡面比對，並把完整牌組交給模型。")
     parser.add_argument("--arena", default="configs/arena_calibration.yaml")
     parser.add_argument("--cards", default="configs/cards.yaml")
     parser.add_argument("--maatouch-host", default="127.0.0.1")

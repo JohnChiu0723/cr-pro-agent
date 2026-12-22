@@ -402,6 +402,54 @@ def build_card_classifier(
     return TemplateCardClassifier(folder)
 
 
+# 只用 probe_02 訂定：空槽與轉場最高 0.49，冷卻中的灰階卡多在 0.5 以上。
+LIVE_CARD_SCORE_MIN = 0.55
+
+
+class LiveCardClassifier(CardClassifier):
+    """用實機手牌截圖比對指定牌組；沒有把握就交給 fallback。
+
+    assets/live_cards/<卡名>.png 是同一手牌 ROI 的實機裁片。只比對牌組內的卡。
+    """
+
+    SIZE = (54, 60)
+
+    def __init__(self, deck, fallback: CardClassifier, folder: str | Path | None = None) -> None:
+        import cv2
+
+        root = Path(folder) if folder is not None else Path(__file__).resolve().parents[3] / "assets" / "live_cards"
+        self.fallback = fallback
+        self.templates: dict[str, object] = {}
+        for name in deck:
+            path = root / f"{name}.png"
+            bgr = cv2.imread(str(path)) if path.is_file() else None
+            if bgr is not None:
+                gray = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), self.SIZE, interpolation=cv2.INTER_AREA)
+                self.templates[name] = gray[6:54, 5:49]
+
+    def scores(self, image) -> dict[str, float]:
+        import cv2
+
+        rgb = as_rgb_array(image)
+        if rgb is None or rgb.shape[0] < 8 or rgb.shape[1] < 8:
+            return {}
+        gray = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), self.SIZE, interpolation=cv2.INTER_AREA)
+        return {
+            name: float(cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED).max())
+            for name, tmpl in self.templates.items()
+        }
+
+    def identify(self, image) -> str | None:
+        scores = self.scores(image)
+        if scores:
+            name = max(scores, key=scores.get)
+            if scores[name] >= LIVE_CARD_SCORE_MIN:
+                return name
+        if len(self.templates) == 8:
+            return None  # 整副牌都有模板仍對不上：空槽、轉場或倒數遮住，不猜牌組外的卡。
+        return self.fallback.identify(image)
+
+
 class HudReader:
     def __init__(
         self,
