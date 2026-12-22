@@ -103,7 +103,8 @@ def test_run_live_command_composition_with_detector_deck_and_metrics(tmp_path):
     assert command[command.index("--mode") + 1] == "live"
     assert command[command.index("--policy") + 1] == "firstlight"
     assert command[command.index("--window-title") + 1] == "Android Device"
-    assert command[command.index("--driver") + 1] == "sendinput"
+    assert command[command.index("--capture") + 1] == "mumu"
+    assert command[command.index("--driver") + 1] == "mumu"
     assert command[command.index("--detector") + 1] == "runs/detector_real/detector_v2.pt"
     assert command[command.index("--firstlight-weights") + 1] == "runs/custom/policy.pt"
     assert command[command.index("--temperature") + 1] == "0.5"
@@ -112,6 +113,9 @@ def test_run_live_command_composition_with_detector_deck_and_metrics(tmp_path):
 
     dry = start.build_run_live_command(config, "dry-run", root=tmp_path, timestamp="20261222_120001")
     assert dry[dry.index("--mode") + 1] == "dry-run"
+    assert dry[dry.index("--capture") + 1] == "mumu"
+    assert dry[dry.index("--window-title") + 1] == "Android Device"
+    assert "--driver" not in dry
 
 
 def test_run_live_command_omits_detector_when_missing_and_uses_default_weights(tmp_path):
@@ -144,17 +148,26 @@ def test_train_command_matches_current_overnight_options():
 def test_print_command_prints_but_does_not_execute(monkeypatch, capsys, tmp_path):
     _repo_layout(tmp_path)
     monkeypatch.setattr(start, "ROOT", tmp_path)
+    monkeypatch.setattr(start, "run_command", lambda *a, **k: (_ for _ in ()).throw(AssertionError("不該執行")))
     assert start.main(["play", "--print-command"]) == 0
     output = capsys.readouterr().out.strip()
     assert "scripts/run_live.py" in output
     assert "--mode live" in output
     assert "--policy firstlight" in output
     assert '"Android Device"' in output
+    assert "--capture mumu" in output
+    assert "--driver mumu" in output
     assert "--firstlight-weights models/firstlight/everlight.pt" in output
     assert "--metrics-log runs/live/" in output
     assert (tmp_path / "configs" / "play.json").is_file()
 
-    monkeypatch.setattr(start, "run_command", lambda *a, **k: (_ for _ in ()).throw(AssertionError("不該執行")))
+    assert start.main(["watch", "--print-command"]) == 0
+    watch_output = capsys.readouterr().out.strip()
+    assert "--mode dry-run" in watch_output
+    assert "--capture mumu" in watch_output
+    assert '"Android Device"' in watch_output
+    assert "--driver" not in watch_output
+
     assert start.main(["train", "--print-command"]) == 0
     train_output = capsys.readouterr().out.strip()
     assert "scripts/train_overnight.py" in train_output

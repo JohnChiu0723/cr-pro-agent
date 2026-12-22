@@ -193,9 +193,11 @@ def build_run_live_command(
         "firstlight",
         "--window-title",
         WINDOW_TITLE,
-        "--driver",
-        "sendinput",
+        "--capture",
+        "mumu",
     ]
+    if mode == "live":
+        command += ["--driver", "mumu"]
     if (root_path / DETECTOR_REL).is_file():
         command += ["--detector", DETECTOR_REL.as_posix()]
     command += [

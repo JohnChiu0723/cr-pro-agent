@@ -1,6 +1,6 @@
 # cr-pro-agent 使用說明
 
-Windows 上的皇室戰爭視覺決策與操作工具。用 MuMu 模擬器（Android 12，720×1280）擷取畫面、辨識盤面，再依權重決定是否出牌。
+Windows 上的皇室戰爭視覺決策與操作工具。用 MuMu 模擬器（直式 720×1280）擷取畫面、辨識盤面，再依權重決定是否出牌。
 
 ## 怎麼啟動
 
@@ -24,12 +24,18 @@ py -3.12 scripts/start.py deck       # 設定牌組
 
 ## 選單選項
 
-1. **實戰**：呼叫 `run_live.py --mode live --policy firstlight`，視窗標題 `Android Device`、驅動 `sendinput`。若 `runs/detector_real/detector_v2.pt` 存在就當偵測權重；決策權重、溫度、牌組讀 `configs/play.json`。每場的 metrics log 存在 `runs/live/<時間>/metrics.jsonl`。請先在遊戲裡自己進入訓練營或好友對戰，程式不會幫你按大廳按鈕。按 `Ctrl+C` 可停止。
-2. **只看不點**：同上，但用 `--mode dry-run`，只顯示辨識與預覽，不送點擊。
+1. **實戰**：用 `--capture mumu --driver mumu`，透過 MuMu 內建 SDK 的同一條實例連線擷取及送觸控，不依賴 Windows 視窗顯示。若 `runs/detector_real/detector_v2.pt` 存在就當偵測權重；決策權重、溫度、牌組讀 `configs/play.json`。每場的 metrics log 存在 `runs/live/<時間>/metrics.jsonl`。請先在遊戲裡自己進入訓練營或好友對戰，程式不會幫你按大廳按鈕。按 `Ctrl+C` 可停止。
+2. **只看不點**：同樣用 `--capture mumu`，但以 `--mode dry-run` 只顯示辨識與預覽，不送觸控。
 3. **繼續訓練**：詢問時數（預設 8 小時），呼叫 `scripts/train_overnight.py`，輸出到 `runs/crforge/overnight`，參數見 `scripts/start.py` 的 `TRAIN_EXTRA`。每 10 輪會和起始模型對打 400 局測勝率。
    若同一個 `--out` 的 `train_overnight.py` 已在執行，會拒絕重複啟動，不會去動既有程序。
 4. **看訓練成績**：讀 `runs/crforge/overnight` 的 `metrics.jsonl` 與 `eval-random-*.json`，列出目前輪數、最近一輪時間，以及每份評估的局數、勝率、95% 區間。只讀 JSON，不載入模型。
 5. **設定牌組**：輸入 8 張卡名（逗號或空白分隔），依 `configs/cards.yaml` 驗證（可用別名）後寫入 `configs/play.json`。直接按 Enter 會改回自動辨識。
+
+請先啟動 MuMu 並把 Android 遊戲畫面設成直式 **720×1280**。若有多個運行中的實例，選單會嘗試用名稱 `Android Device` 比對；選不出唯一實例時，使用 `--print-command` 取得命令，再加入 `--mumu-index 編號`。非預設安裝位置可加 `--mumu-root "安裝根目錄"`。直接呼叫 `run_live.py` 仍預設 `--capture window --driver sendinput`；舊視窗模式仍需要 `--window-title`。
+
+直接執行 `run_live.py --mode live` 時，請將 `--capture mumu --driver mumu` 一起指定，避免擷取與觸控選到不同實例。
+
+畫面連續約 3 秒全黑或近單色會警告；連續約 20 秒辨識不到對戰畫面會提醒。每次持續異常只提示一次。
 
 ## 設定與權重放哪
 
@@ -57,7 +63,7 @@ py -3.12 scripts/start.py deck       # 設定牌組
 
 - 新卡的實機畫面辨識還不支援：目前單位偵測與手牌卡面只在既有卡表範圍內有效，新卡可能被誤認或辨識不到。
 - 需要先用手動方式讓遊戲進入對戰畫面；程式不控制大廳、開房或配對。
-- 實戰模式會真的送出點擊，請自行確認模擬器視窗與遊戲狀態後再使用。
+- 實戰模式會真的送出觸控，請先確認選到正確的 MuMu 實例與遊戲狀態。
 
 ## 目前的決策權重
 

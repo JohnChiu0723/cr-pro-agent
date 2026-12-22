@@ -28,6 +28,10 @@ class Capture:
         return None
 
 
+class BlankCaptureError(RuntimeError):
+    """擷取來源拿到全黑，拒絕交給感知。"""
+
+
 class BetterCamCapture(Capture):
     def __init__(
         self,
@@ -576,9 +580,14 @@ class WindowCaptureSource(Capture):
             printed = None
         if printed is not None and not is_blank_capture(printed):
             return printed, "print_window"
-        shot = self._mss_rgb(client_rect)
+        try:
+            shot = self._mss_rgb(client_rect)
+        except Exception as exc:
+            if printed is not None:
+                raise BlankCaptureError(f"PrintWindow 畫面全黑，mss 擷取失敗：{exc}") from exc
+            raise
         if is_blank_capture(shot):
-            raise RuntimeError("PrintWindow 與 mss 都沒有拿到畫面")
+            raise BlankCaptureError("PrintWindow 與 mss 都沒有拿到畫面")
         return shot, "mss"
 
     def _mss_rgb(self, client_rect):
@@ -605,3 +614,33 @@ class WindowCaptureSource(Capture):
             self._mss.close()
             self._mss = None
         self._ready = False
+
+
+class MumuCaptureSource(Capture):
+    """直接抓 SDK 遊戲畫面；不查視窗、不套 viewport_crop。"""
+
+    def __init__(self, connection) -> None:
+        import numpy as np
+
+        self.connection = connection
+        self.capture_backend = "mumu"
+        self.last_capture_ms = 0.0
+        self._rgba = np.empty((BASE_HEIGHT, BASE_WIDTH, 4), dtype=np.uint8)
+
+    def open(self) -> None:
+        self.connection.open()
+
+    def grab(self) -> Frame:
+        import cv2
+
+        started = time.perf_counter()
+        try:
+            self.connection.capture_rgba(self._rgba)
+            image = cv2.cvtColor(cv2.flip(self._rgba, 0), cv2.COLOR_RGBA2RGB)
+        finally:
+            finished = time.perf_counter()
+            self.last_capture_ms = (finished - started) * 1000
+        return Frame(image, BASE_WIDTH, BASE_HEIGHT, finished, grab_s=finished - started)
+
+    def close(self) -> None:
+        self.connection.close()

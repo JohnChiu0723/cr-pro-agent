@@ -10,20 +10,24 @@ from dataclasses import asdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
-if hasattr(sys.stdout, "reconfigure"):
-    sys.stdout.reconfigure(encoding="utf-8")
+for stream in (sys.stdout, sys.stderr):
+    if hasattr(stream, "reconfigure"):
+        stream.reconfigure(encoding="utf-8")
 
 from cr_agent.estimator.belief_engine import BeliefEngine
 from cr_agent.estimator.clock import MatchClock, is_overtime
 from cr_agent.exec.humanizer import Humanizer
 from cr_agent.exec.input_driver import (
     MaatouchDriver,
+    MumuDriver,
     SendInputDriver,
     emergency_stop_requested,
 )
 from cr_agent.loop.engine import Engine
-from cr_agent.perception.capture import WindowCaptureSource
+from cr_agent.mumu_ipc import MumuError, load_mumu
+from cr_agent.perception.capture import BlankCaptureError, MumuCaptureSource, WindowCaptureSource
 from cr_agent.perception.hud_reader import HudReader, LiveCardClassifier, build_card_classifier, detect_screen_state
+from cr_agent.perception.live_warnings import LiveWarnings
 from cr_agent.state.schemas import wait_action
 from cr_agent.policy.bc_policy import BCPolicy
 from cr_agent.policy.firstlight_policy import FirstLightPolicy, available_firstlight, firstlight_weights
@@ -32,7 +36,9 @@ from cr_agent.policy.tactical_guard import TacticalGuard
 from cr_agent.state.tables import load_arena, load_catalog
 
 
-def build_driver(kind: str, arena, host: str, port: int, window_title: str, adb_serial: str | None):
+def build_driver(kind: str, arena, host: str, port: int, window_title: str, adb_serial: str | None, *, mumu=None):
+    if kind == "mumu":
+        return MumuDriver(mumu, arena.screen_to_device)
     if kind == "maatouch":
         return MaatouchDriver(host, port, arena.screen_to_device, adb_serial=adb_serial)
     return SendInputDriver(window_title, arena.viewport_crop)
@@ -41,6 +47,8 @@ def build_driver(kind: str, arena, host: str, port: int, window_title: str, adb_
 def release_all(driver) -> None:
     if driver is not None and hasattr(driver, "release"):
         driver.release()
+    if isinstance(driver, MumuDriver):
+        return
     from cr_agent.exec.input_driver import _release_pressed_inputs
 
     _release_pressed_inputs()
@@ -811,12 +819,38 @@ def decision_trace_row(frame_no, mono, state, action, gesture, policy, *, driver
 
 
 def run(args) -> int:
+    live = args.mode == "live"
+    mumu_capture = args.capture == "mumu"
+    if live and mumu_capture != (args.driver == "mumu"):
+        raise SystemExit("實戰若使用 MuMu SDK，請同時指定 --capture mumu --driver mumu，避免點到不同實例。")
+    if not args.window_title and (args.capture == "window" or (live and args.driver == "sendinput")):
+        raise SystemExit("視窗擷取或 SendInput 需要 --window-title 指定模擬器視窗。")
+    if not mumu_capture:
+        return _run(args, None)
+
+    mumu = None
+    try:
+        mumu = load_mumu(args.mumu_root, args.window_title, args.mumu_index)
+        mumu.open()
+        return _run(args, mumu)
+    except MumuError as exc:
+        print(f"MuMu 無法使用：{exc}", file=sys.stderr, flush=True)
+        return 1
+    finally:
+        if mumu is not None:
+            mumu.close()
+
+
+def _run(args, mumu) -> int:
     import cv2
 
     root = Path(__file__).resolve().parents[1]
     arena = load_arena(args.arena)
     catalog = load_catalog(args.cards)
-    source = WindowCaptureSource(args.window_title, viewport_crop=arena.viewport_crop)
+    source = (
+        MumuCaptureSource(mumu) if args.capture == "mumu"
+        else WindowCaptureSource(args.window_title, viewport_crop=arena.viewport_crop)
+    )
     policy = build_policy(args, catalog, arena, root)
     decision_trace = DecisionTrace(Path(args.decision_trace) if args.decision_trace else None)
     trace_policy = _unwrap_firstlight(policy) if decision_trace.path is not None else None
@@ -840,6 +874,7 @@ def run(args) -> int:
             args.maatouch_port,
             args.window_title,
             args.adb_serial,
+            mumu=mumu,
         )
         if live
         else None
@@ -891,6 +926,7 @@ def run(args) -> int:
     mode_label = "LIVE" if live else "DRY-RUN"
     overlay_index = 0
     last_raw_at = 0.0
+    warnings = LiveWarnings()
     try:
         source.open()
         while True:
@@ -903,7 +939,6 @@ def run(args) -> int:
             try:
                 if live and emergency_stop_requested():
                     print("緊急停止")
-                    release_all(driver)
                     return 0
                 frame = source.grab()
                 if trace_policy is not None:
@@ -913,13 +948,16 @@ def run(args) -> int:
                 action, gesture = suppress_off_battle(result.state, result.action, result.gesture)
                 if not live or overlay_dir is not None:
                     canvas = draw_debug(frame.image, arena, result.state, gesture, mode_label)
-            except KeyboardInterrupt:
+            except (KeyboardInterrupt, MumuError):
                 raise
             except Exception as exc:
                 failure = exc
                 if not live and frame is not None and getattr(frame, "image", None) is not None:
                     canvas = cv2.cvtColor(frame.image, cv2.COLOR_RGB2BGR)
             now = time.perf_counter()
+            warnings.observe_capture(now, frame.image if frame is not None else None,
+                                     rejected_black=isinstance(failure, BlankCaptureError))
+            warnings.observe_screen(now, result.state.screen if result is not None else None)
             fps_frames += 1
             fps_span = now - fps_origin
             fps_value = fps_frames / fps_span if fps_span > 0 else 0.0
@@ -983,11 +1021,13 @@ def run(args) -> int:
         print("中斷")
         return 0
     finally:
-        if live:
-            release_all(driver)
-        source.close()
-        if not live:
-            cv2.destroyAllWindows()
+        try:
+            if live:
+                release_all(driver)
+        finally:
+            source.close()
+            if not live:
+                cv2.destroyAllWindows()
 
 
 def replay_overlay_dir(overlay_dir: str | Path, arena_path: str, cards_path: str) -> int:
@@ -1036,8 +1076,11 @@ def replay_overlay_dir(overlay_dir: str | Path, arena_path: str, cards_path: str
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="實機感知與操作。預設 dry-run，不送點擊。")
-    parser.add_argument("--window-title", required=True, help="模擬器視窗標題關鍵字")
-    parser.add_argument("--driver", choices=("sendinput", "maatouch"), default="sendinput")
+    parser.add_argument("--window-title", default="", help="視窗標題關鍵字；MuMu 有多個實例時用來比對名稱")
+    parser.add_argument("--capture", choices=("window", "mumu"), default="window")
+    parser.add_argument("--driver", choices=("sendinput", "maatouch", "mumu"), default="sendinput")
+    parser.add_argument("--mumu-root", help="MuMu 安裝根目錄（預設自動尋找）")
+    parser.add_argument("--mumu-index", type=int, help="指定已啟動的 MuMu 實例編號")
     parser.add_argument("--mode", choices=("dry-run", "live"), default="dry-run")
     parser.add_argument(
         "--policy",

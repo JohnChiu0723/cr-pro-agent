@@ -10,6 +10,7 @@ import socket
 import subprocess
 import sys
 import time
+from contextlib import suppress
 from ctypes import wintypes
 from pathlib import Path
 
@@ -733,6 +734,46 @@ class MaatouchDriver:
             if code != 0:
                 raise OSError(f"adb shell input tap 失敗：{output.strip()}")
             self.last_backend = "adb_tap"
+
+
+class MumuDriver:
+    """用和擷取共用的 MuMu IPC session 送出原本的手勢。"""
+
+    def __init__(self, connection, to_device) -> None:
+        self.connection = connection
+        self.to_device = to_device
+        self._pressed = False
+
+    def send(self, gesture: Gesture, pace: bool = True) -> None:
+        def emit(sample: TouchSample, down: bool) -> None:
+            if sample.pressed:
+                x, y = self.to_device(sample.x, sample.y)
+                self._pressed = True
+                # 直式顯示的觸控以左上為原點，和 Android 遊戲像素同方向。
+                w, h = LOGICAL_TOUCH_SIZE
+                self.connection.touch_down(min(max(x, 0), w - 1), min(max(y, 0), h - 1))
+            elif down:
+                self.connection.touch_up()
+                self._pressed = False
+
+        try:
+            _pace(gesture, pace, emit)
+        except BaseException:
+            with suppress(RuntimeError, OSError):
+                self.release()
+            raise
+        self.release()
+
+    def release(self) -> None:
+        if self._pressed:
+            self.connection.touch_up()
+            self._pressed = False
+
+    def close(self) -> None:
+        self.release()
+
+    def backend_name(self) -> str:
+        return "mumu"
 
 
 class SendInputDriver:
