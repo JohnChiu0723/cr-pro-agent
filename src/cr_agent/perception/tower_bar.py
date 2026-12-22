@@ -38,7 +38,8 @@ def _classify(band: np.ndarray, ally: bool, king: bool) -> tuple[np.ndarray, np.
         fill = (b > 180) & (diff > 80)
     else:
         diff = r - g
-        fill = (r > 190) & (diff > 90) & (b > 60)
+        # A hit fades the red through pale pink before it reaches white.
+        fill = (r > 190) & (b > 60) & ((diff > 90) | ((g > 100) & (b > 140)))
 
     if king:
         slot = (70 <= r) & (r <= 115) & (50 <= g) & (g <= 100) & (40 <= b) & (b <= 90)

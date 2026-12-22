@@ -212,3 +212,11 @@ def test_digit_strokes_on_one_row_do_not_hide_the_bar(reader):
     x0, _, _, y1 = _BARS["ally_left"]
     image[y1 - 1, x0 + 18:x0 + 21] = (150, 190, 210)
     assert reader(image, "ally_left") == pytest.approx(29 / 80)
+
+
+def test_pale_pink_hit_frame_counts_as_fill(reader):
+    image = _blank()
+    _bar(image, "enemy_left", 17)
+    x0, _, y0, y1 = _BARS["enemy_left"]
+    image[y0:y1, x0:x0 + 17] = (250, 180, 205)
+    assert reader(image, "enemy_left") == pytest.approx(20 / 80)
