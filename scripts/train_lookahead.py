@@ -154,7 +154,8 @@ class Supervisor:
                 raise Pause("insufficient time for even one estimated state")
             flags += ["--states", quota, "--options", args.options, "--repeats", args.repeats,
                       "--horizon", args.horizon, "--marks", args.mark,
-                      "--proposal-temperature", args.proposal_temperature]
+                      "--proposal-temperature", args.proposal_temperature,
+                      "--branch-batch", args.branch_batch]
 
         attempt = self.attempt(round_dir, stage)
         staging = attempt / "data"
@@ -341,7 +342,7 @@ def main(argv=None):
                         help="proposal sampling temperature for collection (default: %(default)s)")
     for name, default in (("states-per-round", 4000), ("options", 8), ("repeats", 1),
                           ("horizon", 60), ("mark", 60), ("envs", 24), ("workers", 8),
-                          ("pairs", 200), ("eval-seed", 1)):
+                          ("branch-batch", 16), ("pairs", 200), ("eval-seed", 1)):
         parser.add_argument(f"--{name}", type=int, default=default)
     args = parser.parse_args(argv)
     if not all(math.isfinite(v) and v > 0 for v in (args.hours, args.value_minutes)):
@@ -350,7 +351,7 @@ def main(argv=None):
         parser.error("--proposal-temperature must be positive and finite")
     if args.value_minutes * 60 + COLLECT_GRACE > STAGE_LIMITS["bootstrap"]:
         parser.error("--value-minutes exceeds the bootstrap watchdog limit")
-    if min(args.states_per_round, args.repeats, args.envs, args.workers) < 1 or args.options < 2:
+    if min(args.states_per_round, args.repeats, args.envs, args.workers, args.branch_batch) < 1 or args.options < 2:
         parser.error("counts must be positive and --options at least 2")
     if not 1 <= args.mark <= args.horizon:
         parser.error("--mark must be in [1, horizon]")
