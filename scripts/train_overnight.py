@@ -12,11 +12,13 @@ import json
 import subprocess
 import sys
 import time
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 MAX_FAILURES = 5
+EVAL_SHARDS = 4
 
 
 def say(out: Path, text: str) -> None:
@@ -48,6 +50,45 @@ def run_watched(command: list[str], log: Path, silence: float, limit: float) -> 
                 process.wait(30)
 
 
+def evaluate(out: Path, iteration: int, args) -> None:
+    """Play the fixed evaluation games in parallel shards and merge them into one report."""
+    sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+    from training.crforge_rl.evaluate import _summarize
+
+    baseline = ["--baseline", str(args.baseline.resolve())] if args.baseline is not None else []
+    shards = [out / f"eval-shard-{index}.json" for index in range(EVAL_SHARDS)]
+    for path in shards:
+        path.unlink(missing_ok=True)
+
+    def play(index: int) -> int:
+        return run_watched(
+            [sys.executable, "-m", "training.crforge_rl.evaluate", "--weights", str(out / "policy.pt"),
+             "--out", str(shards[index]), "--opponent", "random", "--pairs", str(args.pairs // EVAL_SHARDS),
+             "--seed", str(args.eval_seed + index), "--temperature", "1", "--condition", "clean",
+             "--workers", "1", "--envs", "50", *baseline],
+            out / f"eval-shard-{index}.log", silence=900, limit=2400)
+
+    with ThreadPoolExecutor(EVAL_SHARDS) as pool:
+        codes = list(pool.map(play, range(EVAL_SHARDS)))
+    rows, report = [], None
+    for path in shards:
+        if path.is_file():
+            data = json.loads(path.read_text(encoding="utf-8"))
+            report = report or data
+            offset = len(rows)
+            rows += [row | {"game": row["game"] + offset, "pair": row["pair"] + offset} for row in data["results"][0]["per_game"]]
+    if report is None:
+        say(out, f"evaluation of iteration {iteration} failed codes={codes}")
+        return
+    result = report["results"][0] | _summarize(rows, args.eval_seed)
+    report["results"] = [result]
+    target = out / f"eval-random-{iteration}.json"
+    target.write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    low, high = result["win_rate_paired_bootstrap_95"]
+    say(out, f"evaluation of iteration {iteration} codes={codes}: {result['wins']}/{result['valid_games']} "
+             f"= {result['win_rate']:.1%} (95% {low:.1%} to {high:.1%})")
+
+
 def last_iteration(out: Path) -> int:
     path = out / "metrics.jsonl"
     lines = path.read_text(encoding="utf-8").splitlines() if path.is_file() else []
@@ -61,6 +102,7 @@ def main() -> int:
     parser.add_argument("--block", type=int, default=20, help="training iterations between evaluations")
     parser.add_argument("--pairs", type=int, default=100, help="mirrored game pairs per evaluation")
     parser.add_argument("--eval-seed", type=int, default=1, help="fixed, so evaluations share the same games")
+    parser.add_argument("--baseline", type=Path, help="B-side policy for evaluation (default: Everlight)")
     parser.add_argument("extra", nargs="*", help="options passed to train_ppo")
     args = parser.parse_args()
     out = args.out.resolve()
@@ -86,14 +128,7 @@ def main() -> int:
             continue
         if not (out / "policy.pt").is_file():
             continue
-        report = out / f"eval-random-{after}.json"
-        code = run_watched(
-            [sys.executable, "-m", "training.crforge_rl.evaluate", "--weights", str(out / "policy.pt"),
-             "--out", str(report), "--opponent", "random", "--pairs", str(args.pairs),
-             "--seed", str(args.eval_seed), "--temperature", "1", "--condition", "clean",
-             "--workers", "1", "--envs", "40"],
-            out / "eval.log", silence=1200, limit=2400)
-        say(out, f"evaluation of iteration {after} ended code={code}: {report.name}")
+        evaluate(out, after, args)
     say(out, "time is up")
     return 0
 

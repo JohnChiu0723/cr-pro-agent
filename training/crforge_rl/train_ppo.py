@@ -51,6 +51,10 @@ from .ppo_core import (
 from .rollout import EVERLIGHT, actor_main, autocast, process_rss, training_seed  # noqa: F401
 
 DEFAULTS = {
+    "base": EVERLIGHT,
+    "trainable": "all",
+    "replay_chunk": 8,
+    "adam_beta1": 0.9,
     "seed": 0,
     "start_iteration": 0,
     "actors": 8,
@@ -90,13 +94,22 @@ COLLECT_TIMEOUT = 4 * 3600.0  # generous per-iteration safety net
 MAX_SNAPSHOTS = 8
 ADAM_EPS = 1e-5
 POLICY_LR_WARMUP_STEPS = 20
-REPLAY_CHUNK = 8  # sequences per backward pass; bounds GPU memory
 KL_STOP_MULTIPLIER = 1.5
 ADVANTAGE_CLIP = 5.0
+# Only parameters read by first_distribution after encoding and advance_core.
+DECISION_HEADS = {
+    "gate_head", "decoder_initial", "cross_attention", "decoder_norm",
+    "candidate_query", "candidate_key", "constant_spatial_memory",
+}
 
 
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--base", type=Path, default=DEFAULTS["base"])
+    parser.add_argument("--trainable", choices=("all", "heads"), default=DEFAULTS["trainable"])
+    parser.add_argument("--replay-chunk", type=int, default=DEFAULTS["replay_chunk"],
+                        help="sequences per backward pass")
+    parser.add_argument("--adam-beta1", type=float, default=DEFAULTS["adam_beta1"])
     parser.add_argument("--seed", type=int, default=DEFAULTS["seed"])
     parser.add_argument("--start-iteration", type=int, default=DEFAULTS["start_iteration"])
     parser.add_argument("--actors", type=int, default=DEFAULTS["actors"])
@@ -139,6 +152,10 @@ def _parser() -> argparse.ArgumentParser:
 
 def _build_settings(args: argparse.Namespace) -> dict:
     settings = {
+        "base": str(args.base.resolve()),
+        "trainable": args.trainable,
+        "replay_chunk": args.replay_chunk,
+        "adam_beta1": args.adam_beta1,
         "seed": args.seed,
         "start_iteration": args.start_iteration,
         "actors": args.actors,
@@ -174,6 +191,16 @@ def _build_settings(args: argparse.Namespace) -> dict:
         "out": str(args.out.resolve()) if args.out is not None else None,
     }
     return settings
+
+
+def _make_policy_optimizer(net, settings):
+    for name, param in net.named_parameters():
+        module = name.split(".", 1)[0]
+        param.requires_grad_(settings["trainable"] == "all" or module in DECISION_HEADS
+                             or module.startswith("location_"))
+    return torch.optim.Adam(filter(lambda p: p.requires_grad, net.parameters()),
+                            lr=settings["policy_lr"], eps=ADAM_EPS,
+                            betas=(settings["adam_beta1"], 0.999))
 
 
 def kl_coef_at(iteration: int, settings: dict) -> float:
@@ -409,7 +436,7 @@ def _replay_minibatch(net, mb: list[dict], settings: dict, device: torch.device)
     valid = torch.stack([s["valid"] for s in mb], dim=1).reshape(-1).to(device)
     old_logp = torch.stack([s["logp"] for s in mb], dim=1).reshape(-1).to(device)
     with autocast(device, settings["bf16"]):
-        blocks = replay_packed(net, obs, initial, starts, actions)
+        blocks = replay_packed(net, obs, initial, starts, actions, freeze_core=settings["trainable"] == "heads")
     logp = torch.cat([b.log_prob for b in blocks]).float()
     gate_logits = torch.cat([b.gate for b in blocks]).float()
     cand_logits = torch.cat([b.candidate for b in blocks]).float()
@@ -513,6 +540,7 @@ def _train_policy(net, policy_opt, segments: list[dict], settings: dict,
     skipped_empty = 0
     stopped_early = False
     kl_trigger = None
+    replay_chunk = settings["replay_chunk"]
     for _ in range(settings["epochs"]):
         rng.shuffle(minibatches)
         for mb in minibatches:
@@ -527,8 +555,8 @@ def _train_policy(net, policy_opt, segments: list[dict], settings: dict,
             policy_opt.zero_grad()
             kl_value = policy_value = entropy_value = 0.0
             ref_value = None
-            for start in range(0, len(mb), REPLAY_CHUNK):
-                chunk = mb[start:start + REPLAY_CHUNK]
+            for start in range(0, len(mb), replay_chunk):
+                chunk = mb[start:start + replay_chunk]
                 if not any(bool(s["valid"].any()) for s in chunk):
                     continue
                 outs = _replay_minibatch(net, chunk, settings, device)
@@ -718,20 +746,22 @@ def run(settings: dict) -> int:
         print("[train] CUDA unavailable; falling back to CPU for the trainer", file=sys.stderr, flush=True)
 
     bundle = load_catalog_bundle()
-    net = load_firstlight_model(EVERLIGHT, bundle=bundle, device=device)
+    net = load_firstlight_model(settings["base"], bundle=bundle, device=device)
     critic = Critic().to(device)
-    policy_opt = torch.optim.Adam(net.parameters(), lr=settings["policy_lr"], eps=ADAM_EPS)
+    policy_opt = _make_policy_optimizer(net, settings)
     critic_opt = torch.optim.Adam(critic.parameters(), lr=settings["critic_lr"], eps=ADAM_EPS)
 
     start_iteration = settings["start_iteration"]
     policy_step = 0
     if settings["resume"] and (out / "latest.pt").is_file():
-        payload = load_training(out / "latest.pt", net, critic, policy_opt, critic_opt)
+        payload = load_training(out / "latest.pt", net, critic, policy_opt, critic_opt,
+                                expected_base=settings["base"], expected_trainable=settings["trainable"])
         start_iteration = payload["iteration"] + 1
         policy_step = int(payload.get("policy_step", 0))
         for group in policy_opt.param_groups:
             group["eps"] = ADAM_EPS
             group["lr"] = policy_lr_at(settings["policy_lr"], policy_step)
+            group["betas"] = (settings["adam_beta1"], group["betas"][1])
         for group in critic_opt.param_groups:
             group["eps"] = ADAM_EPS
             group["lr"] = settings["critic_lr"]
@@ -904,13 +934,20 @@ def run(settings: dict) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
-    args = _parser().parse_args(argv)
+    parser = _parser()
+    args = parser.parse_args(argv)
+    if not args.base.is_file():
+        parser.error(f"--base must be a local file: {args.base}")
+    if args.replay_chunk < 1:
+        parser.error("--replay-chunk must be positive")
+    if not 0 <= args.adam_beta1 < 1:
+        parser.error("--adam-beta1 must be in [0, 1)")
     if args.actors < 1 or args.envs < 1 or args.iterations < 0:
-        _parser().error("--actors, --envs must be positive and --iterations nonnegative")
+        parser.error("--actors, --envs must be positive and --iterations nonnegative")
     if args.epochs < 1 or args.minibatch_sequences < 1 or args.sequence_length < 1:
-        _parser().error("--epochs, --minibatch-sequences, --sequence-length must be positive")
+        parser.error("--epochs, --minibatch-sequences, --sequence-length must be positive")
     if len(args.deck_mix) != 3 or any(value < 0 for value in args.deck_mix) or sum(args.deck_mix) <= 0:
-        _parser().error("--deck-mix must be three nonnegative weights with a positive sum")
+        parser.error("--deck-mix must be three nonnegative weights with a positive sum")
     if args.actor_device != "cpu" and not torch.cuda.is_available():
         print("[train] warning: --actor-device cuda but no CUDA device; actors will fail",
               file=sys.stderr, flush=True)

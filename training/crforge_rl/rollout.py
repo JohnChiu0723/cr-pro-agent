@@ -286,7 +286,7 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                         net = models.get("snapshot")
                         if net is None:
                             net = models["snapshot"] = load_firstlight_model(
-                                EVERLIGHT, bundle=m.wrapper.bundle, device=device)
+                                settings["base"], bundle=m.wrapper.bundle, device=device)
                         # No mmap: Windows keeps memory-mapped checkpoints
                         # locked and blocks later replace/delete.
                         weights = torch.load(picked, map_location="cpu", weights_only=True)
@@ -455,10 +455,10 @@ def actor_main(pipe, actor, settings, scratch):
         engine = _engine_module()
         config = engine.LadderConfig(decision_ticks=DECISION_TICKS, level=11, tower_level=11)
         bundle = load_catalog_bundle()
-        model = load_firstlight_model(EVERLIGHT, bundle=bundle, device=device)
+        model = load_firstlight_model(settings["base"], bundle=bundle, device=device)
         models = {"current": model}
         if settings["league"][1] or settings["league"][2] or settings["kl_initial"] or settings["kl_min"]:
-            models["everlight"] = load_firstlight_model(EVERLIGHT, bundle=bundle, device=device)
+            models["everlight"] = load_firstlight_model(settings["base"], bundle=bundle, device=device)
             with autocast(device, settings["bf16"]):
                 models["everlight"].refresh_rollout_static_memory()
         wrapper = BatchedFirstLight(model, bundle, load_catalog(str(ROOT / "configs/cards.yaml")))

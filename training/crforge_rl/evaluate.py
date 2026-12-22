@@ -23,6 +23,7 @@ EVAL_SEED_STOP = 2**31
 # [0, 2**30) and the evaluation battle-seed partition [2**30, 2**31).
 EVAL_DECK_SEED_START = 3 * 2**30
 OPPONENTS = ("everlight", "scripted", "heldout", "random")
+DEFAULT_BASELINE = duel.ROOT / "models" / "firstlight" / "everlight.pt"
 
 
 def evaluation_schedule(games: int, seed: int) -> list[duel._GameSpec]:
@@ -113,12 +114,13 @@ class _Cell:
 @dataclass(frozen=True)
 class _Options:
     weights: Path
+    baseline: Path
     device: str | None
     pairs: int
     seed: int
     envs: int
     noise_opponent: bool
-    needs_everlight: bool
+    needs_baseline: bool
 
 
 _POLICIES = None
@@ -137,12 +139,11 @@ def _load_worker(options: _Options) -> None:
     models = duel.ROOT / "models" / "firstlight"
     kwargs = dict(catalog=catalog, device=options.device, bundle_path=models / "catalog_bundle.pt")
     a = BatchedFirstLight.load(options.weights, **kwargs)
-    baseline = (models / "everlight.pt").resolve()
     b = None
-    if options.needs_everlight:
+    if options.needs_baseline:
         b = (
             BatchedFirstLight(a.net, a.bundle, catalog=catalog)
-            if options.weights == baseline else BatchedFirstLight.load(baseline, **kwargs)
+            if options.weights == options.baseline else BatchedFirstLight.load(options.baseline, **kwargs)
         )
     _POLICIES = a, b
 
@@ -336,6 +337,8 @@ def _sha256(path: Path) -> str:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--weights", type=Path, required=True, help="local exported policy.pt")
+    parser.add_argument("--baseline", type=Path, default=DEFAULT_BASELINE,
+                        help="B-side policy for non-scripted opponents (default: models/firstlight/everlight.pt)")
     parser.add_argument("--out", type=Path, required=True, help="JSON report path")
     parser.add_argument("--seed", type=int, default=0, help="offset in the evaluation seed namespace")
     parser.add_argument("--pairs", type=int, default=4, help="seed pairs per opponent/temperature/noise cell")
@@ -345,7 +348,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--opponent", choices=OPPONENTS, action="append", help="restrict to selected opponents")
     parser.add_argument("--temperature", choices=(0.0, 1.0), type=float, action="append", help="restrict temperatures")
     parser.add_argument("--condition", choices=("clean", "noisy"), action="append", help="restrict noise conditions")
-    parser.add_argument("--noise-opponent", action="store_true", help="also perturb Everlight's view in noisy cells")
+    parser.add_argument("--noise-opponent", action="store_true", help="also perturb the baseline's view in noisy cells")
     args = parser.parse_args(argv)
     if min(args.pairs, args.envs, args.workers) < 1:
         parser.error("--pairs, --envs, and --workers must be positive")
@@ -354,13 +357,20 @@ def main(argv: list[str] | None = None) -> int:
     if not args.weights.is_file() or not args.out.parent.is_dir():
         parser.error("--weights must be a local file and --out's parent must exist")
     models = duel.ROOT / "models" / "firstlight"
-    if args.out.resolve() in {p.resolve() for p in (*models.glob("*.pt"), args.weights)}:
+    baseline = args.baseline.resolve()
+    protected = {p.resolve() for p in (*models.glob("*.pt"), args.weights, baseline)}
+    if (
+        args.out.resolve() in protected
+        or (args.out.is_file() and baseline.is_file() and args.out.samefile(baseline))
+    ):
         parser.error("--out must not overwrite model weights or the catalog bundle")
+    opponents = tuple(dict.fromkeys(args.opponent or OPPONENTS))
+    needs_baseline = any(opponent != "scripted" for opponent in opponents)
+    if needs_baseline and not baseline.is_file():
+        parser.error(f"--baseline must be a local file: {baseline}")
     missing = duel.engine_unavailable_reason()
     if missing is not None:
         parser.error(missing)
-    opponents = tuple(dict.fromkeys(args.opponent or OPPONENTS))
-    needs_everlight = any(opponent != "scripted" for opponent in opponents)
     cells = [
         _Cell(opponent, temperature, condition == "noisy")
         for opponent in opponents
@@ -369,11 +379,11 @@ def main(argv: list[str] | None = None) -> int:
     ]
     workers = min(args.workers, len(cells))
     options = _Options(
-        args.weights.resolve(), args.device,
-        args.pairs, args.seed, args.envs, args.noise_opponent, needs_everlight,
+        args.weights.resolve(), baseline, args.device,
+        args.pairs, args.seed, args.envs, args.noise_opponent, needs_baseline,
     )
     digest = _sha256(options.weights)
-    baseline_digest = _sha256(models / "everlight.pt") if needs_everlight else None
+    baseline_digest = _sha256(options.baseline) if needs_baseline else None
     if workers == 1:
         _load_worker(options)
         try:
@@ -393,7 +403,9 @@ def main(argv: list[str] | None = None) -> int:
     report = {
         "weights": str(options.weights),
         "weights_sha256": digest,
-        "everlight_weights_sha256": baseline_digest,
+        "baseline": str(options.baseline),
+        "baseline_sha256": baseline_digest,
+        "everlight_weights_sha256": baseline_digest if baseline == DEFAULT_BASELINE.resolve() else None,
         "user_deck": USER_DECK,
         "holdout_pool": EVAL_DECKS,
         "level": 11,

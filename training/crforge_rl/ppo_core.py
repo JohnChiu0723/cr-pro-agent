@@ -1,6 +1,7 @@
 """First-command policy distribution, returns and checkpoint I/O for crforge PPO."""
 
 import time
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
@@ -92,24 +93,24 @@ def replay_sequence(net, rows, initial, starts, actions):
         yield step
 
 
-def replay_packed(net, observations, initial, starts, actions, *, encode_block=32):
+def replay_packed(net, observations, initial, starts, actions, *, encode_block=32, freeze_core=False):
     """Encode in bounded chunks, then unroll time-major observations via the V4 core."""
     length, width = starts.shape
     states = initial
-    contexts = []
     blocks = []
     for t in range(0, length, encode_block):
         rows = min(encode_block, length - t)
         batch = observations.narrow_batch(t * width, rows * width)
-        encoded = net.encode_observation(batch, validate=False)
-        for j in range(rows):
-            ctx = net.advance_core(encoded.narrow_batch(j * width, width), states, episode_start=starts[t + j])
-            states = ctx.next_state
-            contexts.append(ctx)
-        ctx = concatenate_tensor_records(tuple(contexts))
+        with torch.no_grad() if freeze_core else nullcontext():
+            encoded = net.encode_observation(batch, validate=False)
+            contexts = []
+            for j in range(rows):
+                ctx = net.advance_core(encoded.narrow_batch(j * width, width), states, episode_start=starts[t + j])
+                states = ctx.next_state
+                contexts.append(ctx)
+            ctx = concatenate_tensor_records(tuple(contexts))
         blocks.append(first_distribution(net, batch, ctx,
                                          action=actions[t:t + rows].flatten(0, 1)))
-        contexts.clear()
     return blocks
 
 
@@ -228,11 +229,17 @@ def save_training(path, net, critic, policy_opt, critic_opt, iteration, settings
         export_policy(net, export)
 
 
-def load_training(path, net, critic, policy_opt, critic_opt):
+def load_training(path, net, critic, policy_opt, critic_opt, *, expected_base=None, expected_trainable=None):
     # Only the trainer's own local checkpoints are trusted here.
     payload = torch.load(path, map_location="cpu", weights_only=True)
     if payload["version"] != 1:
         raise ValueError("unsupported crforge PPO checkpoint version")
+    if expected_base is not None and payload["settings"].get("base") != expected_base:
+        raise ValueError(f"--base {expected_base!r} does not match checkpoint base "
+                         f"{payload['settings'].get('base')!r}")
+    if expected_trainable is not None and payload["settings"].get("trainable", "all") != expected_trainable:
+        raise ValueError(f"--trainable {expected_trainable!r} does not match checkpoint trainable "
+                         f"{payload['settings'].get('trainable', 'all')!r}")
     net.load_state_dict(payload["model_state_dict"])
     critic.load_state_dict(payload["critic"])
     policy_opt.load_state_dict(payload["policy_optimizer"])

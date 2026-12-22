@@ -130,6 +130,157 @@ def test_checkpoint_round_trip_and_direct_export(tmp_path, everlight):
     torch.testing.assert_close(expected.state.hidden, actual.state.hidden, rtol=0, atol=0)
 
 
+def test_sharpen_policy_exports_tempered_distributions(tmp_path, everlight):
+    from cr_agent.policy.firstlight_v4.build import load_firstlight_model
+    from training.crforge_rl.duel import ROOT
+    from training.crforge_rl.ppo_core import first_step
+    from scripts.sharpen_policy import main
+
+    net, bundle = everlight
+    out = tmp_path / "sharp.pt"
+    gate_temp, action_temp = 0.61, 0.73
+    assert main(["--weights", str(ROOT / "models/firstlight/everlight.pt"), "--out", str(out),
+                 "--gate-temperature", str(gate_temp), "--action-temperature", str(action_temp)]) == 0
+    sharp = load_firstlight_model(out, bundle=bundle, device="cpu")
+    row = _observations(net, bundle)[0]
+    with torch.no_grad():
+        original = first_step(net, row, net.initial_state(1))
+        actual = first_step(sharp, row, sharp.initial_state(1), action=original.action)
+    for name, temp in (("gate", gate_temp), ("candidate", action_temp), ("location", action_temp)):
+        # Dividing normalized log-probs and renormalizing equals scaling the
+        # original legal logits; masked entries retain zero probability.
+        logits = getattr(original, name)
+        assert (logits.exp() > 0).sum() > 1
+        expected = (logits / temp).softmax(-1)
+        assert (getattr(actual, name).exp() - expected).abs().max().item() < 1e-4
+
+
+def test_sharpen_policy_refuses_models_output(tmp_path, capsys):
+    from training.crforge_rl.duel import ROOT
+    from scripts.sharpen_policy import main
+
+    with pytest.raises(SystemExit, match="2"):
+        main(["--weights", str(tmp_path / "unused.pt"),
+              "--out", str(ROOT / "models" / "sharp-test.pt"),
+              "--gate-temperature", "0.5", "--action-temperature", "0.5"])
+    assert "models/" in capsys.readouterr().err
+
+
+def test_train_policy_settings_and_missing_base(tmp_path, capsys):
+    from training.crforge_rl import train_ppo
+
+    defaults = train_ppo._build_settings(train_ppo._parser().parse_args([]))
+    assert defaults["base"] == str(train_ppo.ROOT / "models/firstlight/everlight.pt")
+    assert (defaults["trainable"], defaults["replay_chunk"], defaults["adam_beta1"]) == ("all", 8, 0.9)
+    missing = tmp_path / "missing.pt"
+    args = ["--base", str(missing), "--trainable", "heads", "--replay-chunk", "3", "--adam-beta1", "0.5"]
+    settings = train_ppo._build_settings(train_ppo._parser().parse_args(args))
+    assert settings["base"] == str(missing.resolve())
+    assert (settings["trainable"], settings["replay_chunk"], settings["adam_beta1"]) == ("heads", 3, 0.5)
+    with pytest.raises(SystemExit, match="2"):
+        train_ppo.main(args)
+    assert "--base" in capsys.readouterr().err
+
+
+def test_resume_rejects_different_base(tmp_path):
+    from training.crforge_rl.ppo_core import Critic, load_training, save_training
+
+    net, critic = torch.nn.Linear(2, 1), Critic()
+    policy_opt, critic_opt = torch.optim.Adam(net.parameters()), torch.optim.Adam(critic.parameters())
+    path = tmp_path / "latest.pt"
+    base = str(tmp_path / "base.pt")
+    save_training(path, net, critic, policy_opt, critic_opt, 4, {"base": base})
+    assert load_training(path, net, critic, policy_opt, critic_opt, expected_base=base)["iteration"] == 4
+    with pytest.raises(ValueError, match="--base"):
+        load_training(path, net, critic, policy_opt, critic_opt, expected_base=str(tmp_path / "other.pt"))
+
+
+def test_heads_replay_gradients_and_step_match_frozen_boundary(everlight):
+    from cr_agent.policy.firstlight_v4.tensors import GATE_ACT, concatenate_padded_tensor_records
+    from training.crforge_rl.ppo_core import first_step, policy_objective
+    from training.crforge_rl.train_ppo import DEFAULTS, _make_policy_optimizer, _replay_minibatch
+
+    net, bundle = everlight
+    rows = _observations(net, bundle)[:3]
+    initial = net.initial_state(1)
+    with torch.no_grad():
+        state = initial
+        actions = []
+        for row in rows:
+            action = torch.tensor([[GATE_ACT, 0, 0]])
+            step = first_step(net, row, state, action=action)
+            action[:, 1] = step.candidate.argmax(1)
+            step = first_step(net, row, state, action=action)
+            action[:, 2] = step.location.argmax(1)
+            assert step.grid.all() and step.legal.all()
+            actions.append(action)
+            state = step.state
+    segment = {
+        "obs": concatenate_padded_tensor_records(tuple(rows)), "initial": initial,
+        "start": torch.zeros(len(rows), dtype=torch.bool), "action": torch.cat(actions),
+        "adv": torch.tensor([1., -.25, .5]), "valid": torch.ones(len(rows), dtype=torch.bool),
+        "logp": torch.zeros(len(rows)),
+    }
+    named = dict(net.named_parameters())
+    before = {name: p.detach().clone() for name, p in named.items()}
+    expected_modules = {"gate_head", "decoder_initial", "cross_attention", "decoder_norm",
+                        "candidate_query", "candidate_key", "location_condition", "location_film",
+                        "location_key", "location_query", "constant_spatial_memory"}
+    expected = {name for name in named if name.split(".")[0] in expected_modules}
+    # Make both inputs differentiable so accidentally recording the frozen core
+    # would be observable even with all its parameters marked non-trainable.
+    scalars = segment["obs"].match_scalars.requires_grad_(True)
+    initial.hidden.requires_grad_(True)
+    try:
+        grads = {}
+        for mode in ("all", "heads"):
+            settings = dict(DEFAULTS, trainable=mode, adam_beta1=0.5, bf16=False)
+            opt = _make_policy_optimizer(net, settings)
+            net.zero_grad(set_to_none=True)
+            scalars.grad = initial.hidden.grad = None
+            assert opt.param_groups[0]["betas"] == (0.5, 0.999)
+            if mode == "heads":
+                assert {name for name, p in named.items() if p.requires_grad} == expected
+                assert {id(p) for group in opt.param_groups for p in group["params"]} == {
+                    id(named[name]) for name in expected
+                }
+
+            outs = _replay_minibatch(net, [segment], settings, torch.device("cpu"))
+            loss, _ = policy_objective(outs["logp"], outs["logp"].detach(),
+                                       outs["adv"], outs["valid"], .1)
+            (loss - .01 * outs["entropy"].mean()).backward()
+            if mode == "all":
+                assert all(p.requires_grad for p in named.values())
+                assert named["lstm_core.weight_hh"].grad is not None
+                assert scalars.grad is not None and initial.hidden.grad is not None
+                grads = {name: named[name].grad.detach().clone() for name in expected}
+            else:
+                assert scalars.grad is None and initial.hidden.grad is None
+                for name in expected:
+                    actual, reference = named[name].grad, grads[name]
+                    assert actual.dtype == reference.dtype == torch.float32
+                    if name in {"candidate_key.bias", "location_key.bias"}:
+                        # Each bias adds the same shift to all logits in its
+                        # distribution; the exact gradient is zero.
+                        assert max(actual.abs().max(), reference.abs().max()) < 1e-7, name
+                    else:
+                        error = (actual - reference).norm()
+                        assert error <= 1e-5 * reference.norm(), (name, error.item(), reference.norm().item())
+                opt.step()
+                assert any(not torch.equal(named[name], before[name]) for name in expected)
+                for name, p in named.items():
+                    if name not in expected:
+                        assert p.grad is None
+                        assert torch.equal(p.detach().reshape(-1).view(torch.uint8),
+                                           before[name].reshape(-1).view(torch.uint8)), name
+    finally:
+        with torch.no_grad():
+            for name, p in named.items():
+                p.copy_(before[name])
+        net.requires_grad_(True)
+        net.zero_grad(set_to_none=True)
+
+
 def test_noise_seed_and_zero_configuration():
     from cr_agent.state.schemas import UnitState
     from training.crforge_rl.vision_noise import NoiseConfig, VisionNoise
@@ -242,7 +393,7 @@ def test_empty_valid_minibatch_is_skipped():
         "seed": 0, "epochs": 1, "minibatch_sequences": 8, "clip": .1,
         "kl_initial": 0.0, "kl_min": 0.0, "kl_anneal": 1000,
         "target_kl": .02, "entropy_coef": .01, "bf16": False,
-        "sequence_length": 2, "policy_lr": 1e-5,
+        "sequence_length": 2, "policy_lr": 1e-5, "replay_chunk": 8,
     }
     result = _train_policy(net, opt, [seg], settings, torch.device("cpu"), 0)
     assert result["minibatches_run"] == 0
@@ -283,7 +434,7 @@ def test_kl_stop_skips_update_and_lr_warmup(monkeypatch):
         "seed": 0, "epochs": 1, "minibatch_sequences": 1, "clip": .1,
         "kl_initial": 0.0, "kl_min": 0.0, "kl_anneal": 1000,
         "target_kl": .02, "entropy_coef": .01, "bf16": False,
-        "sequence_length": 16, "policy_lr": 1e-4,
+        "sequence_length": 16, "policy_lr": 1e-4, "replay_chunk": 8,
     }
     net = DummyNet()
     opt = torch.optim.Adam(net.parameters(), lr=1e-4)
@@ -342,7 +493,7 @@ def test_chunked_policy_update_equals_whole_minibatch(monkeypatch):
                 "kl_anneal": 1000, "target_kl": 1., "entropy_coef": .01, "bf16": False, "policy_lr": 1.}
     updated = []
     for size in (1, 4, 6):
-        monkeypatch.setattr(train_ppo, "REPLAY_CHUNK", size)
+        settings["replay_chunk"] = size
         net = DummyNet()
         result = train_ppo._train_policy(net, torch.optim.SGD(net.parameters(), lr=1.), list(segments), settings,
                                          torch.device("cpu"), 0)
