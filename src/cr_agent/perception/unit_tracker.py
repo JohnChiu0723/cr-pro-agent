@@ -44,6 +44,7 @@ class _Track:
     box: tuple[float, float, float, float]
     missing: int = 0
     confidence: float = 1.0
+    seen_side: str | None = None
 
 
 class UnitTracker:
@@ -65,11 +66,14 @@ class UnitTracker:
         self._tracks: list[_Track] = []
         self.confidences: list[float] = []
         self.held: list[bool] = []
+        # 這一幀偵測器給的敵我，還沒被黏住的 side 蓋掉。漏幀是 None。
+        self.seen_sides: list[str | None] = []
 
     def reset(self) -> None:
         self._tracks.clear()
         self.confidences.clear()
         self.held.clear()
+        self.seen_sides.clear()
 
     def update(
         self,
@@ -111,7 +115,7 @@ class UnitTracker:
             if track_index in matched:
                 unit, box = incoming[matched[track_index]]
                 kept = unit if unit.side == track.unit.side else replace(unit, side=track.unit.side)
-                output.append(_Track(self._carry_id(kept, track.unit.track_id), box, 0, 1.0))
+                output.append(_Track(self._carry_id(kept, track.unit.track_id), box, 0, 1.0, _known_side(unit)))
                 continue
             if not _holdable(track.unit, self.hp_keep):
                 continue
@@ -123,6 +127,7 @@ class UnitTracker:
         for unit_index, (unit, box) in enumerate(incoming):
             if unit_index in used_units:
                 continue
+            seen = _known_side(unit)
             if side_of_new is not None:
                 resolved = side_of_new(unit)
                 track_id = None
@@ -134,10 +139,11 @@ class UnitTracker:
                     unit = replace(unit, side=side)
                 if track_id is not None:
                     unit = replace(unit, track_id=int(track_id))
-            output.append(_Track(self._carry_id(unit, unit.track_id), box, 0, 1.0))
+            output.append(_Track(self._carry_id(unit, unit.track_id), box, 0, 1.0, seen))
         self._tracks = output
         self.confidences = [item.confidence for item in output]
         self.held = [item.missing > 0 for item in output]
+        self.seen_sides = [item.seen_side for item in output]
         return [item.unit for item in output]
 
     def _carry_id(self, unit: UnitState, previous: int | None) -> UnitState:
@@ -150,6 +156,17 @@ class UnitTracker:
         if unit.track_id == track_id:
             return unit
         return replace(unit, track_id=track_id)
+
+    def force_sides(self, sides: dict[int, str]) -> None:
+        """敵我翻轉後，把黏住的 side 同步到下一幀。"""
+        for track in self._tracks:
+            tid = track.unit.track_id
+            if tid in sides:
+                track.unit = replace(track.unit, side=sides[tid])
+
+
+def _known_side(unit: UnitState) -> str | None:
+    return unit.side if unit.side in ("ally", "enemy") else None
 
 
 def _holdable(unit: UnitState, hp_keep: float) -> bool:

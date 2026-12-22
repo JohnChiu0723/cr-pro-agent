@@ -4,11 +4,12 @@ from __future__ import annotations
 
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 
 from cr_agent.estimator.belief_engine import BeliefEngine
 from cr_agent.estimator.clock import multiplier
 from cr_agent.exec.humanizer import Gesture, Humanizer
+from cr_agent.perception.badge import badge_side
 from cr_agent.perception.detector import ColorBlobUnitDetector, Detection, Detector, select_detector
 from cr_agent.perception.hp_reader import (
     DigitTemplateReader,
@@ -265,16 +266,18 @@ class Engine:
         elif isinstance(self.detector, ColorBlobUnitDetector):
             units = self.unit_tracker.update(
                 self.detector.detect_units(frame),
-                side_of_new=lambda unit: self._resolve_new(unit, elapsed_s),
+                side_of_new=lambda unit: self._resolve_new(unit, elapsed_s, image),
             )
+            units = self._with_side_flips(units, image)
             self.claims.observe(units, self.unit_tracker.held, elapsed_s)
             tracked, fresh = self.tracker.update(units)
         else:
             detections = self.detector.detect(frame)
             units = self.unit_tracker.update(
                 [self._unit_from_detection(frame, det) for det in detections],
-                side_of_new=lambda unit: self._resolve_new(unit, elapsed_s),
+                side_of_new=lambda unit: self._resolve_new(unit, elapsed_s, image),
             )
+            units = self._with_side_flips(units, image)
             self.claims.observe(units, self.unit_tracker.held, elapsed_s)
             tracked, fresh = self.tracker.update(units)
         detect_ms = (time.perf_counter() - detected) * 1000.0
@@ -383,8 +386,28 @@ class Engine:
             mode=mode,
         )
 
-    def _resolve_new(self, unit: UnitState, elapsed_s: float) -> tuple[str, int | None]:
-        return self.claims.resolve_new(unit, elapsed_s)
+    def _resolve_new(self, unit: UnitState, elapsed_s: float, image=None) -> tuple[str, int | None]:
+        return self.claims.resolve_new(unit, elapsed_s, self._seen_side(unit, unit.side, image))
+
+    def _seen_side(self, unit: UnitState, detected: str | None, image) -> str | None:
+        """偵測器前綴在留出畫面上比等級牌準，只有它沒給敵我時才讀等級牌。"""
+        if detected in ("ally", "enemy"):
+            return detected
+        if image is None or unit.bbox is None:
+            return None
+        return badge_side(image, unit.bbox)
+
+    def _with_side_flips(self, units: list[UnitState], image) -> list[UnitState]:
+        tracker = self.unit_tracker
+        seen = [
+            None if held else self._seen_side(unit, side, image)
+            for unit, side, held in zip(units, tracker.seen_sides, tracker.held)
+        ]
+        flips = self.claims.side_flips(units, seen)
+        if not flips:
+            return units
+        tracker.force_sides(flips)
+        return [replace(unit, side=flips[unit.track_id]) if unit.track_id in flips else unit for unit in units]
 
     def _is_spell(self, name: str | None) -> bool:
         if not name or self.catalog is None:

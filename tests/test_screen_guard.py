@@ -225,7 +225,7 @@ class SideTests(unittest.TestCase):
         class TopGiant:
             def detect(self, frame):
                 del frame
-                return [Detection("giant", "unit", "ally", 0.9, 0.8, 0.15, (0.72, 0.08, 0.16, 0.12))]
+                return [Detection("giant", "unit", "enemy", 0.9, 0.8, 0.15, (0.72, 0.08, 0.16, 0.12))]
 
         engine = Engine(BeliefEngine({"giant": 5}), AlwaysPlay(), detector=TopGiant())
         frame = Frame(_battle_image(), 720, 1280, 0.0)
@@ -235,7 +235,7 @@ class SideTests(unittest.TestCase):
         self.assertEqual(second.state.units[0].side, "enemy")
         self.assertEqual(second.state.units[0].track_id, first.state.units[0].track_id)
         engine.claims.remember(1.3, "ally", "giant", first.state.units[0].x, first.state.units[0].y)
-        # 舊軌還在，前綴再翻一次也不改 side。
+        # 舊軌還在：新記的 ally 出牌不改變既有軌的 side。
         third = engine.tick_frame(frame, 1.4)
         self.assertEqual(third.state.units[0].side, "enemy")
 
@@ -245,7 +245,7 @@ class SideTests(unittest.TestCase):
         frame = Frame(_battle_image(), 720, 1280, 0.0)
         engine.tick_frame(frame, 0.2)
         engine.claims.remember(0.5, "enemy", "giant", 16.0, 28.0, counted=True)
-        below = _giant_detection("ally", 16.0, 12.0)
+        below = _giant_detection("unknown", 16.0, 12.0)
         ids = []
         for index in range(3):
             script.queue.append(below)
@@ -256,7 +256,7 @@ class SideTests(unittest.TestCase):
         for index in range(10):
             script.queue.append([])
             engine.tick_frame(frame, 8.4 + index * 0.1)
-        script.queue.append(_giant_detection("ally", 16.4, 10.5))
+        script.queue.append(_giant_detection("unknown", 16.4, 10.5))
         again = engine.tick_frame(frame, 9.6).state
         self.assertEqual(again.units[0].side, "enemy")
         self.assertEqual(again.units[0].track_id, ids[0])
@@ -277,7 +277,7 @@ class SideTests(unittest.TestCase):
         self.assertEqual(engine.claims.deployments("giant"), 0)
         kept = None
         for index in range(3):
-            script.queue.append(_giant_detection("ally", 4.2, 22.0))
+            script.queue.append(_giant_detection("enemy", 4.2, 22.0))
             state = engine.tick_frame(frame, 3.0 + index * 0.1).state
             self.assertEqual(state.units[0].side, "enemy")
             kept = state.units[0].track_id
@@ -285,7 +285,7 @@ class SideTests(unittest.TestCase):
         for index in range(10):
             script.queue.append([])
             engine.tick_frame(frame, 3.5 + index * 0.1)
-        script.queue.append(_giant_detection("ally", 4.6, 20.5))
+        script.queue.append(_giant_detection("enemy", 4.6, 20.5))
         revived = engine.tick_frame(frame, 5.0).state
         self.assertEqual(revived.units[0].track_id, kept)
         self.assertEqual(revived.units[0].side, "enemy")

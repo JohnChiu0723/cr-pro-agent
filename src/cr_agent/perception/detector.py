@@ -282,7 +282,7 @@ class YOLODetector(Detector):
         threshold: float = DEFAULT_CONFIDENCE,
         device: int | str = 0,
         half: bool = True,
-        imgsz: int = 640,
+        imgsz: int | None = None,
     ) -> None:
         self.weights_path = weights_path
         self.engine_path = weights_path
@@ -290,7 +290,9 @@ class YOLODetector(Detector):
         self.threshold = threshold
         self.device = device
         self.half = half
-        self.imgsz = imgsz
+        # 沒指定就用權重訓練時的尺寸，讀不到才用 LIVE_IMGSZ。
+        self.imgsz = LIVE_IMGSZ if imgsz is None else int(imgsz)
+        self._imgsz_fixed = imgsz is not None
         self._model = None
         self._graphs_enabled = False
         self._graph = None
@@ -323,11 +325,15 @@ class YOLODetector(Detector):
                 model.fuse()
             except Exception:
                 pass
+        if not self._imgsz_fixed:
+            trained = (getattr(model, "overrides", None) or {}).get("imgsz")
+            if isinstance(trained, int) and trained > 0:
+                self.imgsz = trained
         self._model = model
         self._warm_predictor()
 
     def _warm_predictor(self) -> None:
-        """第一次 predict 會建 predictor，順便把 LIVE_IMGSZ 的 cuDNN kernel 暖好。"""
+        """第一次 predict 會建 predictor，順便把 self.imgsz 的 cuDNN kernel 暖好。"""
         import numpy as np
 
         try:
@@ -437,8 +443,8 @@ class YOLODetector(Detector):
         )
 
     def _reuse_predict(self, predictor, bgr):
-        predictor.args.imgsz = LIVE_IMGSZ
-        predictor.imgsz = [LIVE_IMGSZ, LIVE_IMGSZ]
+        predictor.args.imgsz = self.imgsz
+        predictor.imgsz = [self.imgsz, self.imgsz]
         predictor.args.conf = self.threshold
         predictor.args.agnostic_nms = True
         predictor.batch = (["frame"], [bgr], [""])

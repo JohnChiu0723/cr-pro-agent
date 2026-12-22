@@ -1,7 +1,7 @@
 """新軌的 side 跟出牌次數都以牌序為準。
 
-牌序裡還沒被軌用掉的那一次出牌，決定新軌的 side。
-不看偵測器前綴，也不要求人還站在落點旁邊：巨人過河可以超過 4 秒。
+敵我先看畫面（偵測器前綴，沒有才看等級牌），看不到才由牌序裡還沒被軌用掉的那一次出牌決定。
+配對時不要求人還站在落點旁邊：巨人過河可以超過 4 秒。
 軌斷開後，只要卡名、side、位置對得上同一筆已經配對的出牌，就連回那一條。
 極短的軌不寫進出牌。
 """
@@ -21,6 +21,8 @@ CLAIM_WINDOW_S = 10.0
 RECONNECT_RADIUS = 4.0
 # 少於這麼多幀真正框到的軌，不寫進牌序。
 MIN_SEEN_FRAMES = 3
+# 既有軌黏住 side；畫面連續這麼多幀都看到相反的敵我才翻。
+FLIP_FRAMES = 3
 _SKIP_CATEGORIES = frozenset({"tower_troop", "spell_projectile"})
 
 
@@ -47,6 +49,7 @@ class _Play:
     reserved: bool = False
     evolved: bool = False
     category: str = "unit"
+    side_mismatch: int = 0
 
 
 @dataclass(frozen=True)
@@ -113,18 +116,54 @@ class PlayClaims:
         play = self._newest_open(name, float(elapsed_s))
         return None if play is None else play.side
 
-    def resolve_new(self, unit: UnitState, elapsed_s: float) -> tuple[str, int | None]:
-        """新軌的 side，以及斷軌重連時要沿用的 track id。"""
+    def resolve_new(
+        self,
+        unit: UnitState,
+        elapsed_s: float,
+        seen_side: str | None = None,
+    ) -> tuple[str, int | None]:
+        """新軌的 side，以及斷軌重連時要沿用的 track id。
+
+        seen_side 是這一幀從畫面看到的敵我（偵測器前綴，沒有才用等級牌）。
+        看得到就以畫面為準，再把同一側還沒配對的出牌認領走，避免重複記一次。
+        看不到才靠牌序，最後用 y 位置猜。
+        """
         elapsed = float(elapsed_s)
         revived = self._revival(unit, elapsed)
         if revived is not None:
             return revived.side, revived.track_id
-        play = self._newest_open(unit.name, elapsed)
+        known = seen_side if seen_side in ("ally", "enemy") else None
+        play = self._newest_open(unit.name, elapsed, side=known)
         if play is not None:
             play.reserved = True
             self._queue.append(play)
             return play.side, None
-        return side_from_arena_y(unit.y), None
+        return known or side_from_arena_y(unit.y), None
+
+    def side_flips(self, units: list[UnitState], seen_sides: list[str | None]) -> dict[int, str]:
+        """畫面連續 FLIP_FRAMES 幀看到相反的敵我就翻過來，並同步牌序記錄。
+
+        回傳 {track_id: new_side}，呼叫端要同步 unit_tracker 的黏住 side。
+        翻轉只改既有記錄的 side，不新增出牌，所以不會多記一次。
+        """
+        flips: dict[int, str] = {}
+        for unit, seen in zip(units, seen_sides):
+            if unit.track_id is None:
+                continue
+            play = self._by_track(unit.track_id)
+            if play is None:
+                continue
+            if seen not in ("ally", "enemy"):
+                continue
+            if seen == play.side:
+                play.side_mismatch = 0
+                continue
+            play.side_mismatch += 1
+            if play.side_mismatch >= FLIP_FRAMES:
+                play.side_mismatch = 0
+                play.side = seen
+                flips[unit.track_id] = seen
+        return flips
 
     def observe(self, units: list[UnitState], held: list[bool], elapsed_s: float) -> None:
         """把這一幀的軌配上牌序，並放開活不夠久的偵測軌。"""
@@ -217,10 +256,12 @@ class PlayClaims:
             total += 1
         return total
 
-    def _newest_open(self, name: str, elapsed: float) -> _Play | None:
+    def _newest_open(self, name: str, elapsed: float, side: str | None = None) -> _Play | None:
         best: _Play | None = None
         for play in self._plays:
             if play.name != name or play.reserved or play.track_id is not None:
+                continue
+            if side is not None and play.side != side:
                 continue
             if elapsed + 1e-6 < play.at or elapsed - play.at > self.window_s:
                 continue

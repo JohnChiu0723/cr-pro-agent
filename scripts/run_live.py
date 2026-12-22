@@ -222,6 +222,17 @@ def draw_debug(image, arena, state, gesture, mode_label="DRY-RUN"):
     return canvas
 
 
+def load_detector(weights: str | None, confidence: float):
+    """指定的權重載不起來就直接停，不默默退回舊權重。"""
+    if not weights:
+        return None
+    from cr_agent.perception.detector import YOLODetector
+
+    detector = YOLODetector(weights, threshold=confidence)
+    detector.load()
+    return detector
+
+
 def parse_deck(text: str | None, catalog) -> tuple[str, ...]:
     """逗號分隔的 8 張牌。給了就必須完整且都在卡表內。"""
     if not text:
@@ -836,6 +847,7 @@ def run(args) -> int:
         bc_weights=None,
         pure_model=pure,
         own_deck=deck,
+        detector=load_detector(args.detector, args.detector_conf),
     )
     if decision_trace.path is not None:
         def trace_execution_failure(state, action, gesture, driver_called: bool, error: Exception) -> None:
@@ -1039,6 +1051,8 @@ def build_parser() -> argparse.ArgumentParser:
         help="即使是 FirstLight 也套用斬殺接管與幾何吸點。",
     )
     parser.add_argument("--deck", default=None, help="自己的 8 張牌，逗號分隔。給了就用實機卡面比對，並把完整牌組交給模型。")
+    parser.add_argument("--detector", default=None, help="指定單位偵測權重。不給就照 models/ 的預設順序。")
+    parser.add_argument("--detector-conf", type=float, default=0.35, help="配合 --detector 使用的信心門檻。")
     parser.add_argument("--arena", default="configs/arena_calibration.yaml")
     parser.add_argument("--cards", default="configs/cards.yaml")
     parser.add_argument("--maatouch-host", default="127.0.0.1")
