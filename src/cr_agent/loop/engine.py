@@ -6,6 +6,8 @@ import time
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
+import numpy as np
+
 from cr_agent.estimator.belief_engine import BeliefEngine
 from cr_agent.estimator.clock import multiplier
 from cr_agent.exec.humanizer import Gesture, Humanizer
@@ -20,6 +22,7 @@ from cr_agent.perception.hp_reader import (
 )
 from cr_agent.perception.hud_reader import HudReader, crop, detect_screen_state, is_settlement_screen
 from cr_agent.perception.side import PlayClaims
+from cr_agent.perception.tower_bar import TowerBarTracker
 from cr_agent.perception.tracks import DeploymentTracker
 from cr_agent.perception.unit_tracker import UnitTracker
 from cr_agent.policy.base import Policy
@@ -112,6 +115,7 @@ class Engine:
         self.pace = pace
         self.on_execution_failure: Callable[[GameState, ActionCommand, Gesture | None, bool, Exception], None] | None = None
         self.tracker = tracker or DeploymentTracker()
+        self.tower_bar_tracker = TowerBarTracker()
         self.unit_tracker = unit_tracker if unit_tracker is not None else UnitTracker()
         self.claims = PlayClaims()
         self._deploy_attempts: list[dict] = []
@@ -129,6 +133,7 @@ class Engine:
         """新的一局。清掉所有逐局狀態，不動權重、卡表與校準。"""
         self.belief.reset()
         self.tracker = DeploymentTracker()
+        self.tower_bar_tracker.reset()
         self.unit_tracker.reset()
         self.claims.clear()
         self._deploy_attempts.clear()
@@ -301,7 +306,7 @@ class Engine:
         enemy_plays = collapse_swarm_plays(enemy_plays, spawn_counts)
         own_plays = collapse_swarm_plays(own_plays, spawn_counts)
         hand, nxt, elixir = self._read_hud(frame)
-        towers = self._read_towers(frame)
+        towers = self._read_towers(frame, elapsed_s)
         obs = Observation(
             elapsed_s=elapsed_s,
             own_elixir=elixir,
@@ -532,7 +537,7 @@ class Engine:
             return {}
         return {name: card.spawn_count for name, card in self.catalog.cards.items()}
 
-    def _read_towers(self, frame) -> dict[str, TowerState]:
+    def _read_towers(self, frame, elapsed_s: float) -> dict[str, TowerState]:
         if self.calibration is None:
             return {}
         image = getattr(frame, "image", None)
@@ -540,15 +545,23 @@ class Engine:
             return {}
         level = self.calibration.tower_level
         towers: dict[str, TowerState] = {}
+        tracked_ratios = None
+        if isinstance(image, np.ndarray) and image.shape == (1280, 720, 3) and image.dtype == np.uint8:
+            tracked_ratios = self.tower_bar_tracker.update(float(elapsed_s), image)
         for name, roi in self.calibration.tower_rois.items():
-            patch = crop(image, roi)
-            ratio = hp_ratio(patch)
-            digits = None
-            if self.digit_reader is not None:
-                digits = self.digit_reader.read(crop(image, digit_band_roi(roi)))
-            hp = digits
-            if hp is None and ratio is not None:
-                hp = estimate_tower_abs_hp(ratio, name, level)
+            if tracked_ratios is not None:
+                ratio = tracked_ratios.get(name)
+                # hp uses calibration.tower_level intentionally: model and TacticalGuard damage are calculated at that level.
+                hp = None if ratio is None else float(estimate_tower_abs_hp(ratio, name, level))
+            else:
+                patch = crop(image, roi)
+                ratio = hp_ratio(patch)
+                digits = None
+                if self.digit_reader is not None:
+                    digits = self.digit_reader.read(crop(image, digit_band_roi(roi)))
+                hp = digits
+                if hp is None and ratio is not None:
+                    hp = estimate_tower_abs_hp(ratio, name, level)
             troop = "king" if "king" in name else "princess"
             towers[name] = TowerState(hp=None if hp is None else float(hp), hp_ratio=ratio, troop=troop)
         return towers

@@ -120,7 +120,7 @@ _TOWER_FOOTPRINTS = {
 
 # 血條比例。滿血開局常常沒有血條，讀到 None 不是破塔。
 _TOWER_HURT_MAX = 0.95
-_TOWER_DEAD_MAX = 0.05
+_TOWER_DEAD_MAX = 0.01
 
 
 def _bar_reading(tower) -> float | None:
@@ -315,9 +315,16 @@ class FirstLightAdapter:
         self._tower_ratios = ratios
 
     def _advance_tower(self, key: str, tower) -> float:
-        """滿血無血條填 1.0。受過傷後血條消失，或直接讀到 <= 0.05，才填 0.0。"""
+        """滿血無血條填 1.0。受過傷後血條消失，或直接讀到近 0，才填 0.0。"""
 
         if key in self._tower_down:
+            reading = _bar_reading(tower)
+            if reading is not None and reading > _TOWER_DEAD_MAX:
+                # TowerBarTracker only reports a recovered bar after five confirming reads.
+                self._tower_down.discard(key)
+                if reading <= _TOWER_HURT_MAX:
+                    self._tower_hurt.add(key)
+                return float(reading)
             return 0.0
         reading = _bar_reading(tower)
         if reading is not None and reading <= _TOWER_DEAD_MAX:

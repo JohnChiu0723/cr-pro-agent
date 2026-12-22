@@ -413,13 +413,21 @@ class PureModelTests(unittest.TestCase):
         self.assertEqual(plan[0]["legal_tiles"], 337)
         fresh = adapter
         fresh.reset()
-        batch, plan = fresh.encode(_state(hand=hand, towers={"enemy_right": TowerState(hp_ratio=0.05)}))
+        batch, plan = fresh.encode(_state(hand=hand, towers={"enemy_right": TowerState(hp_ratio=0.01)}))
         self.assertAlmostEqual(float(batch.towers.features[0, 5, hp_index]), 0.0)
         self.assertTrue(bool(batch.candidates.placement[0, 0, 17, 9].item()))
         self.assertFalse(bool(batch.candidates.placement[0, 0, 17, 2].item()))
         fresh.reset()
         batch, plan = fresh.encode(_state(hand=hand, towers=blank, screen="battle"))
         self.assertEqual(plan[0]["legal_tiles"], 231)
+
+    def test_tower_at_minimum_live_ratio_is_not_dead_and_down_tower_can_recover(self):
+        adapter = FirstLightAdapter(ModelConfigV4(), {"knight": 4}, tuple(range(30)))
+        self.assertEqual(adapter._advance_tower("enemy_left", TowerState(hp_ratio=0.02)), 0.02)
+        adapter._tower_down.add("enemy_left")
+        self.assertEqual(adapter._advance_tower("enemy_left", TowerState()), 0.0)
+        self.assertEqual(adapter._advance_tower("enemy_left", TowerState(hp_ratio=0.02)), 0.02)
+        self.assertNotIn("enemy_left", adapter._tower_down)
 
 
 class _FakeNet:
