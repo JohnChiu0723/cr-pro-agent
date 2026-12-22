@@ -96,6 +96,8 @@ ADAM_EPS = 1e-5
 POLICY_LR_WARMUP_STEPS = 20
 KL_STOP_MULTIPLIER = 1.5
 CRITIC_BATCH = 1024
+POST_KL_SEQUENCES = 32
+TRAINER_VRAM_FRACTION = 0.5  # actors need the rest; above it Windows silently spills to slow shared memory
 CRITIC_EPOCHS = 4
 ADVANTAGE_CLIP = 5.0
 # Only parameters read by first_distribution after encoding and advance_core.
@@ -491,7 +493,9 @@ def _post_update_kl(net, segments: list[dict], settings: dict, device: torch.dev
     length = (settings["sequence_length"] if settings["sequence_length"] in by_length
               else max(by_length, key=lambda key: len(by_length[key])))
     pool = by_length[length]
-    mb = pool[:max(1, settings["minibatch_sequences"])]
+    # One forward pass: keep it small even when the policy minibatch is the whole rollout.
+    count = min(len(pool), POST_KL_SEQUENCES)
+    mb = [pool[i * len(pool) // count] for i in range(count)]
     net.eval()
     with torch.no_grad():
         outs = _replay_minibatch(net, mb, settings, device)
@@ -746,6 +750,9 @@ def run(settings: dict) -> int:
     device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
     if settings["actor_device"] == "cuda" and device.type != "cuda":
         print("[train] CUDA unavailable; falling back to CPU for the trainer", file=sys.stderr, flush=True)
+
+    if device.type == "cuda":
+        torch.cuda.set_per_process_memory_fraction(TRAINER_VRAM_FRACTION)
 
     bundle = load_catalog_bundle()
     net = load_firstlight_model(settings["base"], bundle=bundle, device=device)

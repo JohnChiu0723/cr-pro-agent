@@ -30,8 +30,8 @@ TRAIN_BASE = "runs/crforge/base/everlight_sharp.pt"
 TRAIN_EVAL = ["--block", "10", "--pairs", "200", "--baseline", TRAIN_BASE]
 TRAIN_EXTRA = (
     f"--base {TRAIN_BASE} --trainable heads --replay-chunk 8 --actors 8 --envs 32 "
-    "--decisions-per-actor 10240 --minibatch-sequences 320 --epochs 2 --policy-lr 2.5e-5 --target-kl 0.004 "
-    "--lam 0.95 --entropy-coef 0.002 --kl-initial 0.1 --no-vision-noise --league 0.35 0.45 0.1 0.1 "
+    "--decisions-per-actor 10240 --minibatch-sequences 320 --epochs 2 --policy-lr 1e-4 --target-kl 0.004 "
+    "--lam 0.95 --entropy-coef 0.002 --kl-initial 0.03 --no-vision-noise --league 0.35 0.45 0.1 0.1 "
     "--critic-warmup 3 --snapshot-every 10"
 ).split()
 DEFAULT_PLAY_CONFIG = {"policy_weights": None, "temperature": 0.0, "deck": None}
