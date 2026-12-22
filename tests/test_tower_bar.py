@@ -1,0 +1,214 @@
+import numpy as np
+import pytest
+
+
+def test_tower_bar_api_is_available():
+    from cr_agent.perception import tower_bar
+
+    assert callable(tower_bar.tower_bar_ratio)
+    assert callable(tower_bar.TowerBarTracker)
+
+
+_BARS = {
+    "ally_left": (146, 223, 793, 796),
+    "ally_right": (523, 600, 793, 796),
+    "ally_king": (322, 428, 965, 968),
+    "enemy_left": (145, 222, 195, 198),
+    "enemy_right": (523, 600, 195, 198),
+    "enemy_king": (322, 428, 46, 49),
+}
+
+
+@pytest.fixture
+def reader():
+    from cr_agent.perception.tower_bar import tower_bar_ratio
+
+    return tower_bar_ratio
+
+
+@pytest.fixture
+def tracker():
+    from cr_agent.perception.tower_bar import TowerBarTracker
+
+    return TowerBarTracker()
+
+
+def _blank():
+    return np.full((1280, 720, 3), 30, dtype=np.uint8)
+
+
+def _bar(image, name, filled, *, dx=0, dy=0, flash=False):
+    x0, x1, y0, y1 = _BARS[name]
+    ally = name.startswith("ally")
+    fill = (245, 204, 230) if flash else (45, 101, 230) if ally else (231, 48, 88)
+    slot = (95, 72, 58) if name.endswith("king") else (58, 62, 113) if ally else (100, 47, 55)
+    band = image[y0 + dy:y1 + dy, x0 + dx:x1 + dx]
+    band[:] = slot
+    band[:, :filled] = fill
+
+
+@pytest.mark.parametrize("name", _BARS)
+@pytest.mark.parametrize("state", ["full", "half", "low", "hidden_fill"])
+def test_tower_ratios(reader, name, state):
+    x0, x1, _, _ = _BARS[name]
+    n = x1 - x0
+    k = {"full": n, "half": n // 2, "low": 2, "hidden_fill": 0}[state]
+    image = _blank()
+    _bar(image, name, k)
+    expected = 0.02 if k == 0 else (k + 3) / (n + 3)
+    assert reader(image, name) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("name", _BARS)
+def test_white_flash_counts_as_fill(reader, name):
+    image = _blank()
+    _bar(image, name, 8, flash=True)
+    x0, x1, _, _ = _BARS[name]
+    assert reader(image, name) == pytest.approx(11 / (x1 - x0 + 3))
+
+
+@pytest.mark.parametrize("dx,dy", [(0, -2), (0, 10), (0, -7), (6, 0), (-6, 6)])
+def test_reads_shifted_band(reader, dx, dy):
+    image = _blank()
+    _bar(image, "ally_left", 77, dx=dx, dy=dy)
+    if dx:
+        # The seven-column occlusion is tolerable only at the correct
+        # horizontal offset, where no out-of-slot columns are included.
+        image[794 + dy:797 + dy, 179 + dx:186 + dx] = 30
+    assert reader(image, "ally_left") == 1.0
+
+
+def test_nominal_band_wins_before_any_shift(reader):
+    image = _blank()
+    _bar(image, "ally_left", 38)
+    _bar(image, "ally_left", 77, dy=4)
+    assert reader(image, "ally_left") == pytest.approx(41 / 80)
+
+
+@pytest.mark.parametrize("dy", [-2, 2])
+def test_outline_that_matches_empty_slot_does_not_hide_full_bar(reader, dy):
+    image = _blank()
+    x0, x1, y0, y1 = _BARS["ally_left"]
+    image[y0:y1, x0:x1] = (58, 62, 113)
+    _bar(image, "ally_left", 77, dy=dy)
+    assert reader(image, "ally_left") == 1.0
+
+
+def test_outline_and_unclassified_row_do_not_look_like_a_low_bar(reader):
+    image = _blank()
+    x0, x1, y0, _ = _BARS["ally_left"]
+    image[y0 + 1:y0 + 3, x0:x1] = (58, 62, 113)
+    _bar(image, "ally_left", 77, dy=3)
+    assert reader(image, "ally_left") == 1.0
+
+
+def test_inconsistent_rows_without_valid_shift_are_rejected(reader):
+    image = _blank()
+    _bar(image, "enemy_left", 38)
+    x0, x1, y0, _ = _BARS["enemy_left"]
+    image[y0, x0:x1] = (100, 47, 55)
+    assert reader(image, "enemy_left") is None
+
+
+@pytest.mark.parametrize("pattern", ["missing_columns", "alternating"])
+def test_rejects_low_coverage_or_high_boundary_error(reader, pattern):
+    image = _blank()
+    x0, x1, y0, y1 = _BARS["ally_left"]
+    _bar(image, "ally_left", 0)
+    image[y0:y1, x0:x1:2] = (30, 30, 30) if pattern == "missing_columns" else (45, 101, 230)
+    assert reader(image, "ally_left") is None
+
+
+def test_unknown_image_returns_none_for_all_towers(reader, tracker):
+    image = _blank()
+    assert all(reader(image, name) is None for name in _BARS)
+    assert tracker.update(0, image) == dict.fromkeys(_BARS)
+
+
+def _track(tracker, samples, name="ally_left"):
+    width = _BARS[name][1] - _BARS[name][0]
+    for elapsed, filled in samples:
+        image = _blank()
+        if filled is not None:
+            _bar(image, name, filled)
+        value = tracker.update(elapsed, image)[name]
+        expected = None if filled is None else (filled + 3) / (width + 3)
+        yield value, expected
+
+
+def test_large_increase_requires_three_consecutive_increases(tracker):
+    frames = list(_track(tracker, enumerate([38, 60, 60, 38, 60, 60, 61])))
+    low, high = frames[0][1], frames[-1][1]
+    assert [value for value, _ in frames] == [low, low, low, low, low, low, high]
+
+
+def test_small_increase_and_drop_are_accepted_immediately(tracker):
+    frames = list(_track(tracker, enumerate([38, 40, 20])))
+    assert all(value == expected for value, expected in frames)
+
+
+def test_large_drop_requires_two_consecutive_drops(tracker):
+    frames = list(_track(tracker, enumerate([77, 10, 77, 11, 10])))
+    assert [value for value, _ in frames] == [1.0] * 4 + [frames[-1][1]]
+
+
+def test_exact_half_drop_is_accepted_immediately(tracker):
+    frames = list(_track(tracker, [(0, 41), (0.1, 1)]))
+    assert [value for value, _ in frames] == [0.55, 0.05]
+
+
+def test_missing_frame_breaks_confirmation_streaks(tracker):
+    frames = list(_track(tracker, [(0, 20), (0.1, 75), (0.2, 75), (0.3, None),
+                                   (0.4, 75), (0.5, 75), (0.6, 75), (0.7, 20),
+                                   (0.8, None), (0.9, 20), (1.0, 20)]))
+    low, high = frames[0][1], frames[6][1]
+    assert [value for value, _ in frames] == [low] * 6 + [high] * 4 + [low]
+
+
+def test_princess_holds_then_falls_and_requires_five_reads_to_revive(tracker):
+    frames = list(_track(tracker, [(0, 50), (1.49, None), (1.50, None), (2, None),
+                                   (3, 38), (4, 38), (5, None), (6, 38), (7, 38),
+                                   (8, 38), (9, 38), (10, 38), (10.5, None)]))
+    saved, recovered = frames[0][1], frames[-2][1]
+    assert [value for value, _ in frames] == [saved] * 2 + [0.0] * 9 + [recovered] * 2
+
+
+def test_valid_read_restarts_princess_absence_timer(tracker):
+    frames = list(_track(tracker, [(0, 40), (1.4, None), (1.45, 39), (2.9, None),
+                                   (2.95, None)]))
+    before, after = frames[0][1], frames[2][1]
+    assert [value for value, _ in frames] == [before, before, after, after, 0.0]
+
+
+@pytest.mark.parametrize("name", ["ally_king", "enemy_king"])
+def test_king_retains_last_value_indefinitely(tracker, name):
+    frames = list(_track(tracker, [(0, None), (1, 50), (3, None), (100, None)], name))
+    saved = frames[1][1]
+    assert [value for value, _ in frames] == [None, saved, saved, saved]
+
+
+def test_time_reversal_and_explicit_reset_clear_state(tracker):
+    frames = list(_track(tracker, [(10, 60), (11.5, None), (1, None), (1, 30)]))
+    assert [value for value, _ in frames] == [frames[0][1], 0.0, None, frames[-1][1]]
+    tracker.reset()
+    assert tracker.update(2, _blank()) == dict.fromkeys(_BARS)
+
+
+def test_towers_are_tracked_independently(tracker):
+    image = _blank()
+    _bar(image, "ally_left", 77)
+    _bar(image, "enemy_right", 38)
+    assert tracker.update(0, image)["ally_left"] == 1.0
+    image = _blank()
+    _bar(image, "enemy_right", 38)
+    values = tracker.update(1.5, image)
+    assert values == dict.fromkeys(_BARS) | {"ally_left": 0.0, "enemy_right": 41 / 80}
+
+
+def test_digit_strokes_on_one_row_do_not_hide_the_bar(reader):
+    # Match 5: the top of "564" covered three fill pixels on the lowest row.
+    image = _blank()
+    _bar(image, "ally_left", 26)
+    x0, _, _, y1 = _BARS["ally_left"]
+    image[y1 - 1, x0 + 18:x0 + 21] = (150, 190, 210)
+    assert reader(image, "ally_left") == pytest.approx(29 / 80)
