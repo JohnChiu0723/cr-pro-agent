@@ -347,6 +347,7 @@ def main(argv=None):
             fraction = cap * (1 << 30) / torch.cuda.get_device_properties(device).total_memory
             torch.cuda.set_per_process_memory_fraction(min(fraction, 1.), device)
         if cuda:
+            torch.cuda.init()  # Peak stats are unavailable before lazy initialization.
             torch.cuda.reset_peak_memory_stats(device)
             # CPU option gathering uses many small ops; avoid oversubscribing them.
             torch.set_num_threads(min(4, torch.get_num_threads()))
