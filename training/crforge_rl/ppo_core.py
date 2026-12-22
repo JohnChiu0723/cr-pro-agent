@@ -214,7 +214,13 @@ def cpu_state(module):
 
 
 def export_policy(net, target):
-    atomic_save({"model_state_dict": cpu_state(net), "contract": {"model_config": asdict(net.config)}}, target)
+    contract = {"model_config": asdict(net.config)}
+    payload = {"model_state_dict": cpu_state(net), "contract": contract}
+    if net.play_adapter is not None:
+        contract["play_adapter"] = dict(net.play_adapter.settings)
+        for field in ("ppo_gate_temperature", "ppo_action_temperature", "ppo_continue_temperature"):
+            payload[field] = getattr(net, field)
+    atomic_save(payload, target)
 
 
 def save_training(path, net, critic, policy_opt, critic_opt, iteration, settings, *, export=None,

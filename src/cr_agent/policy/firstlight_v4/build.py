@@ -104,6 +104,10 @@ def build_model(payload: dict, bundle: dict) -> UniversalCardPolicyV4:
         mechanic_profile_catalog=mechanics,
         config=config,
     )
+    if "play_adapter" in contract:
+        from cr_agent.policy.firstlight_v4.play_adapter import PlayAdapter
+
+        model.play_adapter = PlayAdapter(**contract["play_adapter"])
     model.load_state_dict(payload["model_state_dict"], strict=True)
     if payload.get("ppo_gate_temperature") is not None:
         model.set_ppo_gate_temperature(float(payload["ppo_gate_temperature"]))

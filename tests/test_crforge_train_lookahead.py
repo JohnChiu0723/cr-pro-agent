@@ -95,7 +95,7 @@ class FakeChildren:
             ]
             path.write_text(json.dumps({"pairs_per_cell": pairs, "results": [{"per_game": rows}]}),
                             encoding="utf-8")
-        elif kind == "distill":
+        elif kind == "adapter":
             path.write_bytes(f"policy-{round_number}".encode())
             path.with_suffix(".metrics.json").write_text(json.dumps({"round": round_number}), encoding="utf-8")
         elif kind == "value":
@@ -159,9 +159,10 @@ def test_accept_reject_and_resume_with_immutable_checkpoints(fake):
     assert fake.main() == 0
     assert (fake.out / "best.pt").read_bytes() == b"policy-1"
     assert all(k >= 3 for _, k, _ in fake.calls)
-    distill = next(flags for kind, k, flags in fake.calls if (kind, k) == ("distill", 4))
-    assert [Path(p).parent.name for p in distill["--data"]] == ["round-2", "round-3", "round-4"]
-    assert Path(distill["--weights"][0]).parent.name == "round-1"
+    adapter = next(flags for kind, k, flags in fake.calls if (kind, k) == ("adapter", 4))
+    assert [Path(p).parent.name for p in adapter["--data"]] == [f"round-{i}" for i in range(1, 5)]
+    assert Path(adapter["--weights"][0]).parent.name == "round-0"
+    assert Path(adapter["--value"][0]).parent.name == "round-3"
     refit = next(flags for kind, k, flags in fake.calls if (kind, k) == ("value", 4))
     assert [Path(p).parent.name for p in refit["--data"]] == [f"round-{i}" for i in range(5)]
 
@@ -184,12 +185,27 @@ def test_interrupted_collection_restarts_in_fresh_source_directory(fake):
     assert (fake.out / "round-1" / "data" / "worker-0-00000.pt").is_file()
 
 
+def test_saved_distill_stage_recovers_existing_legacy_policy(fake):
+    fake.stop_at = 2
+    assert fake.main() == 0
+    policy = fake.out / "round-1" / "policy.pt"
+    policy.write_bytes(b"legacy checkpoint")
+    state_path = fake.out / "state.json"
+    state = read_json(state_path)
+    state.update(round=1, stage="distill", best_round=0, value_round=0)
+    state_path.write_text(json.dumps(state), encoding="utf-8")
+    fake.calls.clear()
+    assert fake.main() == 0
+    assert policy.read_bytes() == b"legacy checkpoint"
+    assert not any(k == 1 and kind == "adapter" for kind, k, _ in fake.calls)
+
+
 def test_five_failures_then_resume_without_recollecting(fake):
-    fake.fail = "distill"
+    fake.fail = "adapter"
     assert fake.main() == 1
     state = read_json(fake.out / "state.json")
     assert (state["stage"], state["failures"]) == ("distill", 5)
-    assert [kind for kind, _, _ in fake.calls].count("distill") == 5
+    assert [kind for kind, _, _ in fake.calls].count("adapter") == 5
     assert not (fake.out / "round-1" / "policy.pt").exists()
     assert "code=17" in (fake.out / "supervisor.log").read_text(encoding="utf-8")
 
@@ -197,7 +213,7 @@ def test_five_failures_then_resume_without_recollecting(fake):
     fake.fail = None
     fake.calls.clear()
     assert fake.main() == 0
-    assert fake.calls[0][:2] == ("distill", 1)
+    assert fake.calls[0][:2] == ("adapter", 1)
 
 
 def test_does_not_start_collection_when_time_is_exhausted(fake):
@@ -256,10 +272,10 @@ def test_resume_interrupted_best_publication(fake, monkeypatch):
 
 
 def test_timeout_retries_and_resume_rejects_changed_mark(fake, capsys):
-    fake.raise_timeout = "distill"
+    fake.raise_timeout = "adapter"
     fake.stop_at = 2
     assert fake.main() == 0
-    assert [kind for kind, _, _ in fake.calls].count("distill") == 2
+    assert [kind for kind, _, _ in fake.calls].count("adapter") == 2
     log = (fake.out / "supervisor.log").read_text(encoding="utf-8")
     assert "stage=distill failure=1/5" in log and "timed out" in log
     fake.calls.clear()

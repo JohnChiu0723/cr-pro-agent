@@ -183,7 +183,7 @@ class Supervisor:
         code = self.watched(stage, module, log, "--out", output, *flags)
         if code or not output.is_file() or not output.stat().st_size:
             raise StageError(f"code={code} or no checkpoint; log={log}")
-        if module == "distill":
+        if stage == "distill":
             metrics = output.with_suffix(".metrics.json")
             if not metrics.is_file() or not metrics.stat().st_size:
                 raise StageError(f"code={code} but no policy metrics; log={log}")
@@ -262,8 +262,9 @@ class Supervisor:
             return change, recovered, (f"states={result['states']}/{result['quota']} "
                                        f"shards={result['shards']} collected_s={result['seconds']:.1f}")
         if stage == "distill":
-            dirs = [self.round_path(i) / "data" for i in range(max(1, number - 2), number + 1)]
-            recovered = self.train(round_dir, stage, "distill", "policy.pt", "--weights", best,
+            dirs = [self.round_path(i) / "data" for i in range(1, number + 1)]
+            base = self.round_path(0) / "policy.pt"
+            recovered = self.train(round_dir, stage, "adapter", "policy.pt", "--weights", base,
                                    "--data", *dirs, "--value", self.round_path(number - 1) / "value.pt",
                                    "--mark", self.args.mark, "--seed", number)
             return {"stage": "fit-value"}, recovered, f"data_rounds={len(dirs)} best_round={self.state['best_round']}"

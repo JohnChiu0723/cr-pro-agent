@@ -225,6 +225,7 @@ class UniversalCardPolicyV4(nn.Module):
             batch_first=True,
         )
         self.decoder_norm = nn.LayerNorm(config.decoder_hidden_dim)
+        self.play_adapter = None
         self.candidate_query = nn.Linear(config.decoder_hidden_dim, config.candidate_dim)
         self.candidate_key = nn.Linear(config.candidate_dim, config.candidate_dim)
 
@@ -634,7 +635,10 @@ class UniversalCardPolicyV4(nn.Module):
         with torch.autocast(device_type=decoder_context.device.type, enabled=False):
             query = self.candidate_query(decoder_context.float())
             key = self.candidate_key(candidate_memory.float())
-            return torch.einsum("bd,bcd->bc", query, key) / math.sqrt(self.config.candidate_dim)
+            logits = torch.einsum("bd,bcd->bc", query, key) / math.sqrt(self.config.candidate_dim)
+        if self.play_adapter is not None:
+            logits = logits + self.play_adapter.card(decoder_context, candidate_memory)
+        return logits
 
     def _selected_candidate_memory(self, memory: Tensor, candidate_index: Tensor) -> Tensor:
         return gather_memory(memory, candidate_index[:, None])[:, 0]
@@ -655,6 +659,8 @@ class UniversalCardPolicyV4(nn.Module):
             keys = self.location_key(conditioned)
             query = self.location_query(condition_input)
             logits = torch.einsum("bd,bdhw->bhw", query, keys) / math.sqrt(query.shape[-1])
+        if self.play_adapter is not None:
+            logits = logits + self.play_adapter.location(decoder_context, candidate_memory, spatial_memory)
         return logits, keys
 
     def _target_feature(self, keys: Tensor, target_cell: Tensor, grid: Tensor) -> Tensor:
