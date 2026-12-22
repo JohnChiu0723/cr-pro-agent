@@ -128,19 +128,52 @@ def test_run_live_command_omits_detector_when_missing_and_uses_default_weights(t
     assert "--deck" not in command
 
 
-def test_train_command_matches_current_overnight_options():
-    command = start.build_train_command(8)
-    assert command[:3] == start.python_command() + ["scripts/train_overnight.py"]
-    assert command[command.index("--out") + 1] == "runs/crforge/overnight"
-    assert command[command.index("--hours") + 1] == "8"
-    separator = command.index("--")
-    extra = command[separator + 1 :]
-    from training.crforge_rl.train_ppo import _parser
+def test_best_weights_prefer_trained_then_base_then_official(tmp_path, capsys):
+    config = {"policy_weights": "best", "temperature": 0.7, "deck": None}
+    command = start.build_run_live_command(config, "live", root=tmp_path)
+    assert command[command.index("--firstlight-weights") + 1] == "models/firstlight/everlight.pt"
+    assert command[command.index("--temperature") + 1] == "0"
+    assert "溫度設為 0" in capsys.readouterr().out
 
-    options = _parser().parse_args(extra)  # rejects unknown or malformed options
-    assert options.trainable == "heads"
-    baseline = command[command.index("--baseline") + 1]
-    assert options.base.as_posix() == baseline == start.TRAIN_BASE
+    base = tmp_path / start.TRAIN_BASE
+    base.parent.mkdir(parents=True)
+    base.write_bytes(b"base")
+    command = start.build_run_live_command(config, "live", root=tmp_path)
+    assert command[command.index("--firstlight-weights") + 1] == start.TRAIN_BASE
+    trained = tmp_path / start.TRAIN_OUT / "best.pt"
+    trained.parent.mkdir(parents=True)
+    trained.write_bytes(b"best")
+    command = start.build_run_live_command(config, "live", root=tmp_path)
+    assert command[command.index("--firstlight-weights") + 1] == (start.TRAIN_OUT / "best.pt").as_posix()
+
+
+def test_train_command_matches_lookahead_parser(tmp_path):
+    command = start.build_train_command(8)
+    assert command[:3] == start.python_command() + ["scripts/train_lookahead.py"]
+    assert command[command.index("--out") + 1] == "runs/crforge/lookahead_v1"
+    assert command[command.index("--hours") + 1] == "8"
+    expected = {
+        "--base": "runs/crforge/base/everlight_sharp.pt",
+        "--states-per-round": "4000", "--options": "8", "--repeats": "1",
+        "--horizon": "60", "--mark": "60", "--value-minutes": "8", "--pairs": "200",
+    }
+    for option, value in expected.items():
+        assert command[command.index(option) + 1] == value
+    scripts_path = str(ROOT / "scripts")
+    sys.path.insert(0, scripts_path)
+    lookahead = _load_script("train_lookahead.py")
+    original = lookahead.Supervisor.run
+    lookahead.Supervisor.run = lambda self: 0
+    try:
+        args = command[command.index("scripts/train_lookahead.py") + 1 :]
+        args[args.index("--out") + 1] = str(tmp_path / "lookahead")
+        base = tmp_path / "base.pt"
+        base.write_bytes(b"test")
+        args[args.index("--base") + 1] = str(base)
+        assert lookahead.main(args) == 0
+    finally:
+        lookahead.Supervisor.run = original
+        sys.path.remove(scripts_path)
     half = start.build_train_command(0.5)
     assert half[half.index("--hours") + 1] == "0.5"
 
@@ -170,22 +203,22 @@ def test_print_command_prints_but_does_not_execute(monkeypatch, capsys, tmp_path
 
     assert start.main(["train", "--print-command"]) == 0
     train_output = capsys.readouterr().out.strip()
-    assert "scripts/train_overnight.py" in train_output
-    assert "--out runs/crforge/overnight" in train_output
+    assert "scripts/train_lookahead.py" in train_output
+    assert "--out runs/crforge/lookahead_v1" in train_output
     assert "--hours 8" in train_output
-    assert "--actors 8" in train_output
-    assert "--snapshot-every 10" in train_output
+    assert "--states-per-round 4000" in train_output
+    assert "--pairs 200" in train_output
 
 
 def test_duplicate_training_is_detected_for_same_out_only(tmp_path):
-    same = "py -3.12 scripts/train_overnight.py --out runs/crforge/overnight --hours 8"
-    quoted = 'py -3.12 scripts/train_overnight.py --out "runs/crforge/overnight" --hours 4'
-    other = "py -3.12 scripts/train_overnight.py --out runs/other --hours 8"
+    same = "py -3.12 scripts/train_lookahead.py --out runs/crforge/lookahead_v1 --hours 8"
+    quoted = 'py -3.12 scripts/train_lookahead.py --out "runs/crforge/lookahead_v1" --hours 4'
+    other = "py -3.12 scripts/train_lookahead.py --out runs/other --hours 8"
     processes = [(101, same), (102, other)]
     assert start.find_running_trainer(start.TRAIN_OUT, processes=processes, root=ROOT) == 101
     assert start.find_running_trainer("runs/other", processes=processes, root=ROOT) == 102
     assert start.find_running_trainer(
-        "runs/crforge/overnight", processes=[(103, quoted)], root=ROOT
+        "runs/crforge/lookahead_v1", processes=[(103, quoted)], root=ROOT
     ) == 103
     assert start.find_running_trainer(
         "runs/crforge/overnight", processes=[(104, "python other.py")], root=ROOT
@@ -205,14 +238,21 @@ def test_train_refuses_duplicate_without_running(monkeypatch, capsys, tmp_path):
     assert "4321" in output
 
 
-def test_training_status_reads_metrics_and_evals_without_model(tmp_path):
-    out = tmp_path / "overnight"
+def test_play_training_warning_does_not_prompt_when_noninteractive(monkeypatch, capsys):
+    monkeypatch.setattr(start, "find_running_trainer", lambda *a, **k: 99)
+    assert start._warn_training_for_play(allow_prompt=False)
+    assert "訓練正在使用顯示卡" in capsys.readouterr().out
+
+
+def test_training_status_reads_lookahead_state_evals_and_policy_metrics(tmp_path):
+    out = tmp_path / "lookahead"
     out.mkdir()
-    (out / "metrics.jsonl").write_text(
-        '{"iteration": 3, "wall_seconds": 1}\n{"iteration": 7, "wall_seconds": 2}\n',
+    (out / "state.json").write_text(json.dumps(
+        {"round": 7, "stage": "eval-best", "best_round": 5}
+    ),
         encoding="utf-8",
     )
-    os.utime(out / "metrics.jsonl", (1766400000, 1766400000))
+    (out / "supervisor.log").write_text("round=7 stage=eval-best\n", encoding="utf-8")
     report_7 = {
         "results": [
             {
@@ -224,6 +264,7 @@ def test_training_status_reads_metrics_and_evals_without_model(tmp_path):
                 "draws": 8,
                 "win_rate": 100 / 198,
                 "win_rate_paired_bootstrap_95": [0.415, 0.585],
+                "accepted": True,
             }
         ]
     }
@@ -241,27 +282,31 @@ def test_training_status_reads_metrics_and_evals_without_model(tmp_path):
             }
         ]
     }
-    (out / "eval-random-7.json").write_text(json.dumps(report_7), encoding="utf-8")
-    (out / "eval-random-12.json").write_text(json.dumps(report_12), encoding="utf-8")
-    (out / "eval-random-note.json").write_text("{}", encoding="utf-8")
+    (out / "eval-best-7.json").write_text(json.dumps(report_7), encoding="utf-8")
+    (out / "eval-base-7.json").write_text(json.dumps(report_12), encoding="utf-8")
+    rd = out / "round-7"
+    rd.mkdir()
+    (rd / "policy.metrics.json").write_text(json.dumps({"epochs": [{"epoch": 1}]}), encoding="utf-8")
 
     status = start.training_status(out)
     assert status["out"] == str(out)
     assert status["iteration"] == 7
     assert status["updated"] is not None
-    assert [item["file"] for item in status["evals"]] == [
-        "eval-random-7.json",
-        "eval-random-12.json",
-        "eval-random-note.json",
-    ]
-    first = status["evals"][0]
+    assert [item["file"] for item in status["evals"]] == ["eval-base-7.json", "eval-best-7.json"]
+    assert status["stage"] == "eval-best"
+    assert status["best_round"] == 5
+    assert status["rounds"][0]["round"] == 7
+    assert all(item["accepted"] is True for item in status["evals"])
+    first = status["evals"][1]
     assert first["games"] == 200
     assert first["wins"] == 100 and first["losses"] == 90 and first["draws"] == 8
     assert first["win_rate"] == pytest.approx(100 / 198)
     assert first["ci95"] == [0.415, 0.585]
     lines = "\n".join(start.format_training_status(status))
     assert "目前輪數：7" in lines
-    assert "eval-random-7.json" in lines
+    assert "第 7 輪對目前最佳" in lines
+    assert "第 7 輪對起始模型" in lines
+    assert "本輪結果已採用" in lines
     assert "局數 200" in lines
     assert "41.5%" in lines and "58.5%" in lines
 
@@ -273,7 +318,7 @@ def test_training_status_missing_directory_is_safe(tmp_path):
     assert status["evals"] == []
     lines = start.format_training_status(status)
     assert any("目前輪數：無" in line for line in lines)
-    assert any("尚無 eval-random-*.json" in line for line in lines)
+    assert any("尚無 eval-best-*.json" in line for line in lines)
 
 
 def test_menu_play_prompts_then_runs_selected_command(monkeypatch, tmp_path):
@@ -281,7 +326,8 @@ def test_menu_play_prompts_then_runs_selected_command(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(start, "run_command", lambda command, **kwargs: calls.append((command, kwargs)) or 0)
 
-    answers = iter(["1", "", "0"])
+    monkeypatch.setattr(start, "find_running_trainer", lambda *a, **k: 123)
+    answers = iter(["1", "y", "", "0"])
     prompts = []
 
     def fake_input(prompt=""):

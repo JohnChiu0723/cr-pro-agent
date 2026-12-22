@@ -25,18 +25,16 @@ for _stream in (sys.stdout, sys.stderr):
 WINDOW_TITLE = "Android Device"
 DETECTOR_REL = Path("runs") / "detector_real" / "detector_v2.pt"
 DEFAULT_POLICY_WEIGHTS = "models/firstlight/everlight.pt"
-TRAIN_OUT = Path("runs") / "crforge" / "overnight"
+TRAIN_OUT = Path("runs") / "crforge" / "lookahead_v1"
 TRAIN_BASE = "runs/crforge/base/everlight_sharp.pt"
-TRAIN_EVAL = ["--block", "10", "--pairs", "200", "--baseline", TRAIN_BASE]
-TRAIN_EXTRA = (
-    f"--base {TRAIN_BASE} --trainable heads --replay-chunk 8 --actors 8 --envs 32 "
-    "--decisions-per-actor 10240 --minibatch-sequences 320 --epochs 2 --policy-lr 1e-4 --target-kl 0.004 "
-    "--lam 0.95 --entropy-coef 0.002 --kl-initial 0.03 --no-vision-noise --league 0.35 0.45 0.1 0.1 "
-    "--critic-warmup 3 --snapshot-every 10"
-).split()
+STAGE_NAMES = {
+    "bootstrap": "建立起始資料", "collect": "收集局面", "distill": "蒐集後比較並學習出法",
+    "fit-value": "更新局面評分", "eval-best": "和目前最佳模型驗收",
+    "eval-base": "和起始模型驗收",
+}
 DEFAULT_PLAY_CONFIG = {"policy_weights": None, "temperature": 0.0, "deck": None}
 PLAY_TIP = "請先在遊戲內自行進入訓練營或好友對戰（程式不會自己按大廳按鈕）。按 Ctrl+C 可停止。"
-EVAL_FILE_RE = re.compile(r"^eval-random-(\d+)\.json$")
+EVAL_FILE_RE = re.compile(r"^eval-(best|base)-(\d+)\.json$")
 TRAIN_OUT_ARG_RE = re.compile(r"--out(?:=|\s+)(?:\"([^\"]+)\"|'([^']+)'|([^\s]+))")
 
 
@@ -174,7 +172,7 @@ def update_deck(
 
 def policy_weights_arg(config: dict) -> str:
     value = config.get("policy_weights")
-    return DEFAULT_POLICY_WEIGHTS if value is None else str(value)
+    return DEFAULT_POLICY_WEIGHTS if value is None or value == "best" else str(value)
 
 
 def build_run_live_command(
@@ -185,6 +183,21 @@ def build_run_live_command(
     timestamp: str | None = None,
 ) -> list[str]:
     root_path = _root(root)
+    config = dict(config)
+    if config.get("policy_weights") == "best":
+        selected = next(
+            (path for path in (
+                Path("runs/crforge/lookahead_v1/best.pt"),
+                Path(TRAIN_BASE),
+            ) if (root_path / path).is_file()),
+            None,
+        )
+        if selected:
+            config["policy_weights"] = selected.as_posix()
+        else:
+            config["policy_weights"] = DEFAULT_POLICY_WEIGHTS
+            config["temperature"] = 0.0
+            print("找不到訓練模型或起始模型，改用官方 everlight；已將溫度設為 0。", flush=True)
     command = python_command() + [
         "scripts/run_live.py",
         "--mode",
@@ -222,14 +235,20 @@ def build_train_command(
 ) -> list[str]:
     out_value = TRAIN_OUT.as_posix() if out is None else str(out)
     return python_command() + [
-        "scripts/train_overnight.py",
+        "scripts/train_lookahead.py",
         "--out",
         out_value,
+        "--base",
+        TRAIN_BASE,
         "--hours",
         f"{float(hours):g}",
-        *TRAIN_EVAL,
-        "--",
-        *TRAIN_EXTRA,
+        "--states-per-round", "4000",
+        "--options", "8",
+        "--repeats", "1",
+        "--horizon", "60",
+        "--mark", "60",
+        "--value-minutes", "8",
+        "--pairs", "200",
     ]
 
 
@@ -241,7 +260,7 @@ def _normalize_path(value: str | Path, root: Path) -> str:
 
 
 def command_targets_train_out(cmdline: str | None, out: Path | str, *, root: Path | str | None = None) -> bool:
-    if not cmdline or "train_overnight.py" not in str(cmdline).lower():
+    if not cmdline or "train_lookahead.py" not in str(cmdline).lower():
         return False
     root_path = _root(root)
     match = TRAIN_OUT_ARG_RE.search(str(cmdline))
@@ -318,7 +337,7 @@ def find_running_trainer(
     processes: list[tuple[int, str]] | None = None,
     root: Path | str | None = None,
 ) -> int | None:
-    """同一個 --out 的 train_overnight.py 已在跑就回傳 PID。"""
+    """同一個 --out 的 train_lookahead.py 已在跑就回傳 PID。"""
     target = TRAIN_OUT if out is None else out
     entries = list_process_commands() if processes is None else processes
     current = os.getpid()
@@ -328,33 +347,6 @@ def find_running_trainer(
         if command_targets_train_out(cmdline, target, root=root):
             return pid
     return None
-
-
-def _read_last_metrics(out: Path) -> tuple[int | None, str | None]:
-    path = out / "metrics.jsonl"
-    if not path.is_file():
-        return None, None
-    last = None
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return None, None
-    for line in lines:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            last = json.loads(line)
-        except Exception:
-            continue
-    iteration = None
-    if isinstance(last, dict) and isinstance(last.get("iteration"), int):
-        iteration = last["iteration"]
-    try:
-        updated = datetime.fromtimestamp(path.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
-    except OSError:
-        updated = None
-    return iteration, updated
 
 
 def read_eval_summary(path: Path | str) -> dict:
@@ -403,7 +395,7 @@ def read_eval_summary(path: Path | str) -> dict:
 def _eval_sort_key(path: Path):
     match = EVAL_FILE_RE.match(path.name)
     if match:
-        return (0, int(match.group(1)), path.name)
+        return (0, int(match.group(2)), path.name)
     return (1, 0, path.name)
 
 
@@ -415,15 +407,53 @@ def training_status(out: Path | str | None = None, *, root: Path | str | None = 
         display = resolved_base.relative_to(root_path.resolve()).as_posix()
     except ValueError:
         display = str(base)
-    iteration, updated = _read_last_metrics(base)
+    state = {}
+    try:
+        state = json.loads((base / "state.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        pass
+    iteration, updated = state.get("round"), None
+    log = base / "supervisor.log"
+    log_last = None
+    if log.is_file():
+        try:
+            updated = datetime.fromtimestamp(log.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
+            log_last = next((line.strip() for line in reversed(log.read_text(encoding="utf-8").splitlines())
+                             if line.strip()), None)
+        except OSError:
+            pass
     evals: list[dict] = []
     if base.is_dir():
-        for path in sorted(base.glob("eval-random-*.json"), key=_eval_sort_key):
+        paths = [*base.glob("eval-best-*.json"), *base.glob("eval-base-*.json")]
+        for path in sorted(paths, key=_eval_sort_key):
             try:
-                evals.append(read_eval_summary(path))
+                item = read_eval_summary(path)
+                item["kind"] = "目前最佳" if path.name.startswith("eval-best-") else "起始模型"
+                item["accepted"] = None
+                if item["kind"] == "目前最佳":
+                    data = json.loads(path.read_text(encoding="utf-8"))
+                    cells = data.get("results", [])
+                    item["accepted"] = next((cell.get("accepted") for cell in cells if isinstance(cell, dict)), None)
+                evals.append(item)
             except Exception as exc:
                 evals.append({"file": path.name, "error": f"{type(exc).__name__}: {exc}"})
-    return {"out": display, "iteration": iteration, "updated": updated, "evals": evals}
+    decisions = {EVAL_FILE_RE.match(item["file"]).group(2): item["accepted"]
+                 for item in evals if "error" not in item and item["kind"] == "目前最佳"}
+    for item in evals:
+        if "error" not in item and item["kind"] == "起始模型":
+            match = EVAL_FILE_RE.match(item["file"])
+            item["accepted"] = decisions.get(match.group(2))
+    rounds = []
+    if base.is_dir():
+        for path in sorted(base.glob("round-*/policy.metrics.json")):
+            try:
+                rounds.append({"round": int(path.parent.name.removeprefix("round-")),
+                               "metrics": json.loads(path.read_text(encoding="utf-8"))})
+            except (OSError, ValueError):
+                continue
+    return {"out": display, "iteration": iteration, "updated": updated, "evals": evals,
+            "stage": state.get("stage"), "best_round": state.get("best_round"), "rounds": rounds,
+            "log_last": log_last}
 
 
 def _format_percent(value: float | None) -> str:
@@ -435,10 +465,13 @@ def format_training_status(status: dict) -> list[str]:
         f"訓練目錄：{status['out']}",
         f"目前輪數：{'無' if status['iteration'] is None else status['iteration']}",
         f"最近一輪時間：{status['updated'] or '無'}",
+        f"目前階段：{STAGE_NAMES.get(status.get('stage'), '尚無狀態資料')}",
+        f"目前採用：第 {status.get('best_round', '無')} 輪",
     ]
+    if status.get("log_last"):
+        lines.append(f"最新紀錄：{status['log_last']}")
     if not status["evals"]:
-        lines.append("評估檔：尚無 eval-random-*.json")
-        return lines
+        lines.append("評估檔：尚無 eval-best-*.json 或 eval-base-*.json")
     for item in status["evals"]:
         if "error" in item:
             lines.append(f"{item['file']}：讀取失敗（{item['error']}）")
@@ -448,10 +481,19 @@ def format_training_status(status: dict) -> list[str]:
             ci_text = f"[{_format_percent(interval[0])}, {_format_percent(interval[1])}]"
         else:
             ci_text = "無"
-        lines.append(
-            f"{item['file']}：局數 {item['games']}（勝 {item['wins']} 敗 {item['losses']} 和 {item['draws']}） "
-            f"勝率 {_format_percent(item['win_rate'])} 95% 區間 {ci_text}"
-        )
+        match = EVAL_FILE_RE.match(item["file"])
+        adoption = ("；本輪結果" + ("已採用" if item["accepted"] else "未採用")) if item.get("accepted") is not None else ""
+        lines.append(f"第 {match.group(2)} 輪對{item['kind']}：局數 {item['games']} "
+                     f"（勝 {item['wins']} 敗 {item['losses']} 和 {item['draws']}）"
+                     f"勝率 {_format_percent(item['win_rate'])}，95% 區間 {ci_text}{adoption}")
+    for item in status.get("rounds", []):
+        epochs = item["metrics"].get("epochs", [])
+        latest = epochs[-1] if epochs else {}
+        holdout = latest.get("holdout", {})
+        improvement = holdout.get("improvement_mean")
+        lines.append(f"第 {item['round']} 輪學習：{holdout.get('states', 0)} 個留出局面，"
+                     f"平均改善 {improvement:.3f}" if isinstance(improvement, (int, float))
+                     else f"第 {item['round']} 輪學習：紀錄已建立，尚無完整留出結果")
     return lines
 
 
@@ -505,7 +547,7 @@ def _ask_hours(input_fn=input) -> float:
 def _run_or_refuse_training(hours: float, *, root: Path | str | None = None) -> int:
     pid = find_running_trainer(TRAIN_OUT, root=root)
     if pid is not None:
-        print(f"已有 train_overnight.py 正在對同一個 --out 執行（PID {pid}），拒絕重複啟動。", flush=True)
+        print(f"已有 train_lookahead.py 正在對同一個 --out 執行（PID {pid}），拒絕重複啟動。", flush=True)
         return 1
     return run_command(build_train_command(hours), root=root)
 
@@ -534,6 +576,21 @@ def _set_deck_interactive(input_fn=input, *, root: Path | str | None = None) -> 
         print("已儲存牌組：" + ", ".join(updated["deck"]), flush=True)
 
 
+def _warn_training_for_play(*, root=None, input_fn=input, allow_prompt=True) -> bool:
+    pid = find_running_trainer(TRAIN_OUT, root=root)
+    if pid is None:
+        return True
+    message = "訓練正在使用顯示卡，兩個同時跑會變慢，建議先停訓練。"
+    print(message, flush=True)
+    if not allow_prompt:
+        return True
+    try:
+        return input_fn("仍要繼續實戰嗎？[y/N] ").strip().lower() in ("y", "yes", "是")
+    except (EOFError, KeyboardInterrupt):
+        print()
+        return False
+
+
 def interactive_menu(*, root: Path | str | None = None, input_fn=input) -> int:
     while True:
         print()
@@ -553,6 +610,8 @@ def interactive_menu(*, root: Path | str | None = None, input_fn=input) -> int:
             return 0
         if choice in ("1", "2"):
             mode = "live" if choice == "1" else "dry-run"
+            if mode == "live" and not _warn_training_for_play(root=root, input_fn=input_fn):
+                continue
             try:
                 command = play_command(mode, root=root)
             except ValueError as exc:
@@ -592,6 +651,8 @@ def build_parser() -> argparse.ArgumentParser:
     for name in ("play", "watch", "status", "deck"):
         sub = subparsers.add_parser(name)
         sub.add_argument("--print-command", action="store_true", help="只印出將執行的命令。")
+        if name == "play":
+            sub.add_argument("--yes", action="store_true", help="略過訓練期間的實戰提醒。")
     train = subparsers.add_parser("train")
     train.add_argument("--hours", type=float, default=None, help="訓練時數，預設 8。")
     train.add_argument("--print-command", action="store_true", help="只印出將執行的命令。")
@@ -605,6 +666,9 @@ def main(argv: list[str] | None = None) -> int:
         return interactive_menu()
     if args.command in ("play", "watch"):
         mode = "live" if args.command == "play" else "dry-run"
+        if mode == "live" and not _warn_training_for_play(
+            allow_prompt=not getattr(args, "yes", False) and sys.stdin.isatty()):
+            return 1
         try:
             command = play_command(mode)
         except ValueError as exc:
@@ -634,7 +698,7 @@ def main(argv: list[str] | None = None) -> int:
         return _run_or_refuse_training(hours)
     if args.command == "status":
         if args.print_command:
-            print("狀態查詢直接讀取 runs/crforge/overnight，不執行外部命令。")
+            print("狀態查詢直接讀取 runs/crforge/lookahead_v1，不執行外部命令。")
             return 0
         print_training_status()
         return 0
