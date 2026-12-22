@@ -92,7 +92,7 @@ def replay_sequence(net, rows, initial, starts, actions):
         yield step
 
 
-def replay_packed(net, observations, initial, starts, actions, *, encode_block=8):
+def replay_packed(net, observations, initial, starts, actions, *, encode_block=32):
     """Encode in bounded chunks, then unroll time-major observations via the V4 core."""
     length, width = starts.shape
     states = initial
