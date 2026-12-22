@@ -101,11 +101,27 @@ def test_hand_pending_empty_and_next_card(observation, names):
     assert (game.hand[1].name, game.hand[1].ready) == (None, False)
     assert (game.hand[2].name, game.hand[2].ready) == (None, False)
     assert game.hand[3].name == "mini_pekka"
-    # Live slot readiness is animation/identity, not an affordability check.
-    assert game.hand[3].ready
+    assert not game.hand[3].ready
     assert game.own_elixir == 2.75
     assert game.next_card.name == "musketeer"
     assert game.next_card.index == -1
+    assert game.next_card.ready
+
+
+@pytest.mark.parametrize(("gross", "reserved", "ready"), [
+    (69_999, 30_000, False),
+    (70_000, 30_000, True),
+    (69_999, 0, True),
+    (0, 0, False),
+])
+def test_hand_readiness_uses_spendable_elixir(observation, names, gross, reserved, ready):
+    observation.update(elixir=gross, elixir_reserved=reserved)
+    game = convert_observation(observation, FixtureSchema(), names, SeatState())
+    assert game.hand[3].cost == 4
+    assert game.hand[3].ready is ready
+    assert not game.hand[1].ready  # Pending even when affordable.
+    assert not game.hand[2].ready  # Empty even at zero cost.
+    assert game.next_card.ready   # Preview readiness is independent of elixir.
 
 
 def test_tower_order_invisible_full_king_and_level_11_hp(observation, names):

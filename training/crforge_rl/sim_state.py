@@ -16,6 +16,7 @@ from pathlib import Path
 
 from cr_agent.estimator.clock import is_overtime, multiplier
 from cr_agent.perception.hp_reader import estimate_tower_abs_hp
+from cr_agent.policy.firstlight_names import CRFORGE_ALIASES
 from cr_agent.state.schemas import (
     CardSlot,
     CycleState,
@@ -26,59 +27,6 @@ from cr_agent.state.schemas import (
 )
 from cr_agent.state.tables import load_mapping, resolve_card_name
 
-
-# Internal crforge card/entity rows whose names differ from the live catalog.
-# Do not guess a parent card for an unlisted helper object or a new card.
-CRFORGE_ALIASES = {
-    "angry_barbarian": "elite_barbarians",
-    "angry_barbarians": "elite_barbarians",
-    "archer": "archers",
-    "axe_man": "executioner",
-    "assassin": "bandit",
-    "barb_log": "barbarian_barrel",
-    "barbarian": "barbarians",
-    "bat": "bats",
-    "blowdart_goblin": "dart_goblin",
-    "dart_barrell": "flying_machine",
-    "dark_witch": "night_witch",
-    "elite_archer": "magic_archer",
-    "elite_barbarian": "elite_barbarians",
-    "fire_spirits": "fire_spirit",
-    "firespirit_hut": "furnace",
-    "ghost": "royal_ghost",
-    "goblin": "goblins",
-    "goblin_party_hut": "party_hut",
-    "goblin_party_rocket": "party_rocket",
-    "ice_golemite": "ice_golem",
-    "ice_spirits": "ice_spirit",
-    "log": "the_log",
-    "minion": "minions",
-    "mini_sparky": "zappies",
-    "mini_sparkys": "zappies",
-    "moving_cannon": "cannon_cart",
-    "prince_buff": "raging_prince",
-    "rage_barbarian": "lumberjack",
-    "recruit": "royal_recruits",
-    "royal_hog": "royal_hogs",
-    "skeleton": "skeletons",
-    "skeleton_balloon": "skeleton_barrel",
-    "skeleton_dragon": "skeleton_dragons",
-    "skeleton_warrior": "guards",
-    "skeleton_warriors": "guards",
-    "snowball": "giant_snowball",
-    "spear_goblin": "spear_goblins",
-    "super_archer": "super_archers",
-    "super_elite_archer": "super_magic_archer",
-    "super_hog_rider": "santa_hog_rider",
-    "super_hog_rider_terry": "terry",
-    "super_ice_golemite": "super_ice_golem",
-    "three_musketeer": "three_musketeers",
-    "wallbreakers": "wall_breakers",
-    "wallbreaker": "wall_breakers",
-    "witch_mother": "mother_witch",
-    "xbow": "x_bow",
-    "zap_machine": "sparky",
-}
 
 _CARDS_YAML = Path(__file__).resolve().parents[2] / "configs" / "cards.yaml"
 _EVOLUTION = re.compile(r"(?:^evo_|_(?:evo|ev\d+)$)")
@@ -247,7 +195,7 @@ def _towers(obs: _Observation) -> dict[str, TowerState]:
     return towers
 
 
-def _hand(obs: _Observation, names: NameMap, deck_ids: tuple[int, ...]):
+def _hand(obs: _Observation, names: NameMap, deck_ids: tuple[int, ...], spendable_elixir: float):
     cards = obs.get("hand_card", ())
     cost = obs.get("hand_cost", ())
     pending = obs.get("hand_pending", ())
@@ -270,8 +218,9 @@ def _hand(obs: _Observation, names: NameMap, deck_ids: tuple[int, ...]):
             else required is not None and charges >= required
         )
         cost = int(stats["cost"] if listed_cost is None else listed_cost)
-        # Live's ready is the visual slot state, not an affordability check.
-        return CardSlot(index, name, cost, True, evolved, charges, required)
+        # Live hand readiness tracks affordability; the next-card preview is separate.
+        ready = index == -1 or spendable_elixir >= cost
+        return CardSlot(index, name, cost, ready, evolved, charges, required)
 
     hand = tuple(
         # The live hand hides the played card while its slot is refilling.
@@ -389,11 +338,12 @@ def convert_observation(observation, schema, names: NameMap, state: SeatState) -
     deck_ids = tuple(int(card) for card in obs.get("deck", ()))
     # The yes-delay action mask uses spendable elixir after outstanding plays.
     own_count = obs.get("elixir", 0) - obs.get("elixir_reserved", 0)
-    hand, next_card = _hand(obs, names, deck_ids)
+    spendable_elixir = _elixir(own_count, scale)
+    hand, next_card = _hand(obs, names, deck_ids, spendable_elixir)
     return GameState(
         elapsed_s=elapsed,
         phase=multiplier(elapsed),
-        own_elixir=_elixir(own_count, scale),
+        own_elixir=spendable_elixir,
         hand=hand,
         opponent_elixir=interval,
         opponent_cycle=_cycle(obs, names, state, tick),

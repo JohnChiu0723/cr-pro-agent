@@ -10,6 +10,7 @@ cr-pro-agent 的連續座標本來就是己方左下為原點、y 朝向對手�
 from __future__ import annotations
 
 from cr_agent.estimator.clock import GAMEPLAY_END_S
+from cr_agent.policy.firstlight_names import _adapter_names
 from cr_agent.policy.firstlight_v4.catalogs import UNKNOWN_CARD_VOCAB_ID
 from cr_agent.policy.firstlight_v4.config import (
     CARD_RUNTIME_FEATURE_NAMES,
@@ -288,9 +289,13 @@ class FirstLightAdapter:
         name_to_vocab: dict[str, int],
         raw_card_ids: tuple[int, ...],
         catalog: Catalog | None = None,
+        *,
+        legacy_names: bool = False,
     ) -> None:
         self.config = config
-        self.names = {str(key): int(value) for key, value in name_to_vocab.items()}
+        raw_names = {str(key): int(value) for key, value in name_to_vocab.items()}
+        # Evaluation-only baseline: keep the old live lookup and prototype fallback.
+        self.names = raw_names if legacy_names else _adapter_names(raw_names, catalog)
         self.raw_card_ids = tuple(int(value) for value in raw_card_ids)
         self.catalog = catalog
         self.previous: dict | None = None

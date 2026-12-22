@@ -19,9 +19,7 @@ from cr_agent.policy.firstlight_v4.tensors import (
     concatenate_padded_tensor_records,
 )
 from cr_agent.state.schemas import ActionCommand, GameState
-from cr_agent.state.tables import Catalog, resolve_card_name
-
-from .sim_state import CRFORGE_ALIASES
+from cr_agent.state.tables import Catalog
 
 
 WAIT = 0
@@ -30,26 +28,6 @@ _BOARD_CELLS = GRID_WIDTH * GRID_HEIGHT
 _PLAY_ACTIONS = _HAND_SLOTS * _BOARD_CELLS
 _TICK_SECONDS = 0.05
 Mask = Sequence[int | bool] | np.ndarray
-
-
-def _adapter_names(names: Mapping[str, int], catalog: Catalog | None) -> dict[str, int]:
-    """Add declared canonical aliases without overriding native vocabulary IDs."""
-    result = dict(names)
-    inferred: dict[str, set[int]] = {}
-    catalog_aliases = catalog.aliases if catalog is not None else {}
-    for key, vocab in names.items():
-        # Do not infer from spelling, entity suffixes or prototype similarity.
-        alias = CRFORGE_ALIASES.get(key, catalog_aliases.get(key))
-        if alias is None:
-            continue
-        target = resolve_card_name(alias)
-        if target in names or (catalog is not None and target not in catalog.cards):
-            continue
-        inferred.setdefault(target, set()).add(int(vocab))
-    for target, ids in inferred.items():
-        if len(ids) == 1:
-            result[target] = next(iter(ids))
-    return result
 
 
 # Action codec from crforge python/crforge_env/schema.py
@@ -139,12 +117,15 @@ class BatchedFirstLight:
         *,
         temperature: float = 0.0,
         decision_ticks: int = 5,
+        legacy_names: bool = False,
     ) -> None:
         self.net = net.eval()
         self.device = next(net.parameters()).device
         self.catalog = catalog
-        self._names = _adapter_names(bundle.get("name_to_vocab") or {}, catalog)
+        self.bundle = bundle  # Treat as read-only; evaluators can share the raw bundle.
+        self._names = dict(bundle.get("name_to_vocab") or {})
         self._raw_ids = tuple(int(value) for value in bundle["raw_card_ids"])
+        self._legacy_names = legacy_names
         self.temperature = float(temperature)
         self.decision_ticks = index(decision_ticks)
         if not isfinite(self.temperature) or self.temperature < 0:
@@ -168,20 +149,26 @@ class BatchedFirstLight:
         bundle_path: str | Path | None = None,
         temperature: float = 0.0,
         decision_ticks: int = 5,
+        legacy_names: bool = False,
     ) -> BatchedFirstLight:
         """Load a local checkpoint and catalog bundle without modifying weights."""
         from cr_agent.policy.firstlight_v4.build import load_catalog_bundle, load_firstlight_model
 
         bundle = load_catalog_bundle(bundle_path)
         net = load_firstlight_model(path, bundle=bundle, device=device)
-        return cls(net, bundle, catalog, temperature=temperature, decision_ticks=decision_ticks)
+        return cls(
+            net, bundle, catalog, temperature=temperature, decision_ticks=decision_ticks,
+            legacy_names=legacy_names,
+        )
 
     def reset(self, seat: Hashable) -> None:
         """Forget one seat, without changing the others or the cumulative counters."""
         self._seats.pop(seat, None)
 
     def _new_seat(self) -> _SeatMemory:
-        adapter = FirstLightAdapter(self.net.config, self._names, self._raw_ids, self.catalog)
+        adapter = FirstLightAdapter(
+            self.net.config, self._names, self._raw_ids, self.catalog, legacy_names=self._legacy_names,
+        )
         return _SeatMemory(adapter, self.net.initial_state(1, device=self.device))
 
     @torch.inference_mode()

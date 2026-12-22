@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib
 import json
 import math
@@ -24,6 +25,7 @@ TABLES = EXTERNAL / "crforge-cache" / "tables" / "17.456.261213"
 DEFAULT_DECK = ("giant", "minions", "musketeer", "knight", "mini_pekka", "archers", "arrows", "fireball")
 DECISION_TICKS = 5
 BASELINE_TARGET = 0.95
+BOOTSTRAP_SAMPLES = 10_000
 
 
 def _java_home() -> Path:
@@ -146,6 +148,40 @@ def wilson95(wins: int, games: int) -> list[float] | None:
     return [0.0 if wins == 0 else center - half, 1.0 if wins == games else center + half]
 
 
+def paired_bootstrap95(rows, *, seed: int) -> list[float] | None:
+    """Percentile interval for A wins / valid games, resampling whole seed pairs.
+
+    A draw is a valid non-win. Keep a surviving leg if its mate faulted or was
+    truncated; pairs without valid legs supply no observations. A single
+    surviving pair gives a degenerate interval.
+    """
+    by_pair: dict[int, tuple[int, int]] = {}
+    for row in rows:
+        result = row["result"]
+        if result in ("win", "loss", "draw"):
+            wins, valid = by_pair.get(row["pair"], (0, 0))
+            by_pair[row["pair"]] = (wins + (result == "win"), valid + 1)
+    if not by_pair:
+        return None
+    clusters = [by_pair[pair] for pair in sorted(by_pair)]
+    rng = random.Random(seed)
+    samples = []
+    for _ in range(BOOTSTRAP_SAMPLES):
+        wins = valid = 0
+        for pair_wins, pair_games in rng.choices(clusters, k=len(clusters)):
+            wins += pair_wins
+            valid += pair_games
+        samples.append(wins / valid)
+    samples.sort()
+
+    def percentile(p: float) -> float:
+        i = p * (len(samples) - 1)
+        lo = int(i)
+        return samples[lo] + (samples[math.ceil(i)] - samples[lo]) * (i - lo)
+
+    return [percentile(0.025), percentile(0.975)]
+
+
 @dataclass
 class _SeatStats:
     decisions: int = 0
@@ -236,7 +272,7 @@ def _schedule(games: int, seed: int) -> list[_GameSpec]:
     return specs
 
 
-def _play_batch(vector, policy, bot, names, batch, decks, timings, total, start) -> list[dict]:
+def _play_batch(vector, policies, bot, names, batch, decks, timings, total, start) -> list[dict]:
     import numpy as np
 
     from .sim_state import SeatState, convert_observation
@@ -257,7 +293,8 @@ def _play_batch(vector, policy, bot, names, batch, decks, timings, total, start)
     rngs = [np.random.default_rng(game.opponent_seed) for game in batch] if bot else []
     for env, game in active.items():
         for seat in range(2):
-            if bot is None or seat == game.a_seat:
+            policy = policies[int(seat != game.a_seat)]
+            if policy is not None:
                 key = 2 * env + seat
                 states[key] = SeatState()
                 states[key].reset()
@@ -315,18 +352,22 @@ def _play_batch(vector, policy, bot, names, batch, decks, timings, total, start)
     progress_at = perf_counter() + 30
     while active:
         vector.actions.fill(s.wait)
-        requests = {}
-        ticks = {}
+        requests = ({}, {})
+        ticks = ({}, {})
         started = perf_counter()
         for env, game in active.items():
             for seat in range(2):
                 key = 2 * env + seat
                 if key in states:
+                    side = int(seat != game.a_seat)
                     obs, mask = vector.observations[env, seat], vector.masks[env, seat]
-                    requests[key] = (convert_observation(obs, s, names, states[key]), mask)
-                    ticks[key] = s.field(obs, "tick")
+                    requests[side][key] = (convert_observation(obs, s, names, states[key]), mask)
+                    ticks[side][key] = s.field(obs, "tick")
         timings["encode"] += perf_counter() - started
-        actions = policy.act(requests, ticks=ticks)
+        actions = {}
+        for policy, side_requests, side_ticks in zip(policies, requests, ticks):
+            if policy is not None:
+                actions.update(policy.act(side_requests, ticks=side_ticks))
         requested_plays = set()
         for env, game in active.items():
             for seat in range(2):
@@ -334,7 +375,7 @@ def _play_batch(vector, policy, bot, names, batch, decks, timings, total, start)
                 obs, mask = vector.observations[env, seat], vector.masks[env, seat]
                 record = stats[env][seat]
                 record.decisions += 1
-                action = int(actions[key] if key in requests else bot(obs, mask, rngs[env]))
+                action = int(actions[key] if key in states else bot(obs, mask, rngs[env]))
                 if not 0 <= action < s.actions or not mask[action]:
                     record.mask_corrections += 1
                     action = s.wait
@@ -373,7 +414,7 @@ def _play_batch(vector, policy, bot, names, batch, decks, timings, total, start)
     return rows
 
 
-def _summary(rows, deck_rows, args, timings, elapsed, policy, unknown_names) -> dict:
+def _summary(rows, deck_rows, args, timings, elapsed, policies, unknown_names) -> dict:
     counts = Counter(row["result"] for row in rows)
     valid = [row for row in rows if row["crowns"] is not None]
     n = len(valid)
@@ -401,14 +442,19 @@ def _summary(rows, deck_rows, args, timings, elapsed, policy, unknown_names) -> 
         }
     seat_decisions = sum(row["a"]["decisions"] + row["b"]["decisions"] for row in rows)
     timings = dict(timings)
-    timings["inference"] = policy.inference_s
-    timings["encode"] += policy.encoding_s
+    policies = [policy for policy in policies if policy is not None]
+    timings["inference"] = sum(policy.inference_s for policy in policies)
+    timings["encode"] += sum(policy.encoding_s for policy in policies)
     timings["other"] = max(0.0, elapsed - sum(timings.values()))
     fault_kinds = Counter(row["fault"]["kind"] for row in rows if row["fault"])
     fault_signatures = Counter(row["fault"]["signature"] for row in rows if row["fault"])
-    mask_stats = asdict(policy.stats)
-    mask_stats["plays"] = policy.stats.plays
-    mask_stats["mean_displacement"] = policy.stats.mean_displacement
+    mask_stats = dict.fromkeys(asdict(policies[0].stats), 0)
+    for policy in policies:
+        for key, value in asdict(policy.stats).items():
+            mask_stats[key] += value
+    mask_stats["plays"] = sum(policy.stats.plays for policy in policies)
+    projected = mask_stats["projected"]
+    mask_stats["mean_displacement"] = mask_stats["displacement_sum"] / projected if projected else 0.0
     report = {
         "a": args.a,
         "b": args.b,
@@ -431,6 +477,7 @@ def _summary(rows, deck_rows, args, timings, elapsed, policy, unknown_names) -> 
         "fault_signatures": dict(fault_signatures),
         "win_rate": win_rate,
         "win_rate_wilson_95": wilson95(counts["win"], n),
+        "win_rate_paired_bootstrap_95": paired_bootstrap95(rows, seed=args.seed),
         "crowns_average": {side: sum(row["crowns"][side] for row in valid) / n if n else None for side in ("a", "b")},
         "stats_by_side": totals,
         "mask_corrections": {
@@ -441,8 +488,8 @@ def _summary(rows, deck_rows, args, timings, elapsed, policy, unknown_names) -> 
         },
         "unknown_names": dict(unknown_names),
         "seat_decisions": seat_decisions,
-        "everlight_policy_steps": policy.policy_steps,
-        "everlight_batch_calls": policy.batch_calls,
+        "everlight_policy_steps": sum(policy.policy_steps for policy in policies),
+        "everlight_batch_calls": sum(policy.batch_calls for policy in policies),
         "decisions_per_second": seat_decisions / elapsed,
         "games_per_hour": n * 3600 / elapsed,
         "attempted_games_per_hour": len(rows) * 3600 / elapsed,
@@ -463,24 +510,69 @@ def _summary(rows, deck_rows, args, timings, elapsed, policy, unknown_names) -> 
     return report
 
 
+def _side_temperature(args: argparse.Namespace, side: str) -> float:
+    override = getattr(args, f"{side}_temperature", None)
+    return args.temperature if override is None else override
+
+
+def _load_policies(args: argparse.Namespace, catalog):
+    from .sim_policy import BatchedFirstLight
+
+    weights = ROOT / "models" / "firstlight"
+    bundle_path = str(weights / "catalog_bundle.pt")
+    digests = {}
+    by_digest = {}
+    policies = []
+    settings = {"shared_network": False}
+    for side in ("a", "b"):
+        path = digest = temperature = legacy_names = policy = None
+        if side == "a" or args.b == "everlight":
+            selection = getattr(args, f"{side}_weights", None)
+            path = (
+                weights / "everlight.pt" if selection in (None, "everlight") else Path(selection).expanduser()
+            ).resolve()
+            if path not in digests:
+                try:
+                    with path.open("rb") as f:
+                        digests[path] = hashlib.file_digest(f, "sha256").hexdigest()
+                except OSError as exc:
+                    raise ValueError(f"cannot read --{side}-weights checkpoint {path}: {exc}") from exc
+            digest = digests[path]
+            temperature = _side_temperature(args, side)
+            legacy_names = getattr(args, f"{side}_legacy_names", False)
+            options = dict(temperature=temperature, decision_ticks=DECISION_TICKS, legacy_names=legacy_names)
+            shared = by_digest.get(digest)
+            if shared is None:
+                policy = BatchedFirstLight.load(str(path), bundle_path=bundle_path, catalog=catalog, **options)
+                by_digest[digest] = policy
+            else:
+                # A/B calls are sequential, and BatchedFirstLight restores the
+                # network's sampling settings after inference. Adapters, clocks
+                # and recurrent state belong to the independent wrapper.
+                policy = BatchedFirstLight(shared.net, shared.bundle, catalog=catalog, **options)
+                settings["shared_network"] = True
+        policies.append(policy)
+        settings.update({
+            f"{side}_weights": str(path) if path is not None else None,
+            f"{side}_weights_sha256": digest,
+            f"{side}_temperature": temperature,
+            f"{side}_legacy_names": legacy_names,
+        })
+    return tuple(policies), settings
+
+
 def run_duel(args: argparse.Namespace) -> dict:
     """Evaluate the parsed CLI configuration and return the report without writing it."""
     from cr_agent.state.tables import load_catalog
 
-    from .sim_policy import BatchedFirstLight
     from .sim_state import NameMap
 
     engine = _engine_module()
-    weights = ROOT / "models" / "firstlight"
-    if args.temperature:
+    if _side_temperature(args, "a") or (args.b == "everlight" and _side_temperature(args, "b")):
         import torch
 
         torch.manual_seed(args.seed % (2**64))
-    policy = BatchedFirstLight.load(
-        str(weights / "everlight.pt"), bundle_path=str(weights / "catalog_bundle.pt"),
-        catalog=load_catalog(str(ROOT / "configs" / "cards.yaml")),
-        temperature=args.temperature, decision_ticks=DECISION_TICKS,
-    )
+    policies, settings = _load_policies(args, load_catalog(str(ROOT / "configs" / "cards.yaml")))
     start = perf_counter()
     rows = []
     specs = _schedule(args.games, args.seed)
@@ -504,7 +596,9 @@ def run_duel(args: argparse.Namespace) -> dict:
             while remaining >= size:
                 offset = len(specs) - remaining
                 print(f"[duel] starting games {offset + 1}–{offset + size}/{len(specs)}", file=sys.stderr, flush=True)
-                rows.extend(_play_batch(vector, policy, bot, names, specs[offset : offset + size], decks, timings, args.games, start))
+                rows.extend(_play_batch(
+                    vector, policies, bot, names, specs[offset : offset + size], decks, timings, args.games, start
+                ))
                 remaining -= size
             unknown.update(names.unknown_counts)
             provenance = {
@@ -516,7 +610,7 @@ def run_duel(args: argparse.Namespace) -> dict:
             }
         size = remaining
     elapsed = perf_counter() - start
-    return _summary(rows, decks, args, timings, elapsed, policy, unknown) | {"engine": provenance}
+    return _summary(rows, decks, args, timings, elapsed, policies, unknown) | settings | {"engine": provenance}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -531,14 +625,22 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--tower-level", type=int, default=11)
     parser.add_argument("--seed", type=int, default=0)
     parser.add_argument("--out", type=Path, required=True)
-    parser.add_argument("--temperature", type=float, default=0.0)
+    parser.add_argument("--temperature", type=float, default=0.0, help="fallback temperature for both Everlight sides")
+    for side in ("a", "b"):
+        parser.add_argument(f"--{side}-weights", help="local checkpoint path or 'everlight' (default)")
+        parser.add_argument(f"--{side}-temperature", type=float, help="override --temperature on this side")
+        parser.add_argument(f"--{side}-legacy-names", action="store_true", help="use legacy adapter names on this side")
     args = parser.parse_args(argv)
     if args.games < 2 or args.games % 2:
         parser.error("--games must be a positive even number")
     if args.envs < 1 or args.level < 1 or args.tower_level < 1:
         parser.error("--envs, --level and --tower-level must be positive")
-    if not math.isfinite(args.temperature) or args.temperature < 0:
-        parser.error("--temperature must be finite and nonnegative")
+    for dest in ("temperature", "a_temperature", "b_temperature"):
+        temperature = getattr(args, dest)
+        if temperature is not None and (not math.isfinite(temperature) or temperature < 0):
+            parser.error(f"--{dest.replace('_', '-')} must be finite and nonnegative")
+    if args.b != "everlight" and (args.b_weights is not None or args.b_temperature is not None or args.b_legacy_names):
+        parser.error("B-side settings require --b everlight")
     missing = engine_unavailable_reason()
     if missing is not None:
         parser.error(missing)
