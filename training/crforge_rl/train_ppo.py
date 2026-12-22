@@ -59,6 +59,7 @@ DEFAULTS = {
     "actor_device": "cuda",
     "bf16": True,
     "league": [0.4, 0.3, 0.15, 0.15],
+    "deck_mix": [0.2, 0.3, 0.5],
     "vision_noise": True,
     "opponent_noise": False,
     "kl_initial": 0.05,
@@ -89,6 +90,7 @@ COLLECT_TIMEOUT = 4 * 3600.0  # generous per-iteration safety net
 MAX_SNAPSHOTS = 8
 ADAM_EPS = 1e-5
 POLICY_LR_WARMUP_STEPS = 20
+REPLAY_CHUNK = 8  # sequences per backward pass; bounds GPU memory
 KL_STOP_MULTIPLIER = 1.5
 ADVANTAGE_CLIP = 5.0
 
@@ -104,6 +106,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=DEFAULTS["bf16"])
     parser.add_argument("--league", type=float, nargs=4, default=DEFAULTS["league"],
                         help="opponent mix weights: current / everlight / snapshot / scripted")
+    parser.add_argument("--deck-mix", type=float, nargs=3, default=DEFAULTS["deck_mix"],
+                        metavar=("USER", "TRAIN", "RANDOM"),
+                        help="deck mix weights: USER_DECK / TRAIN_DECKS / random formal pool")
     parser.add_argument("--vision-noise", action=argparse.BooleanOptionalAction,
                         default=DEFAULTS["vision_noise"])
     parser.add_argument("--opponent-noise", action="store_true", default=DEFAULTS["opponent_noise"])
@@ -142,6 +147,7 @@ def _build_settings(args: argparse.Namespace) -> dict:
         "actor_device": args.actor_device,
         "bf16": args.bf16,
         "league": list(args.league),
+        "deck_mix": list(args.deck_mix),
         "vision_noise": args.vision_noise,
         "opponent_noise": args.opponent_noise,
         "kl_initial": args.kl_initial,
@@ -516,41 +522,51 @@ def _train_policy(net, policy_opt, segments: list[dict], settings: dict,
                 # No valid decisions: skip this minibatch (no divide by zero).
                 skipped_empty += 1
                 continue
-            outs = _replay_minibatch(net, mb, settings, device)
-            logp, old_logp, adv = outs["logp"], outs["old_logp"], outs["adv"]
-            valid, legal = outs["valid"], outs["legal"]
+            # Gradients accumulate over small chunks, weighted by their share of
+            # valid decisions, while only one chunk's graph is in memory.
+            policy_opt.zero_grad()
+            kl_value = policy_value = entropy_value = 0.0
+            ref_value = None
+            for start in range(0, len(mb), REPLAY_CHUNK):
+                chunk = mb[start:start + REPLAY_CHUNK]
+                if not any(bool(s["valid"].any()) for s in chunk):
+                    continue
+                outs = _replay_minibatch(net, chunk, settings, device)
+                logp, old_logp, adv = outs["logp"], outs["old_logp"], outs["adv"]
+                valid, legal = outs["valid"], outs["legal"]
+                share = int(valid.sum().item()) / n_valid
 
-            if first:
-                delta = torch.where(valid, logp - old_logp, torch.zeros_like(logp))
-                ratio_err = (delta[valid].exp() - 1.0).abs()
-                ratio_max = ratio_err.max().item()
-                ratio_mean = ratio_err.mean().item()
-                first = False
+                if first:
+                    delta = torch.where(valid, logp - old_logp, torch.zeros_like(logp))
+                    ratio_err = (delta[valid].exp() - 1.0).abs()
+                    ratio_max = ratio_err.max().item()
+                    ratio_mean = ratio_err.mean().item()
+                    first = False
 
-            policy_loss, approx_kl = policy_objective(logp, old_logp, adv, valid, settings["clip"])
-            ref_values = _reference_kl_tensor(mb, outs, device)
-            ref_kl = None
-            if ref_values is not None:
-                ref_kl = ref_values[legal].mean() if legal.any() else torch.zeros((), device=device)
-            entropy_term = outs["entropy"][valid].mean()
+                policy_loss, approx_kl = policy_objective(logp, old_logp, adv, valid, settings["clip"])
+                entropy_term = outs["entropy"][valid].mean()
+                loss = share * (policy_loss - settings["entropy_coef"] * entropy_term)
+                ref_values = _reference_kl_tensor(chunk, outs, device)
+                if ref_values is not None and legal.any():
+                    ref_kl = share * ref_values[legal].mean()
+                    ref_value = (ref_value or 0.0) + ref_kl.item()
+                    if kl_coef > 0:
+                        loss = loss + kl_coef * ref_kl
+                if not torch.isfinite(loss):
+                    raise RuntimeError(f"non-finite policy loss at iteration {iteration}")
+                kl_value += share * float(approx_kl.item())
+                policy_value += share * policy_loss.item()
+                entropy_value += share * entropy_term.item()
+                loss.backward()
+                del outs, loss
 
-            loss = policy_loss
-            if ref_kl is not None and kl_coef > 0:
-                loss = loss + kl_coef * ref_kl
-            loss = loss - settings["entropy_coef"] * entropy_term
-
-            if not torch.isfinite(loss):
-                raise RuntimeError(f"non-finite policy loss at iteration {iteration}")
-
-            kl_value = float(approx_kl.item())
             if kl_value > KL_STOP_MULTIPLIER * settings["target_kl"]:
-                # Check before backward/step: do not apply this update.
+                # Check before the optimizer step: do not apply this update.
+                policy_opt.zero_grad()
                 stopped_early = True
                 kl_trigger = kl_value
                 break
 
-            policy_opt.zero_grad()
-            loss.backward()
             for p in net.parameters():
                 if p.grad is not None and not torch.isfinite(p.grad).all():
                     raise RuntimeError(f"non-finite policy gradient at iteration {iteration}")
@@ -560,11 +576,11 @@ def _train_policy(net, policy_opt, segments: list[dict], settings: dict,
             policy_step += 1
 
             weight = float(n_valid)
-            totals["policy_loss"] += policy_loss.item() * weight
+            totals["policy_loss"] += policy_value * weight
             totals["approx_kl"] += kl_value * weight
-            totals["entropy"] += entropy_term.item() * weight
-            if ref_kl is not None:
-                totals["reference_kl"] += ref_kl.item() * weight
+            totals["entropy"] += entropy_value * weight
+            if ref_value is not None:
+                totals["reference_kl"] += ref_value * weight
                 ref_weight += n_valid
             valid_weight += n_valid
             minibatches_run += 1
@@ -602,6 +618,8 @@ def _aggregate_payloads(payloads: list[dict]) -> dict:
     games = []
     full = full_wait = full_legal = full_legal_gate_sum = 0.0
     mask = {}
+    fault_decks = []
+    fault_cards = defaultdict(int)
     rss = []
     allocated = []
     reserved = []
@@ -623,6 +641,11 @@ def _aggregate_payloads(payloads: list[dict]) -> dict:
         reserved.append(p["reserved"])
         actor_load.append(p.get("_actor_load_seconds", 0.0))
         actor_save.append(p.get("_actor_save_seconds", 0.0))
+        for entry in p.get("fault_decks", ()):
+            fault_decks.append(entry)
+            for key in ("learner", "opponent"):
+                for card in entry.get(key, ()):
+                    fault_cards[card] += 1
     opponent = defaultdict(lambda: defaultdict(int))
     total_plays = 0
     for kind, result, plays, _, _ in games:
@@ -640,6 +663,9 @@ def _aggregate_payloads(payloads: list[dict]) -> dict:
         "opponent_results": {k: dict(v) for k, v in sorted(opponent.items())},
         "plays_per_game": total_plays / len(games) if games else None,
         "full_elixir_wait_ratio": full_wait / full if full else None,
+        "faults": int(sum(p["full_counts"].get("fault", 0) for p in payloads)),
+        "fault_decks": fault_decks,
+        "fault_cards": dict(sorted(fault_cards.items())),
         "full_legal_decisions": int(full_legal),
         "gate_prob_full_legal_mean": full_legal_gate_sum / full_legal if full_legal else None,
         "mask_corrections": mask.get("projected", 0) + mask.get("closed_slot", 0),
@@ -835,6 +861,9 @@ def run(settings: dict) -> int:
                 "losses": agg["losses"],
                 "draws": agg["draws"],
                 "games": agg["games"],
+                "faults": agg["faults"],
+                "fault_decks": agg["fault_decks"],
+                "fault_cards": agg["fault_cards"],
                 "opponent_results": agg["opponent_results"],
                 "plays_per_game": agg["plays_per_game"],
                 "full_elixir_wait_ratio": agg["full_elixir_wait_ratio"],
@@ -880,6 +909,8 @@ def main(argv: list[str] | None = None) -> int:
         _parser().error("--actors, --envs must be positive and --iterations nonnegative")
     if args.epochs < 1 or args.minibatch_sequences < 1 or args.sequence_length < 1:
         _parser().error("--epochs, --minibatch-sequences, --sequence-length must be positive")
+    if len(args.deck_mix) != 3 or any(value < 0 for value in args.deck_mix) or sum(args.deck_mix) <= 0:
+        _parser().error("--deck-mix must be three nonnegative weights with a positive sum")
     if args.actor_device != "cpu" and not torch.cuda.is_available():
         print("[train] warning: --actor-device cuda but no CUDA device; actors will fail",
               file=sys.stderr, flush=True)

@@ -230,3 +230,60 @@ def test_cli_rejects_invalid_settings(tmp_path, capsys, games, extra, message):
         duel.main(["--b", "random", "--games", games, "--out", str(tmp_path / "duel.json"), *extra])
     assert exc.value.code == 2
     assert message in capsys.readouterr().err
+
+
+def test_deck_row_cache_builds_engine_table_once_and_memoizes():
+    from training.crforge_rl.decks import USER_DECK
+
+    raw_names = ["Giant", "Minions", "Musketeer", "Knight", "MiniPekka", "Archer", "Arrows", "Fireball"]
+    calls = 0
+
+    class Vector:
+        metadata = {"vocabulary": {"names": raw_names}}
+        vocabulary = raw_names
+
+        def card_types(self):
+            nonlocal calls
+            calls += 1
+            return list(range(len(raw_names)))
+
+    cache = duel.DeckRowCache(Vector())
+    assert calls == 1
+    first = cache(USER_DECK)
+    assert first == tuple(raw_names)
+    assert calls == 1
+    assert cache(USER_DECK) is first
+    assert cache.rows(USER_DECK) is first
+
+
+def test_evaluation_random_pairs_keep_physical_seat_decks_across_legs():
+    from training.crforge_rl import evaluate
+
+    random_pairs = [(("giant",), ("hog_rider",))]
+    pair_decks = [("giant",)]
+    specs = duel._schedule(2, 3)
+    assert [spec.a_seat for spec in specs] == [0, 1]
+    seat0 = evaluate._seat_decks_for("random", specs[0], pair_decks, random_pairs)
+    seat1 = evaluate._seat_decks_for("random", specs[1], pair_decks, random_pairs)
+    assert seat0 == seat1 == random_pairs[0]
+    # The learner's physical seat and deck swap between the pair's legs.
+    assert seat0[specs[0].a_seat] == ("giant",)
+    assert seat0[specs[1].a_seat] == ("hog_rider",)
+
+
+def test_evaluation_duel_vector_passes_physical_seat_decks_to_vector():
+    from training.crforge_rl.evaluate import _DuelVector
+
+    class FakeVector:
+        dones = [False, False]
+
+        def reset(self, seeds, deck0, deck1):
+            self.calls = (list(seeds), list(deck0), list(deck1))
+
+    fake = FakeVector()
+    specs = duel._schedule(2, 3)
+    seat_decks = [(("s0a",), ("s1a",)), (("s0b",), ("s1b",))]
+    vector = _DuelVector(fake, specs, seat_decks)
+    vector.reset([10, 11], None, None)
+    assert fake.calls == ([10, 11], [("s0a",), ("s0b",)], [("s1a",), ("s1b",)])
+    assert vector.full == [[[0, 0, 0], [0, 0, 0]], [[0, 0, 0], [0, 0, 0]]]

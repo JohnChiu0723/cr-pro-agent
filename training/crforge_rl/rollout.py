@@ -1,6 +1,6 @@
 """Spawn-safe crforge collection; only CPU tensors cross the process boundary."""
 
-from collections import defaultdict
+from collections import Counter, defaultdict
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
@@ -18,8 +18,8 @@ from cr_agent.policy.firstlight_v4.tensors import (
     concatenate_padded_tensor_records,
 )
 from cr_agent.state.tables import load_catalog
-from .decks import TRAIN_DECKS, USER_DECK
-from .duel import DECISION_TICKS, INSTALL, ROOT, TABLES, _deck_rows, _engine_module
+from .decks import DEFAULT_DECK_MIX, MIRROR_CHANCE, TRAIN_DECKS, USER_DECK, sample_matchup
+from .duel import DECISION_TICKS, INSTALL, ROOT, TABLES, DeckRowCache, _engine_module
 from .ppo_core import atomic_save, first_distribution, first_step, shaped_reward
 from .sim_policy import BatchedFirstLight, MaskStats, WAIT, encode_play, project_play
 from .sim_state import NameMap, SeatState, convert_observation
@@ -121,22 +121,29 @@ def _segment(rows):
 
 
 class Match:
-    def __init__(self, vector, bot, wrapper):
+    def __init__(self, vector, bot, wrapper, deck_cache=None):
         self.vector = vector
         self.bot = bot
         self.wrapper = wrapper
+        self.deck_cache = deck_cache if deck_cache is not None else DeckRowCache(vector)
         self.game_index = 0
         self.snapshot = None
+        self.own_deck = None
+        self.other_deck = None
         self.done = True
 
     def reset(self, kind, snapshot, seat, seed, own_deck, other_deck, settings):
         self.kind, self.snapshot, self.seat = kind, snapshot, seat
         self.game_seed = seed
+        self.own_deck = tuple(own_deck)
+        self.other_deck = tuple(other_deck)
         self.rng = np.random.default_rng(seed)
         self.noise = [VisionNoise(seed * 2 + i) if settings["vision_noise"] and
                       (i == seat or settings["opponent_noise"]) else None for i in range(2)]
-        self.vector.reset([seed], own_deck if seat == 0 else other_deck,
-                          other_deck if seat == 0 else own_deck)
+        own_rows = self.deck_cache(self.own_deck)
+        other_rows = self.deck_cache(self.other_deck)
+        self.vector.reset([seed], own_rows if seat == 0 else other_rows,
+                          other_rows if seat == 0 else own_rows)
         if self.vector.dones[0]:
             raise RuntimeError(f"crforge reset failed, seed={seed}: {self.vector.fault(0)}")
         self.seat_state = [SeatState(), SeatState()]
@@ -234,7 +241,8 @@ def _commands(rows, step, stats):
     return valid, has_legal
 
 
-def collect(matches, names, pools, settings, models, paths, rng, actor, iteration, pipe, record_policy):
+def collect(matches, names, pools, settings, models, paths, rng, actor, iteration, pipe, record_policy,
+            deck_counts=None):
     device = next(models["current"].parameters()).device
     bf16 = settings["bf16"]
     snapshot_path, snapshots = paths
@@ -242,7 +250,10 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
     limits = [quota + (i < extra) for i in range(len(matches))]
     rows_by_stream = [[] for _ in matches]
     segments = [[] for _ in matches]
-    games, timing = [], defaultdict(float)
+    games, fault_decks, timing = [], [], defaultdict(float)
+    deck_mix = settings.get("deck_mix", DEFAULT_DECK_MIX)
+    if deck_counts is None:
+        deck_counts = Counter()
     resolver = CleanFeatures(matches[0].vector)
     mask_stats = MaskStats()
     counts = defaultdict(float)
@@ -250,7 +261,8 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
     need_ref = record_policy and (settings["kl_initial"] > 0 or settings["kl_min"] > 0)
     max_games = TRAIN_SEED_LIMIT // (settings["actors"] * settings["envs"])
     # Absolute iteration blocks keep the seed namespace disjoint across resume.
-    games_per_rollout = settings["decisions_per_actor"] + 1
+    # One environment starts at most one game per decision of its own quota.
+    games_per_rollout = max(limits)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     start = perf_counter()
@@ -288,9 +300,14 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                     raise RuntimeError("training seed namespace exhausted")
                 seed = training_seed(settings["seed"], episode_id * settings["actors"] * len(matches)
                                      + actor * len(matches) + i)
-                deck = pools[0] if rng.random() < .5 else rng.choice(pools[1:])
+                learner_deck, opponent_deck = sample_matchup(
+                    rng, deck_mix, deck_counts, MIRROR_CHANCE,
+                )
+                for sampled in (learner_deck, opponent_deck):
+                    for card in sampled:
+                        deck_counts[card] += 1
                 m.reset(kind, active_snapshot if kind == "snapshot" else None, rng.randrange(2),
-                        seed, pools[0], deck, settings)
+                        seed, learner_deck, opponent_deck, settings)
             m.vector.actions.fill(WAIT)
             other = 1 - m.seat
             learner = (m, m.seat, m.encode(m.seat, names))
@@ -371,11 +388,26 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
             features, phi = resolver(vector, side, vector.info(0), settings)
             vector.step()
             info = vector.info(0)
-            if info["fault"] or info["truncated"]:
-                raise RuntimeError(f"crforge fault/truncation seed={m.game_seed}, info={info}: {vector.fault(0)}")
-            m.done = bool(vector.dones[0])
+            broken = bool(info["fault"] or info["truncated"])
+            m.done = broken or bool(vector.dones[0])
             terminal = None
-            if m.done:
+            if broken:
+                # One refused battle must not end an overnight run. It has no result:
+                # close the stream with zero reward and keep the row out of the policy loss.
+                counts["fault"] += 1
+                if info["fault"]:
+                    fault_decks.append({
+                        "learner": list(m.own_deck),
+                        "opponent": list(m.other_deck),
+                        "seed": m.game_seed,
+                        "kind": m.kind,
+                    })
+                if counts["fault"] > max(5, 0.02 * sum(limits)):
+                    raise RuntimeError(f"too many crforge faults, last seed={m.game_seed}: {vector.fault(0)}")
+                terminal = phi
+                after = 0.
+                learner_valid[j] = False
+            elif m.done:
                 # The other seat's enemy_play_count counts accepted, executed plays.
                 plays = vector.schema.field(vector.observations[0, 1 - side], "enemy_play_count")
                 winner = info["winner"]
@@ -404,7 +436,8 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
     streams = [{"segments": seq, "bootstrap": None if m.done else
                 resolver(m.vector, m.seat, m.vector.info(0), settings)[0]}
                for m, seq in zip(matches, segments, strict=True)]
-    return {"streams": streams, "games": games, "timing": dict(timing),
+    return {"streams": streams, "games": games, "fault_decks": fault_decks,
+            "timing": dict(timing),
             "decisions": sum(limits), "full_counts": dict(counts), "mask_stats": vars(mask_stats),
             "seconds": perf_counter() - start, "rss_bytes": process_rss(),
             "allocated": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
@@ -439,9 +472,10 @@ def actor_main(pipe, actor, settings, scratch):
                     1, 1, install=INSTALL, tables=TABLES, config=config, fields=True,
                     jvm_args=("-Xmx1500m", "-XX:ActiveProcessorCount=2"),
                 ))
-                matches.append(Match(v, engine.ScriptedBot().bind(v), wrapper))
+                matches.append(Match(v, engine.ScriptedBot().bind(v), wrapper, DeckRowCache(v)))
             names = NameMap(v.metadata)
-            pools = [_deck_rows(v, deck) for deck in (USER_DECK, *TRAIN_DECKS)]
+            pools = [USER_DECK, *TRAIN_DECKS]
+            deck_counts = Counter()
             pipe.send(("ready", None))
             while (cmd := pipe.recv()) != "stop":
                 iteration, weightfile, snapshots, record_policy = cmd
@@ -458,7 +492,7 @@ def actor_main(pipe, actor, settings, scratch):
                     model.refresh_rollout_static_memory()
                 load_seconds = perf_counter() - started
                 result, snapshot = collect(matches, names, pools, settings, models, (snapshot, snapshots),
-                                           rng, actor, iteration, pipe, record_policy)
+                                           rng, actor, iteration, pipe, record_policy, deck_counts)
                 if result is None:
                     return
                 artifact = Path(scratch) / f"actor-{actor}.pt"

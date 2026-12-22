@@ -275,9 +275,9 @@ def test_kl_stop_skips_update_and_lr_warmup(monkeypatch):
         }
 
     seg = {
-        "action": torch.zeros(16, 3, dtype=torch.long),
-        "valid": torch.ones(16, dtype=torch.bool),
-        "logp": torch.zeros(16), "candidate_logp": torch.zeros(16), "adv": torch.zeros(16),
+        "action": torch.zeros(2, 3, dtype=torch.long),
+        "valid": torch.ones(2, dtype=torch.bool),
+        "logp": torch.zeros(2), "candidate_logp": torch.zeros(2), "adv": torch.zeros(2),
     }
     settings = {
         "seed": 0, "epochs": 1, "minibatch_sequences": 1, "clip": .1,
@@ -307,6 +307,50 @@ def test_kl_stop_skips_update_and_lr_warmup(monkeypatch):
     assert result["minibatches_run"] == 2
     assert result["policy_step"] == 2
     assert opt.param_groups[0]["lr"] == pytest.approx(settings["policy_lr"] * 2 / 20)
+
+
+def test_chunked_policy_update_equals_whole_minibatch(monkeypatch):
+    from torch import nn
+    from training.crforge_rl import train_ppo
+
+    class DummyNet(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.p = nn.Parameter(torch.tensor([.01, -.02]))
+
+        def refresh_rollout_static_memory(self):
+            pass
+
+    generator = torch.Generator().manual_seed(3)
+    segments = [{"action": torch.zeros(4, 3, dtype=torch.long), "x": torch.randn(4, 2, generator=generator),
+                 "valid": torch.rand(4, generator=generator) > .3, "adv": torch.randn(4, generator=generator)}
+                for _ in range(5)]
+    segments.append(dict(segments[0], valid=torch.zeros(4, dtype=torch.bool)))
+
+    def replay(net, chunk, settings, device):
+        x, valid, adv = (torch.cat([s[k] for s in chunk]) for k in ("x", "valid", "adv"))
+        n = len(valid)
+        return {"logp": x @ net.p, "old_logp": torch.zeros(n), "adv": adv, "valid": valid, "legal": valid,
+                "entropy": (x @ net.p) ** 2, "gate": torch.zeros(n, 2), "candidate": torch.zeros(n, 6),
+                "location": torch.zeros(n, 576), "grid": torch.zeros(n, dtype=torch.bool),
+                "actions_flat": torch.zeros(n, 3, dtype=torch.long)}
+
+    monkeypatch.setattr(train_ppo, "_replay_minibatch", replay)
+    monkeypatch.setattr(train_ppo, "_reference_kl_tensor", lambda *a, **k: None)
+    monkeypatch.setattr(train_ppo, "_post_update_kl", lambda *a, **k: {})
+    settings = {"seed": 0, "epochs": 1, "minibatch_sequences": 6, "clip": .1, "kl_initial": 0., "kl_min": 0.,
+                "kl_anneal": 1000, "target_kl": 1., "entropy_coef": .01, "bf16": False, "policy_lr": 1.}
+    updated = []
+    for size in (1, 4, 6):
+        monkeypatch.setattr(train_ppo, "REPLAY_CHUNK", size)
+        net = DummyNet()
+        result = train_ppo._train_policy(net, torch.optim.SGD(net.parameters(), lr=1.), list(segments), settings,
+                                         torch.device("cpu"), 0)
+        assert result["minibatches_run"] == 1
+        updated.append((net.p.detach().clone(), result["approx_kl"], result["policy_loss"]))
+    for params, kl, loss in updated[1:]:
+        assert torch.allclose(params, updated[0][0], atol=1e-6)
+        assert kl == pytest.approx(updated[0][1], abs=1e-6) and loss == pytest.approx(updated[0][2], abs=1e-6)
 
 
 def test_cached_adapter_encode_matches_base_field_by_field(everlight):
@@ -421,3 +465,153 @@ def test_snapshot_prune_defers_locked_file(tmp_path, monkeypatch):
     train_ppo._prune_snapshots(tmp_path)
     assert len(train_ppo._snapshot_list(tmp_path)) == 8
     assert not (tmp_path / "snapshot-0.pt").exists()
+
+
+def test_card_pool_matches_inventory_catalog_and_policy_vocabulary():
+    import json
+
+    from cr_agent.policy.firstlight_names import _adapter_names
+    from cr_agent.policy.firstlight_v4.build import load_catalog_bundle
+    from cr_agent.state.tables import load_catalog
+    from training.crforge_rl.decks import (
+        CARD_POOL_PATH,
+        DEFAULT_POOL,
+        EVENT_CARD_PREFIXES,
+        EVENT_CARDS,
+    )
+    from training.crforge_rl.duel import ROOT
+
+    inventory = json.loads((ROOT / "runs/crforge/coverage/inventory.json").read_text(encoding="utf-8"))
+    catalog = load_catalog(str(ROOT / "configs/cards.yaml"))
+    bundle = load_catalog_bundle()
+    adapter = _adapter_names(dict(bundle["name_to_vocab"]), catalog)
+    vocabulary = {name for name, vocab_id in adapter.items() if vocab_id >= 2}
+    formal = set(inventory["sim"]) & set(catalog.cards) & vocabulary
+    excluded = {
+        name for name in formal
+        if name.startswith(EVENT_CARD_PREFIXES) or name in EVENT_CARDS
+    }
+    data = json.loads(CARD_POOL_PATH.read_text(encoding="utf-8"))
+    fault_excluded = set(data.get("excluded_fault", {}))
+    assert set(DEFAULT_POOL.names) == formal - excluded - fault_excluded
+    assert not (set(DEFAULT_POOL.names) & (excluded | fault_excluded))
+    for card in DEFAULT_POOL:
+        stats = catalog.cards[card.name]
+        assert (card.cost, card.kind, card.champion) == (
+            int(stats.cost), stats.kind, bool(stats.is_champion)
+        )
+
+
+def test_random_decks_obey_rules_and_cover_every_formal_card():
+    from collections import Counter
+    from random import Random
+
+    from training.crforge_rl.decks import DEFAULT_POOL, sample_deck
+
+    rng = Random(20261222)
+    counts = Counter()
+    seen = Counter()
+    for _ in range(5000):
+        deck = sample_deck(rng, counts)
+        assert len(deck) == 8 and len(set(deck)) == 8
+        assert set(deck) <= set(DEFAULT_POOL.names)
+        assert DEFAULT_POOL.validate(deck)
+        cards = [DEFAULT_POOL.by_name[name] for name in deck]
+        spells = [card for card in cards if card.kind == "spell"]
+        assert 1 <= len(spells) <= 3
+        assert any(card.cost <= 3 for card in spells)
+        assert sum(card.kind == "building" for card in cards) <= 2
+        assert any(card.win_condition for card in cards)
+        assert sum(
+            0.5 if card.kind == "spell" else 1.0
+            for card in cards if card.air_defense
+        ) >= 2.0
+        assert 2.6 <= sum(card.cost for card in cards) / 8 <= 4.6
+        assert sum(card.champion for card in cards) <= 1
+        seen.update(deck)
+        counts.update(deck)
+    assert set(seen) == set(DEFAULT_POOL.names)
+    assert min(seen.values()) >= 60
+    # The deterministic sampling is reproducible for the same rng seed.
+    assert [sample_deck(Random(9)) for _ in range(1)] == [sample_deck(Random(9))]
+
+
+def test_training_deck_mix_and_mirror_chance():
+    from collections import Counter
+    from random import Random
+
+    from training.crforge_rl.decks import (
+        DEFAULT_DECK_MIX,
+        TRAIN_DECKS,
+        USER_DECK,
+        sample_matchup,
+        sample_training_deck,
+    )
+
+    assert DEFAULT_DECK_MIX == pytest.approx((0.2, 0.3, 0.5))
+    rng = Random(123)
+    counts = Counter()
+    kinds = Counter()
+    for _ in range(5000):
+        deck = sample_training_deck(rng, DEFAULT_DECK_MIX, counts)
+        if deck == USER_DECK:
+            kinds["user"] += 1
+        elif deck in TRAIN_DECKS:
+            kinds["train"] += 1
+        else:
+            kinds["random"] += 1
+            counts.update(deck)
+    assert 0.18 <= kinds["user"] / 5000 <= 0.22
+    assert 0.28 <= kinds["train"] / 5000 <= 0.32
+    assert 0.48 <= kinds["random"] / 5000 <= 0.52
+
+    rng = Random(456)
+    mirrors = 0
+    total = 4000
+    for _ in range(total):
+        learner, opponent = sample_matchup(rng, (0.0, 0.0, 1.0))
+        mirrors += learner == opponent
+    assert 0.23 <= mirrors / total <= 0.27
+
+
+def test_train_deck_mix_settings_and_fault_payload_metrics(tmp_path):
+    from training.crforge_rl import train_ppo
+
+    args = train_ppo._parser().parse_args([
+        "--actors", "1", "--envs", "1", "--iterations", "0",
+        "--deck-mix", "0.1", "0.2", "0.7", "--out", str(tmp_path / "out"),
+    ])
+    settings = train_ppo._build_settings(args)
+    assert settings["deck_mix"] == pytest.approx([0.1, 0.2, 0.7])
+    assert train_ppo.DEFAULTS["deck_mix"] == pytest.approx([0.2, 0.3, 0.5])
+
+    payload = {
+        "timing": {}, "games": [], "full_counts": {}, "mask_stats": {},
+        "rss_bytes": None, "allocated": None, "reserved": None,
+        "decisions": 0,
+        "fault_decks": [{
+            "learner": ["knight", "giant"], "opponent": ["zap", "giant"],
+            "seed": 7, "kind": "everlight",
+        }],
+    }
+    agg = train_ppo._aggregate_payloads([payload])
+    assert agg["fault_decks"] == payload["fault_decks"]
+    assert agg["fault_cards"] == {"giant": 2, "knight": 1, "zap": 1}
+
+
+def test_evaluation_random_opponent_decks_are_eval_seeded_and_valid():
+    from training.crforge_rl import evaluate
+    from training.crforge_rl.decks import DEFAULT_POOL
+
+    assert "random" in evaluate.OPPONENTS
+    first = evaluate._random_deck_pairs(4, 7)
+    second = evaluate._random_deck_pairs(4, 7)
+    other = evaluate._random_deck_pairs(4, 8)
+    assert first == second
+    assert first != other
+    assert evaluate.EVAL_DECK_SEED_START >= evaluate.EVAL_SEED_STOP
+    assert evaluate.EVAL_DECK_SEED_START > 2**30
+    for pair in first:
+        assert len(pair) == 2
+        for deck in pair:
+            assert DEFAULT_POOL.validate(deck)

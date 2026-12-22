@@ -331,3 +331,59 @@ def test_real_batched_everlight_agrees_with_live_single_seat(observation, names)
         expected = (0 if command.kind == "wait" else
                     encode_play(command.card_slot, int(command.target_x), int(command.target_y)))
         assert observed[i] == expected
+
+
+def test_card_pool_matches_live_engine_inventory():
+    from training.crforge_rl.duel import engine_unavailable_reason
+
+    reason = engine_unavailable_reason()
+    if reason:
+        pytest.skip(reason)
+    run = subprocess.run(
+        [sys.executable, "-c",
+         "import runpy,sys; runpy.run_path(sys.argv[1])['_exercise_card_pool_engine']()",
+         str(Path(__file__).resolve())],
+        capture_output=True, text=True, timeout=120, check=False,
+        cwd=Path(__file__).resolve().parents[1],
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+
+
+def _exercise_card_pool_engine():
+    import json
+
+    from cr_agent.policy.firstlight_names import _adapter_names
+    from cr_agent.policy.firstlight_v4.build import load_catalog_bundle
+    from cr_agent.state.tables import load_catalog
+    from training.crforge_rl.decks import (
+        CARD_POOL_PATH,
+        DEFAULT_POOL,
+        EVENT_CARDS,
+        EVENT_CARD_PREFIXES,
+    )
+    from training.crforge_rl.duel import ROOT, DeckRowCache, open_engine
+
+    catalog = load_catalog(str(ROOT / "configs/cards.yaml"))
+    bundle = load_catalog_bundle()
+    vocabulary = {
+        name for name, vocab_id in _adapter_names(dict(bundle["name_to_vocab"]), catalog).items()
+        if vocab_id >= 2
+    }
+    with open_engine() as vector:
+        names = NameMap(vector.metadata)
+        engine_names = set()
+        for card in vector.card_types():
+            name = names.resolve(card)
+            if name is not None:
+                engine_names.add(name)
+        formal = engine_names & set(catalog.cards) & vocabulary
+        excluded = {
+            name for name in formal
+            if name.startswith(EVENT_CARD_PREFIXES) or name in EVENT_CARDS
+        }
+        fault_excluded = set(json.loads(CARD_POOL_PATH.read_text(encoding="utf-8")).get("excluded_fault", {}))
+        assert set(DEFAULT_POOL.names) == formal - excluded - fault_excluded
+        cache = DeckRowCache(vector)
+        for name in DEFAULT_POOL.names:
+            row = cache.resolve(name)
+            assert isinstance(row, str) and row

@@ -136,6 +136,67 @@ def _deck_rows(vector, deck: tuple[str, ...]) -> tuple[str, ...]:
     return tuple(result)
 
 
+class DeckRowCache:
+    """Cache catalog card names -> engine deck rows for one vector.
+
+    The engine vocabulary and NameMap are built once; each card name and each
+    sampled deck tuple is memoized so per-game random decks do not rebuild the
+    full table.
+    """
+
+    def __init__(self, vector):
+        from .sim_state import NameMap
+
+        self.names = NameMap(vector.metadata)
+        self._rows: dict[str, str] = {}
+        self._canonical: dict[str, list[str]] = {}
+        for card in vector.card_types():
+            row = vector.vocabulary[card]
+            self._rows[_card_key(row)] = row
+            name = self.names.resolve(card)
+            if name is not None:
+                self._canonical.setdefault(_card_key(name), []).append(row)
+        self._cards: dict[str, str] = {}
+        self._decks: dict[tuple[str, ...], tuple[str, ...]] = {}
+
+    def resolve(self, name: str) -> str:
+        cached = self._cards.get(name)
+        if cached is not None:
+            return cached
+        key = _card_key(name)
+        if key in self._rows:
+            row = self._rows[key]
+        else:
+            alias = self.names.aliases.get(name.casefold().replace("-", "_").replace(" ", "_"), name)
+            choices = self._canonical.get(_card_key(alias), ())
+            if not choices:
+                raise ValueError(f"unknown deck card: {name}")
+            if len(choices) == 1:
+                row = choices[0]
+            else:
+                # A card with multiple engine rows (base row plus form rows)
+                # has no unique alias. Prefer the shortest/base row name so
+                # random decks stay deterministic; the full mapping is kept
+                # in inventory.json for explicit inspection.
+                row = min(choices, key=lambda choice: (len(_card_key(choice)), choice))
+        self._cards[name] = row
+        return row
+
+    def __call__(self, deck: tuple[str, ...]) -> tuple[str, ...]:
+        deck = tuple(deck)
+        cached = self._decks.get(deck)
+        if cached is not None:
+            return cached
+        result = tuple(self.resolve(name) for name in deck)
+        if len(set(result)) != 8:
+            raise ValueError(f"duplicate deck card: {deck}")
+        self._decks[deck] = result
+        return result
+
+    # Convenience alias used by callers that prefer an explicit method name.
+    rows = __call__
+
+
 def wilson95(wins: int, games: int) -> list[float] | None:
     """Two-sided Wilson interval for wins / valid games (a draw is not a win)."""
     if not games:

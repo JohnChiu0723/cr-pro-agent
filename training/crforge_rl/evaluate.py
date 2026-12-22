@@ -13,13 +13,16 @@ from random import Random
 from time import perf_counter
 
 from . import duel
-from .decks import EVAL_DECKS, USER_DECK
+from .decks import EVAL_DECKS, USER_DECK, sample_deck
 from .vision_noise import NoiseConfig, VisionNoise
 
 
 EVAL_SEED_START = 2**30
 EVAL_SEED_STOP = 2**31
-OPPONENTS = ("everlight", "scripted", "heldout")
+# Evaluation-only random-deck RNG, outside both the training namespace
+# [0, 2**30) and the evaluation battle-seed partition [2**30, 2**31).
+EVAL_DECK_SEED_START = 3 * 2**30
+OPPONENTS = ("everlight", "scripted", "heldout", "random")
 
 
 def evaluation_schedule(games: int, seed: int) -> list[duel._GameSpec]:
@@ -68,11 +71,11 @@ class _ActorView:
 class _DuelVector:
     """Add per-game decks and full-elixir opportunity counts to the duel vector."""
 
-    def __init__(self, vector, specs, user_rows, opponent_rows):
+    def __init__(self, vector, specs, seat_decks):
         self._vector = vector
         self._specs = specs
-        self._user_rows = user_rows
-        self._opponent_rows = opponent_rows
+        # One (seat-0 rows, seat-1 rows) pair per environment/spec.
+        self._seat_decks = seat_decks
         self._live = set()
         # [full decisions, waits at full, full decisions with a legal card play]
         self.full = [[[0, 0, 0] for _ in range(2)] for _ in specs]
@@ -81,10 +84,8 @@ class _DuelVector:
         return getattr(self._vector, name)
 
     def reset(self, seeds, _deck0, _deck1):
-        decks = ([], [])
-        for spec, other in zip(self._specs, self._opponent_rows, strict=True):
-            decks[spec.a_seat].append(self._user_rows)
-            decks[1 - spec.a_seat].append(other)
+        decks = ([pair[0] for pair in self._seat_decks],
+                 [pair[1] for pair in self._seat_decks])
         self._vector.reset(seeds, *decks)
         self._live = {env for env in range(len(seeds)) if not self.dones[env]}
 
@@ -189,6 +190,35 @@ def _holdout_decks(pairs: int, seed: int):
     return decks[:pairs]
 
 
+def _random_deck_pairs(pairs: int, seed: int):
+    """Sample two invariant physical-seat decks per seed pair with an eval-only RNG."""
+    rng = Random(EVAL_DECK_SEED_START + seed)
+    counts: dict[str, int] = {}
+    result = []
+    for _ in range(pairs):
+        first = sample_deck(rng, counts)
+        for card in first:
+            counts[card] = counts.get(card, 0) + 1
+        second = sample_deck(rng, counts)
+        for card in second:
+            counts[card] = counts.get(card, 0) + 1
+        result.append((first, second))
+    return result
+
+
+def _seat_decks_for(opponent: str, spec, pair_decks, random_pairs):
+    """Return physical seat-0 and seat-1 catalog decks for one scheduled game."""
+    pair = spec.index // 2
+    if opponent == "random":
+        # Both legs of a pair keep the same physical-seat decks; the swapped
+        # a_seat therefore swaps which policy controls each deck.
+        return random_pairs[pair]
+    other = pair_decks[pair]
+    if opponent == "heldout" and spec.a_seat == 1:
+        return other, USER_DECK
+    return USER_DECK, other
+
+
 def _run_cell(options: _Options, cell: _Cell) -> dict:
     from .sim_state import NameMap
 
@@ -211,10 +241,15 @@ def _run_cell(options: _Options, cell: _Cell) -> dict:
     noise_a = NoiseConfig() if cell.noisy else None
     noise_b = noise_a if options.noise_opponent and b is not None else None
     specs = evaluation_schedule(2 * options.pairs, options.seed)
+    random_pairs = (
+        _random_deck_pairs(options.pairs, options.seed)
+        if cell.opponent == "random" else None
+    )
     pair_decks = (
         _holdout_decks(options.pairs, options.seed)
         if cell.opponent == "heldout" else [USER_DECK] * options.pairs
     )
+
     rows = []
     timings = {"sim": 0.0, "encode": 0.0}
     start = perf_counter()
@@ -226,12 +261,16 @@ def _run_cell(options: _Options, cell: _Cell) -> dict:
         with duel.open_engine(size, level=11, tower_level=11) as vector:
             names = NameMap(vector.metadata)
             bot = duel._engine_module().ScriptedBot().bind(vector) if b is None else None
-            own = duel._deck_rows(vector, USER_DECK)
-            other = {deck: duel._deck_rows(vector, deck) for deck in dict.fromkeys(pair_decks)}
+            deck_cache = duel.DeckRowCache(vector)
+            own = deck_cache(USER_DECK)
             while offset + size <= len(specs):
                 batch = specs[offset:offset + size]
-                opponents = [pair_decks[spec.index // 2] for spec in batch]
-                measured = _DuelVector(vector, batch, own, [other[deck] for deck in opponents])
+                batch_decks = [
+                    _seat_decks_for(cell.opponent, spec, pair_decks, random_pairs)
+                    for spec in batch
+                ]
+                batch_rows = [(deck_cache(pair[0]), deck_cache(pair[1])) for pair in batch_decks]
+                measured = _DuelVector(vector, batch, batch_rows)
                 policies = (_ActorView(a, batch, 0, noise_a), _ActorView(b, batch, 1, noise_b) if b else None)
                 played = duel._play_batch(
                     measured, policies, bot, names, batch, (own, own), timings, len(specs), start,
@@ -239,7 +278,13 @@ def _run_cell(options: _Options, cell: _Cell) -> dict:
                 for row in played:
                     env = row["game"] - 1 - offset
                     seat = row["a_seat"]
-                    row["opponent_deck"] = opponents[env]
+                    seat0, seat1 = batch_decks[env]
+                    learner_deck = seat0 if seat == 0 else seat1
+                    opponent_deck = seat1 if seat == 0 else seat0
+                    row["learner_deck"] = tuple(learner_deck)
+                    row["opponent_deck"] = tuple(opponent_deck)
+                    row["decks"] = {"a": tuple(learner_deck), "b": tuple(opponent_deck)}
+                    row["seat_decks"] = {"0": tuple(seat0), "1": tuple(seat1)}
                     for side, physical in (("a", seat), ("b", 1 - seat)):
                         full, waits, eligible = measured.full[env][physical]
                         row[side].update(

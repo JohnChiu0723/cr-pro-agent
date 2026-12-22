@@ -1,0 +1,1237 @@
+{
+  "description": "Formal crforge card pool: engine inventory sim keys \u2229 configs/cards.yaml \u2229 policy adapter vocabulary (id >= 2), excluding event cards and cards that fault the engine.",
+  "pool_version": 1,
+  "excluded_event": [
+    "super_*",
+    "party_*",
+    "raging_prince",
+    "terry",
+    "santa_hog_rider",
+    "elixir_blob",
+    "elixir_golemite",
+    "\u5854\u5175:tower_princess,dagger_duchess,cannoneer"
+  ],
+  "excluded_fault": {},
+  "cards": [
+    {
+      "name": "archer_queen",
+      "cost": 5,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": true,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 1.368145
+    },
+    {
+      "name": "archers",
+      "cost": 3,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.692748
+    },
+    {
+      "name": "arrows",
+      "cost": 3,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.179791
+    },
+    {
+      "name": "baby_dragon",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": true,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.737812
+    },
+    {
+      "name": "balloon",
+      "cost": 5,
+      "kind": "troop",
+      "air_unit": true,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 0.831954
+    },
+    {
+      "name": "bandit",
+      "cost": 3,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.18062
+    },
+    {
+      "name": "barbarian_barrel",
+      "cost": 2,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 0.201156
+    },
+    {
+      "name": "barbarian_hut",
+      "cost": 6,
+      "kind": "building",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.752335
+    },
+    {
+      "name": "barbarians",
+      "cost": 5,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.381285
+    },
+    {
+      "name": "bats",
+      "cost": 2,
+      "kind": "troop",
+      "air_unit": true,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.659724
+    },
+    {
+      "name": "battle_healer",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.28098
+    },
+    {
+      "name": "battle_ram",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 0.80448
+    },
+    {
+      "name": "berserker",
+      "cost": 2,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.156788
+    },
+    {
+      "name": "bomb_tower",
+      "cost": 4,
+      "kind": "building",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.520037
+    },
+    {
+      "name": "bomber",
+      "cost": 2,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.114824
+    },
+    {
+      "name": "boss_bandit",
+      "cost": 6,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": true,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 2.390958
+    },
+    {
+      "name": "bowler",
+      "cost": 5,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.364725
+    },
+    {
+      "name": "cannon",
+      "cost": 3,
+      "kind": "building",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.407926
+    },
+    {
+      "name": "cannon_cart",
+      "cost": 5,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.388981
+    },
+    {
+      "name": "clone",
+      "cost": 3,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 0.208349
+    },
+    {
+      "name": "dark_prince",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.267343
+    },
+    {
+      "name": "dart_goblin",
+      "cost": 3,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.681645
+    },
+    {
+      "name": "earthquake",
+      "cost": 3,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 0.209506
+    },
+    {
+      "name": "electro_dragon",
+      "cost": 5,
+      "kind": "troop",
+      "air_unit": true,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.808256
+    },
+    {
+      "name": "electro_giant",
+      "cost": 7,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 1.002377
+    },
+    {
+      "name": "electro_spirit",
+      "cost": 1,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.633925
+    },
+    {
+      "name": "electro_wizard",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.71902
+    },
+    {
+      "name": "elite_barbarians",
+      "cost": 6,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.469251
+    },
+    {
+      "name": "elixir_collector",
+      "cost": 6,
+      "kind": "building",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.755384
+    },
+    {
+      "name": "elixir_golem",
+      "cost": 3,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.218463
+    },
+    {
+      "name": "executioner",
+      "cost": 5,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.826208
+    },
+    {
+      "name": "fire_spirit",
+      "cost": 1,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.627385
+    },
+    {
+      "name": "fireball",
+      "cost": 4,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 1.051195
+    },
+    {
+      "name": "firecracker",
+      "cost": 3,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.701082
+    },
+    {
+      "name": "fisherman",
+      "cost": 3,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.164278
+    },
+    {
+      "name": "flying_machine",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": true,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.721451
+    },
+    {
+      "name": "freeze",
+      "cost": 4,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 1.050687
+    },
+    {
+      "name": "furnace",
+      "cost": 4,
+      "kind": "building",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.875583
+    },
+    {
+      "name": "giant",
+      "cost": 5,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 0.867864
+    },
+    {
+      "name": "giant_skeleton",
+      "cost": 6,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.612169
+    },
+    {
+      "name": "giant_snowball",
+      "cost": 2,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.161323
+    },
+    {
+      "name": "goblin_barrel",
+      "cost": 3,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 0.136975
+    },
+    {
+      "name": "goblin_cage",
+      "cost": 4,
+      "kind": "building",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.594291
+    },
+    {
+      "name": "goblin_curse",
+      "cost": 2,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 0.194496
+    },
+    {
+      "name": "goblin_demolisher",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.269884
+    },
+    {
+      "name": "goblin_drill",
+      "cost": 4,
+      "kind": "building",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 0.952679
+    },
+    {
+      "name": "goblin_gang",
+      "cost": 3,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.661104
+    },
+    {
+      "name": "goblin_giant",
+      "cost": 6,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 0.896075
+    },
+    {
+      "name": "goblin_hut",
+      "cost": 5,
+      "kind": "building",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.932877
+    },
+    {
+      "name": "goblin_machine",
+      "cost": 5,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.359257
+    },
+    {
+      "name": "goblins",
+      "cost": 2,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.171162
+    },
+    {
+      "name": "goblinstein",
+      "cost": 5,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": true,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 2.260719
+    },
+    {
+      "name": "golden_knight",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": true,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 2.167518
+    },
+    {
+      "name": "golem",
+      "cost": 8,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 1.191732
+    },
+    {
+      "name": "graveyard",
+      "cost": 5,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 0.935254
+    },
+    {
+      "name": "guards",
+      "cost": 3,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.197944
+    },
+    {
+      "name": "heal_spirit",
+      "cost": 1,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.121628
+    },
+    {
+      "name": "hog_rider",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 0.804118
+    },
+    {
+      "name": "hunter",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.717212
+    },
+    {
+      "name": "ice_golem",
+      "cost": 2,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.153949
+    },
+    {
+      "name": "ice_spirit",
+      "cost": 1,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.657001
+    },
+    {
+      "name": "ice_wizard",
+      "cost": 3,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.664824
+    },
+    {
+      "name": "inferno_dragon",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": true,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.754906
+    },
+    {
+      "name": "inferno_tower",
+      "cost": 5,
+      "kind": "building",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.920166
+    },
+    {
+      "name": "knight",
+      "cost": 3,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.218957
+    },
+    {
+      "name": "lava_hound",
+      "cost": 7,
+      "kind": "troop",
+      "air_unit": true,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 1.059371
+    },
+    {
+      "name": "lightning",
+      "cost": 6,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 1.288602
+    },
+    {
+      "name": "little_prince",
+      "cost": 3,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": true,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 2.044865
+    },
+    {
+      "name": "lumberjack",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.274357
+    },
+    {
+      "name": "magic_archer",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.720414
+    },
+    {
+      "name": "mega_knight",
+      "cost": 7,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.853605
+    },
+    {
+      "name": "mega_minion",
+      "cost": 3,
+      "kind": "troop",
+      "air_unit": true,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.684763
+    },
+    {
+      "name": "mighty_miner",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": true,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 2.05073
+    },
+    {
+      "name": "miner",
+      "cost": 3,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 0.740907
+    },
+    {
+      "name": "mini_pekka",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.273568
+    },
+    {
+      "name": "minion_horde",
+      "cost": 5,
+      "kind": "troop",
+      "air_unit": true,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.769947
+    },
+    {
+      "name": "minions",
+      "cost": 3,
+      "kind": "troop",
+      "air_unit": true,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.697757
+    },
+    {
+      "name": "mirror",
+      "cost": 1,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 0.186136
+    },
+    {
+      "name": "monk",
+      "cost": 5,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": true,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 2.256113
+    },
+    {
+      "name": "mortar",
+      "cost": 4,
+      "kind": "building",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 0.923646
+    },
+    {
+      "name": "mother_witch",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.739611
+    },
+    {
+      "name": "musketeer",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.727175
+    },
+    {
+      "name": "night_witch",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.746745
+    },
+    {
+      "name": "pekka",
+      "cost": 7,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.691328
+    },
+    {
+      "name": "phoenix",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": true,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.747365
+    },
+    {
+      "name": "poison",
+      "cost": 4,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 1.023516
+    },
+    {
+      "name": "prince",
+      "cost": 5,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.401489
+    },
+    {
+      "name": "princess",
+      "cost": 3,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.676017
+    },
+    {
+      "name": "rage",
+      "cost": 2,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 0.192512
+    },
+    {
+      "name": "ram_rider",
+      "cost": 5,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 0.829979
+    },
+    {
+      "name": "rascals",
+      "cost": 5,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.776629
+    },
+    {
+      "name": "rocket",
+      "cost": 6,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 1.231024
+    },
+    {
+      "name": "ronin",
+      "cost": 5,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.376242
+    },
+    {
+      "name": "royal_delivery",
+      "cost": 3,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.17704
+    },
+    {
+      "name": "royal_ghost",
+      "cost": 3,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.230962
+    },
+    {
+      "name": "royal_giant",
+      "cost": 6,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 0.911613
+    },
+    {
+      "name": "royal_hogs",
+      "cost": 5,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 0.82999
+    },
+    {
+      "name": "royal_recruits",
+      "cost": 7,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 0.996338
+    },
+    {
+      "name": "rune_giant",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 0.758725
+    },
+    {
+      "name": "skeleton_army",
+      "cost": 3,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.216762
+    },
+    {
+      "name": "skeleton_barrel",
+      "cost": 3,
+      "kind": "troop",
+      "air_unit": true,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 0.745483
+    },
+    {
+      "name": "skeleton_dragons",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": true,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.73829
+    },
+    {
+      "name": "skeleton_king",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": true,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 2.172606
+    },
+    {
+      "name": "skeletons",
+      "cost": 1,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.145892
+    },
+    {
+      "name": "sparky",
+      "cost": 6,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 0.883881
+    },
+    {
+      "name": "spear_goblins",
+      "cost": 2,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.648814
+    },
+    {
+      "name": "spirit_empress",
+      "cost": 6,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.549069
+    },
+    {
+      "name": "suspicious_bush",
+      "cost": 2,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.191321
+    },
+    {
+      "name": "tesla",
+      "cost": 4,
+      "kind": "building",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.850275
+    },
+    {
+      "name": "the_log",
+      "cost": 2,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 0.187188
+    },
+    {
+      "name": "three_musketeers",
+      "cost": 9,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": true,
+      "weight": 0.909375
+    },
+    {
+      "name": "tombstone",
+      "cost": 3,
+      "kind": "building",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.39244
+    },
+    {
+      "name": "tornado",
+      "cost": 3,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.175409
+    },
+    {
+      "name": "valkyrie",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.308159
+    },
+    {
+      "name": "vines",
+      "cost": 3,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 0.206211
+    },
+    {
+      "name": "void",
+      "cost": 5,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 1.532446
+    },
+    {
+      "name": "wall_breakers",
+      "cost": 2,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 0.729271
+    },
+    {
+      "name": "witch",
+      "cost": 5,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.820494
+    },
+    {
+      "name": "wizard",
+      "cost": 5,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.801194
+    },
+    {
+      "name": "x_bow",
+      "cost": 6,
+      "kind": "building",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 1.046088
+    },
+    {
+      "name": "zap",
+      "cost": 2,
+      "kind": "spell",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.167442
+    },
+    {
+      "name": "zappies",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": false,
+      "win_condition": false,
+      "air_defense": true,
+      "weight": 0.710075
+    }
+  ]
+}

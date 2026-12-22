@@ -1,7 +1,16 @@
-"""Fixed level-11 decks for crforge self-play and held-out evaluation."""
+"""Fixed decks, the formal card pool and human-like random deck sampling.
+
+The card catalogue is a small JSON snapshot under this package so deck sampling
+never needs to start a JVM or reload ``configs/cards.yaml``.  Tests compare it
+with the crforge inventory, the live catalog and the policy vocabulary.
+"""
 
 from __future__ import annotations
 
+from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+import json
+from pathlib import Path
 from random import Random
 
 Deck = tuple[str, ...]
@@ -42,7 +51,179 @@ EVAL_DECKS: tuple[Deck, ...] = (
     ("mega_knight", "ram_rider", "bandit", "electro_wizard", "inferno_dragon", "lightning", "zap", "barbarian_barrel"),
 )
 
+DEFAULT_DECK_MIX: tuple[float, float, float] = (0.2, 0.3, 0.5)  # USER_DECK, TRAIN_DECKS, random
+MIRROR_CHANCE = 0.25
+
+CARD_POOL_PATH = Path(__file__).with_name("card_pool.json")
+_CARD_POOL_DATA = json.loads(CARD_POOL_PATH.read_text(encoding="utf-8"))
+# Cards excluded because they reliably fault the engine; name -> human reason.
+FAULT_EXCLUSIONS: dict[str, str] = dict(_CARD_POOL_DATA.get("excluded_fault", {}))
+
+# Event cards are not part of the formal ladder pool even if a future engine
+# build exposes them.  Tower troop cards are listed explicitly as 塔兵.
+EVENT_CARD_PREFIXES = ("super_", "party_")
+EVENT_CARDS = frozenset((
+    "raging_prince", "terry", "santa_hog_rider", "elixir_blob", "elixir_golemite",
+    "tower_princess", "dagger_duchess", "cannoneer",
+))
+
+
+@dataclass(frozen=True)
+class CardInfo:
+    name: str
+    cost: int
+    kind: str
+    air_unit: bool = False
+    champion: bool = False
+    win_condition: bool = False
+    air_defense: bool = False
+    weight: float = 1.0
+
+
+class CardPool:
+    """The formal card pool with deck-shape validation and weighted sampling.
+
+    Deck rules (all enforced by rejection sampling):
+      * eight distinct cards;
+      * 1..3 spells, at least one costing <= 3 elixir (small spell);
+      * 0..2 buildings;
+      * at least one main tower-damaging win condition;
+      * anti-air score >= 2: each air-targeting troop/building scores 1,
+        each air-targeting spell scores 0.5;
+      * average elixir cost in [2.6, 4.6];
+      * at most one champion.
+
+    ``counts`` optionally holds how often each card has already appeared.  Card
+    weights are ``base_weight / (1 + count)`` (inverse weighting) so long runs
+    keep card frequency balanced.
+    """
+
+    def __init__(self, cards: Sequence[CardInfo] | None = None, *, path: Path | None = None):
+        if cards is None:
+            if path is None:
+                data = _CARD_POOL_DATA
+            else:
+                data = json.loads(path.read_text(encoding="utf-8"))
+            cards = tuple(CardInfo(**entry) for entry in data["cards"])
+        self.cards: tuple[CardInfo, ...] = tuple(cards)
+        self.by_name = {card.name: card for card in self.cards}
+        if len(self.by_name) != len(self.cards):
+            raise ValueError("duplicate card in CardPool")
+        self.names: tuple[str, ...] = tuple(card.name for card in self.cards)
+
+    def __len__(self) -> int:
+        return len(self.cards)
+
+    def __iter__(self):
+        return iter(self.cards)
+
+    def __contains__(self, name: str) -> bool:
+        return name in self.by_name
+
+    def validate(self, deck: Sequence[str]) -> bool:
+        if len(deck) != 8 or len(set(deck)) != 8:
+            return False
+        try:
+            cards = [self.by_name[name] for name in deck]
+        except KeyError:
+            return False
+        spells = [card for card in cards if card.kind == "spell"]
+        if not 1 <= len(spells) <= 3:
+            return False
+        if not any(card.cost <= 3 for card in spells):
+            return False
+        if sum(card.kind == "building" for card in cards) > 2:
+            return False
+        if not any(card.win_condition for card in cards):
+            return False
+        air_score = sum(
+            0.5 if card.kind == "spell" else 1.0
+            for card in cards if card.air_defense
+        )
+        if air_score < 2.0:
+            return False
+        average = sum(card.cost for card in cards) / 8.0
+        if not 2.6 <= average <= 4.6:
+            return False
+        if sum(card.champion for card in cards) > 1:
+            return False
+        return True
+
+    def sample(self, rng: Random, counts: Mapping[str, int] | None = None) -> Deck:
+        """Draw one valid deck by weighted rejection sampling."""
+        if not self.cards:
+            raise ValueError("empty card pool")
+        weights = [
+            card.weight / (1.0 + (counts.get(card.name, 0) if counts is not None else 0))
+            for card in self.cards
+        ]
+        while True:
+            pool = list(range(len(self.cards)))
+            chosen = []
+            weight = list(weights)
+            for _ in range(8):
+                total = sum(weight)
+                if total <= 0:
+                    pick = 0
+                else:
+                    target = rng.random() * total
+                    acc = 0.0
+                    pick = len(weight) - 1
+                    for index, value in enumerate(weight):
+                        acc += value
+                        if target < acc:
+                            pick = index
+                            break
+                chosen.append(self.cards[pool.pop(pick)].name)
+                weight.pop(pick)
+            if self.validate(chosen):
+                return tuple(chosen)
+
+
+DEFAULT_POOL = CardPool()
+
+
+def sample_deck(rng: Random, counts: Mapping[str, int] | None = None) -> Deck:
+    """Sample one formal-pool deck, optionally balancing by previous counts."""
+    return DEFAULT_POOL.sample(rng, counts)
+
+
+def _normalized_mix(mix: Sequence[float]) -> tuple[float, float, float]:
+    values = tuple(float(value) for value in mix)
+    if len(values) != 3 or any(value < 0 for value in values) or sum(values) <= 0:
+        raise ValueError("deck_mix must be three nonnegative weights with a positive sum")
+    return values
+
+
+def sample_training_deck(
+    rng: Random,
+    mix: Sequence[float] = DEFAULT_DECK_MIX,
+    counts: Mapping[str, int] | None = None,
+) -> Deck:
+    """Pick USER_DECK / TRAIN_DECKS / random according to the three-part mix."""
+    user_weight, train_weight, random_weight = _normalized_mix(mix)
+    total = user_weight + train_weight + random_weight
+    roll = rng.random() * total
+    if roll < user_weight:
+        return USER_DECK
+    if roll < user_weight + train_weight:
+        return rng.choice(TRAIN_DECKS)
+    return sample_deck(rng, counts)
+
+
+def sample_matchup(
+    rng: Random,
+    mix: Sequence[float] = DEFAULT_DECK_MIX,
+    counts: Mapping[str, int] | None = None,
+    mirror_chance: float = MIRROR_CHANCE,
+) -> tuple[Deck, Deck]:
+    """Sample learner and opponent decks; opponent mirrors with ``mirror_chance``."""
+    learner = sample_training_deck(rng, mix, counts)
+    if rng.random() < mirror_chance:
+        return learner, learner
+    return learner, sample_training_deck(rng, mix, counts)
+
 
 def training_opponent_deck(rng: Random) -> Deck:
-    """Choose a mirror matchup half the time; otherwise sample the training pool uniformly."""
+    """Legacy helper: mirror USER_DECK half the time, else uniform TRAIN_DECKS."""
     return USER_DECK if rng.random() < 0.5 else rng.choice(TRAIN_DECKS)
