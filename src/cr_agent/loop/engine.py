@@ -118,6 +118,29 @@ class Engine:
         self._screen = "non_battle"
         self._non_battle_frames = 0
 
+    @property
+    def in_battle(self) -> bool:
+        return self._screen == "battle"
+
+    def reset_match(self) -> None:
+        """新的一局。清掉所有逐局狀態，不動權重、卡表與校準。"""
+        self.belief.reset()
+        self.tracker = DeploymentTracker()
+        self.unit_tracker.reset()
+        self.claims.clear()
+        self._deploy_attempts.clear()
+        self._reject_until.clear()
+        self._spell_at.clear()
+        self.outcome = None
+        self._screen = "non_battle"
+        self._non_battle_frames = 0
+        evolution = getattr(self.hud, "evolution", None)
+        if evolution is not None:
+            evolution.charges.clear()
+        reset = getattr(self.policy, "reset_match", None)
+        if reset is not None:
+            reset()
+
     def tick_observation(self, obs: Observation) -> TickResult:
         started = time.perf_counter()
         if obs.screen != "battle":

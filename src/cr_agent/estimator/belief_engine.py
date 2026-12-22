@@ -23,9 +23,16 @@ class BeliefEngine:
         start_high: float = 5.0,
     ) -> None:
         self.costs = dict(costs)
-        self.elixir = OpponentElixir(start_low, start_high)
-        self.cycle = CardCycle(evo_cycles)
-        self.spells = SpellReconciler(damage_table)
+        self._start = (start_low, start_high)
+        self._evo_cycles = evo_cycles
+        self._damage_table = damage_table
+        self.reset()
+
+    def reset(self) -> None:
+        """新的一局：時間、對手聖水、牌序與法術紀錄全部回到開局值。"""
+        self.elixir = OpponentElixir(*self._start)
+        self.cycle = CardCycle(self._evo_cycles)
+        self.spells = SpellReconciler(self._damage_table)
         self.elapsed = 0.0
         self.unknown_cards = 0
 

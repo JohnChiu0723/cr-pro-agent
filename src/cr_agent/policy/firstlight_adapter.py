@@ -9,6 +9,7 @@ cr-pro-agent 的連續座標本來就是己方左下為原點、y 朝向對手�
 
 from __future__ import annotations
 
+from cr_agent.estimator.clock import GAMEPLAY_END_S
 from cr_agent.policy.firstlight_v4.catalogs import UNKNOWN_CARD_VOCAB_ID
 from cr_agent.policy.firstlight_v4.config import (
     CARD_RUNTIME_FEATURE_NAMES,
@@ -778,7 +779,8 @@ class FirstLightAdapter:
         row = [0.0] * width
         remaining = state.time_left_s
         if remaining is None:
-            remaining = max(0.0, 180.0 - float(state.elapsed_s))
+            # 上游 remaining_ms 算到五分鐘時間軸終點，不是正規賽的 180 秒。
+            remaining = max(0.0, GAMEPLAY_END_S - float(state.elapsed_s))
         legal = sum(1 for item in plan if item["legal"])
         high = min(10.0, max(0.0, float(state.opponent_elixir.high)))
         values = {

@@ -14,6 +14,7 @@ if hasattr(sys.stdout, "reconfigure"):
     sys.stdout.reconfigure(encoding="utf-8")
 
 from cr_agent.estimator.belief_engine import BeliefEngine
+from cr_agent.estimator.clock import MatchClock, is_overtime
 from cr_agent.exec.humanizer import Humanizer
 from cr_agent.exec.input_driver import (
     MaatouchDriver,
@@ -22,7 +23,7 @@ from cr_agent.exec.input_driver import (
 )
 from cr_agent.loop.engine import Engine
 from cr_agent.perception.capture import WindowCaptureSource
-from cr_agent.perception.hud_reader import HudReader, build_card_classifier
+from cr_agent.perception.hud_reader import HudReader, build_card_classifier, detect_screen_state
 from cr_agent.state.schemas import wait_action
 from cr_agent.policy.bc_policy import BCPolicy
 from cr_agent.policy.firstlight_policy import FirstLightPolicy, available_firstlight, firstlight_weights
@@ -218,6 +219,21 @@ def draw_debug(image, arena, state, gesture, mode_label="DRY-RUN"):
     )
     cv2.putText(canvas, hand, (16, 78), cv2.FONT_HERSHEY_SIMPLEX, 0.45, (0, 220, 255), 1, cv2.LINE_AA)
     return canvas
+
+
+def tick_match(engine, clock: MatchClock, frame, now: float):
+    """以對局時間推進一幀。新局的第一個 battle 幀先重設逐局狀態。"""
+    # 對戰中不重複判讀畫面；短暫誤判由 Engine 的容忍幀數處理。
+    if engine.in_battle or detect_screen_state(getattr(frame, "image", None)) == "battle":
+        if clock.enter_battle(now):
+            engine.reset_match()
+    else:
+        clock.leave_battle(now)
+    elapsed = clock.elapsed(now)
+    result = engine.tick_frame(frame, elapsed, overtime=is_overtime(elapsed))
+    if result.state.screen in ("victory", "defeat"):
+        clock.finish()
+    return result
 
 
 def suppress_off_battle(state, action, gesture):
@@ -815,9 +831,9 @@ def run(args) -> int:
             )
 
         engine.on_execution_failure = trace_execution_failure
-    started = time.perf_counter()
-    last_print = started
-    fps_origin = started
+    match_clock = MatchClock(SETTLE_TIMEOUT_S)
+    last_print = time.perf_counter()
+    fps_origin = last_print
     fps_frames = 0
     last_preview = None
     window = "cr-agent dry-run"
@@ -853,11 +869,10 @@ def run(args) -> int:
                     release_all(driver)
                     return 0
                 frame = source.grab()
-                elapsed = time.perf_counter() - started
                 if trace_policy is not None:
                     # 戰術斬殺可能不呼叫 FirstLight，不能沿用上一幀的推論資訊。
                     trace_policy.last_trace.clear()
-                result = engine.tick_frame(frame, elapsed)
+                result = tick_match(engine, match_clock, frame, time.perf_counter())
                 action, gesture = suppress_off_battle(result.state, result.action, result.gesture)
                 if not live or overlay_dir is not None:
                     canvas = draw_debug(frame.image, arena, result.state, gesture, mode_label)

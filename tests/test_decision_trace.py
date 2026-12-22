@@ -330,7 +330,7 @@ class DecisionTraceTests(unittest.TestCase):
                     (_state(screen="victory", elapsed_s=10.32), wait_action()),
                 ))
 
-                def tick_frame(frame, elapsed):
+                def tick_frame(frame, elapsed, *, overtime=False):
                     pair = next(frames, None)
                     if pair is None:
                         raise KeyboardInterrupt  # 防止迴圈停止條件失效時掛住測試。
@@ -378,11 +378,11 @@ class DecisionTraceTests(unittest.TestCase):
                 firstlight = self._policy(GateNet())
                 firstlight.trace_enabled = False
                 state = _state(elapsed_s=10.123456789, phase=2, time_left_s=65.234567891)
-                engine = SimpleNamespace(on_execution_failure=None)
+                engine = SimpleNamespace(on_execution_failure=None, in_battle=True, reset_match=lambda: None)
                 gesture = SimpleNamespace(samples=((0, 0), (1, 1))) if driver_called else None
                 error = OSError("driver send failed") if driver_called else ValueError("gesture failed")
 
-                def tick_frame(frame, elapsed):
+                def tick_frame(frame, elapsed, *, overtime=False):
                     if engine.tick_frame.call_count == 1:
                         action = firstlight.choose(state)
                         if engine.on_execution_failure is not None:

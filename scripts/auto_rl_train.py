@@ -510,25 +510,8 @@ def learner_result(state, decisions: int):
 
 
 def reset_match(engine) -> None:
-    from cr_agent.estimator.belief_engine import BeliefEngine
-    from cr_agent.perception.tracks import DeploymentTracker
-
-    catalog = engine.catalog
-    costs = catalog.costs() if catalog is not None else {}
-    evos = catalog.evo_map() if catalog is not None else {}
-    crowns = catalog.crown_table() if catalog is not None else {}
-    engine.belief = BeliefEngine(costs, evos, crowns)
-    engine.tracker = DeploymentTracker()
-    engine._spell_at = {}
-    engine._screen = "non_battle"
-    engine._non_battle_frames = 0
-    hud = getattr(engine, "hud", None)
-    if hud is not None and hasattr(hud, "evolution"):
-        hud.evolution.charges.clear()
+    engine.reset_match()
     inner = getattr(engine.policy, "inner", engine.policy)
-    reset = getattr(inner, "reset_match", None)
-    if reset is not None:
-        reset()
     if hasattr(inner, "_memory"):
         inner._memory.clear()
         inner._last_t = -1.0
