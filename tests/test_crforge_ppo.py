@@ -1,0 +1,423 @@
+from dataclasses import fields, is_dataclass, replace
+from pathlib import Path
+
+import pytest
+import torch
+
+
+def test_shaping_telescopes_and_ignores_terminal_board():
+    from training.crforge_rl.ppo_core import shaped_reward
+
+    gamma = .999
+    potentials = [.1, -.2, .25, 99.]
+    rewards = [shaped_reward(a, b, gamma, 1. if i == 2 else None)
+               for i, (a, b) in enumerate(zip(potentials, potentials[1:]))]
+    assert sum(gamma**i * r for i, r in enumerate(rewards)) == pytest.approx(gamma**2 - .1)
+
+
+def test_gae_resets_at_done_and_bootstraps_rollout_cut():
+    from training.crforge_rl.ppo_core import gae
+
+    adv, returns = gae(torch.tensor([0., 1., 0.]), torch.tensor([.2, .3, .4]),
+                       torch.tensor([False, True, False]), .8, gamma=.9, lam=.5)
+    torch.testing.assert_close(adv, torch.tensor([.385, .7, .32]))
+    torch.testing.assert_close(returns, adv + torch.tensor([.2, .3, .4]))
+
+
+def test_masked_policy_loss_has_no_invalid_direct_gradient():
+    from training.crforge_rl.ppo_core import policy_objective
+
+    logp = torch.tensor([0., 100., 0.], requires_grad=True)
+    loss, _ = policy_objective(logp, torch.zeros(3), torch.tensor([1., 1000., -1.]),
+                               torch.tensor([True, False, True]), .1)
+    loss.backward()
+    torch.testing.assert_close(logp.grad, torch.tensor([-.5, 0., .5]))
+
+
+@pytest.fixture(scope="module")
+def everlight():
+    from cr_agent.policy.firstlight_v4.build import load_catalog_bundle, load_firstlight_model
+    from training.crforge_rl.duel import ROOT
+
+    previous = torch.get_num_threads()
+    torch.set_num_threads(1)
+    try:
+        bundle = load_catalog_bundle()
+        net = load_firstlight_model(ROOT / "models/firstlight/everlight.pt", bundle=bundle, device="cpu")
+        yield net, bundle
+    finally:
+        torch.set_num_threads(previous)
+
+
+def _state():
+    from cr_agent.state.schemas import CardSlot, CycleState, ElixirInterval, GameState
+
+    return GameState(elapsed_s=15., phase=1, own_elixir=8.,
+                     opponent_elixir=ElixirInterval(4., 4.),
+                     opponent_cycle=CycleState((), (), None, (), 8, {}, (), ()),
+                     hand=(CardSlot(0, "giant", 5, True), CardSlot(1, "knight", 3, True),
+                           CardSlot(2, None, 0, False), CardSlot(3, None, 0, False)))
+
+
+def _observations(net, bundle):
+    from cr_agent.state.schemas import UnitState
+    from training.crforge_rl.sim_policy import BatchedFirstLight
+
+    adapter = BatchedFirstLight(net, bundle)._new_seat().adapter
+    state = _state()
+    rows = []
+    for t in range(5):
+        obs = replace(state, elapsed_s=15. + t * .25, units=(
+            UnitState("knight", "unit", "enemy", 6., 20. - t / 4, .5, track_id=1),
+        ))
+        adapter.note_time(obs)
+        rows.append(adapter.encode(obs)[0])
+    return rows
+
+
+def test_first_command_ratio_one_across_mid_sequence_done(everlight):
+    from training.crforge_rl.ppo_core import first_step, replay_sequence
+
+    net, bundle = everlight
+    rows = _observations(net, bundle)
+    starts = torch.tensor([[False], [False], [True], [False], [False]])
+    with torch.no_grad(), torch.random.fork_rng():
+        torch.manual_seed(123)
+        initial = net.initial_state(1)
+        initial.hidden.fill_(.2)
+        initial.cell.fill_(-.2)
+        state = initial
+        actions, old = [], []
+        for row, start in zip(rows, starts):
+            if start.item():
+                state = net.initial_state(1)
+            step = first_step(net, row, state)
+            actions.append(step.action)
+            old.append(step.log_prob)
+            state = step.state
+        replay = list(replay_sequence(net, rows, initial, starts, actions))
+        ratio = (torch.stack([r.log_prob for r in replay]) - torch.stack(old)).exp()
+        assert (ratio - 1).abs().max() < 1e-3
+        torch.testing.assert_close(replay[-1].state.hidden, state.hidden)
+        assert all(r.log_prob.dtype == torch.float32 for r in replay)
+
+
+def test_checkpoint_round_trip_and_direct_export(tmp_path, everlight):
+    from cr_agent.policy.firstlight_v4.build import load_firstlight_model
+    from training.crforge_rl.ppo_core import Critic, first_step, save_training, load_training
+
+    net, bundle = everlight
+    critic = Critic()
+    opt = torch.optim.Adam(critic.parameters())
+    policy_opt = torch.optim.Adam(net.parameters())
+    critic(torch.ones(1, critic.input_dim)).sum().backward()
+    opt.step()
+    save_training(tmp_path / "resume.pt", net, critic, policy_opt, opt, 3, {"gamma": .999},
+                  export=tmp_path / "policy.pt")
+    restored = Critic()
+    restored_opt = torch.optim.Adam(restored.parameters())
+    payload = load_training(tmp_path / "resume.pt", net, restored, policy_opt, restored_opt)
+    assert payload["iteration"] == 3 and payload["settings"] == {"gamma": .999}
+    assert restored_opt.state_dict()["state"]
+    x = torch.ones(1, critic.input_dim)
+    torch.testing.assert_close(critic(x), restored(x))
+    exported = load_firstlight_model(tmp_path / "policy.pt", bundle=bundle, device="cpu")
+    row = _observations(net, bundle)[0]
+    with torch.no_grad():
+        expected = first_step(net, row, net.initial_state(1))
+        actual = first_step(exported, row, exported.initial_state(1), action=expected.action)
+    torch.testing.assert_close(expected.log_prob, actual.log_prob, rtol=0, atol=0)
+    torch.testing.assert_close(expected.state.hidden, actual.state.hidden, rtol=0, atol=0)
+
+
+def test_noise_seed_and_zero_configuration():
+    from cr_agent.state.schemas import UnitState
+    from training.crforge_rl.vision_noise import NoiseConfig, VisionNoise
+
+    state = replace(_state(), units=(UnitState("knight", "unit", "enemy", 6., 20., .5, track_id=1),))
+    a, b = VisionNoise(19), VisionNoise(19)
+    assert [a(state) for _ in range(32)] == [b(state) for _ in range(32)]
+    config = NoiseConfig.disabled()
+    assert VisionNoise(19, config)(state) == state
+
+
+def test_train_and_evaluation_deck_and_seed_namespaces():
+    from training.crforge_rl.decks import EVAL_DECKS, TRAIN_DECKS, USER_DECK
+    from training.crforge_rl.evaluate import evaluation_schedule
+    from training.crforge_rl.train_ppo import training_seed
+
+    assert len(TRAIN_DECKS) == 12 and len(EVAL_DECKS) == 4
+    assert not {frozenset(d) for d in (*TRAIN_DECKS, USER_DECK)} & {frozenset(d) for d in EVAL_DECKS}
+    train = {training_seed(19, i) for i in range(32)}
+    schedule = evaluation_schedule(16, 19)
+    assert all(a.seed == b.seed and a.a_seat != b.a_seat for a, b in zip(schedule[::2], schedule[1::2]))
+    assert all(0 <= s < 2**30 for s in train)
+    assert all(2**30 <= g.seed < 2**31 for g in schedule)
+
+
+def test_defaults_schedules_and_checkpoint_policy_step(tmp_path):
+    from training.crforge_rl.ppo_core import Critic, load_training, save_training
+    from training.crforge_rl.train_ppo import DEFAULTS, kl_coef_at, policy_lr_at
+
+    assert DEFAULTS["lam"] == pytest.approx(0.97)
+    assert DEFAULTS["crown_shaping"] == pytest.approx(0.3)
+    assert DEFAULTS["hp_shaping"] == pytest.approx(0.3)
+    assert DEFAULTS["policy_lr"] == pytest.approx(1e-5)
+    settings = {"start_iteration": 5, "kl_initial": .05, "kl_min": 0., "kl_anneal": 100}
+    # Absolute iteration, not iteration - start_iteration.
+    assert kl_coef_at(50, settings) == pytest.approx(.025)
+    base = 1e-5
+    assert policy_lr_at(base, 0) == pytest.approx(base / 20)
+    assert policy_lr_at(base, 9) == pytest.approx(base / 2)
+    assert policy_lr_at(base, 19) == pytest.approx(base)
+    assert policy_lr_at(base, 200) == pytest.approx(base)
+
+
+def test_advantage_normalization_clips_only_valid_stats():
+    from training.crforge_rl.ppo_core import Critic
+    from training.crforge_rl.train_ppo import _compute_values_gae
+
+    critic = Critic()
+    with torch.no_grad():
+        for p in critic.parameters():
+            p.zero_()
+    n = 40
+    reward = torch.zeros(n)
+    reward[-1] = 1.0
+    seg = {
+        "action": torch.zeros(1, 3, dtype=torch.long),
+        "features": torch.zeros(n, critic.input_dim),
+        "reward": reward,
+        "done": torch.ones(n, dtype=torch.bool),
+        "valid": torch.ones(n, dtype=torch.bool),
+        "gate": torch.zeros(n),
+        "entropy": torch.zeros(n),
+        "adv": torch.zeros(n),
+        "returns": torch.zeros(n),
+    }
+    # Use a single-step segment shape requirement: split into n one-step views is
+    # unnecessary; _compute_values_gae only indexes adv inside each segment.
+    seg["action"] = torch.zeros(n, 3, dtype=torch.long)
+    # _compute_values_gae reads segment length from "action".shape[0] for slicing;
+    # use one segment of length n instead.
+    streams = [{"segments": [seg], "bootstrap": None}]
+    settings = {"gamma": .999, "lam": .97}
+    out, *_rest, clip_fraction, norm_std, _, _ = _compute_values_gae(streams, critic, torch.device("cpu"), settings)
+    adv = out[0]["adv"]
+    assert adv.abs().max().item() <= 5.0
+    # One outlier among 40 valid rows: pre-clip z-score sqrt(39) > 5.
+    assert clip_fraction == pytest.approx(1 / 40)
+    assert norm_std == pytest.approx(1.0, abs=1e-4)
+    # Invalid rows must not affect the normalization statistics.
+    invalid = seg | {"valid": torch.zeros(n, dtype=torch.bool)}
+    invalid["adv"] = torch.zeros(n)
+    # Ensure stats are computed on valid only by comparing against a valid-only run.
+    out_invalid, *_r2, clip_fraction2, _, _, _ = _compute_values_gae(
+        [{"segments": [invalid], "bootstrap": None}], critic, torch.device("cpu"), settings)
+    assert clip_fraction2 == 0.0
+
+
+def test_empty_valid_minibatch_is_skipped():
+    from torch import nn
+    from training.crforge_rl.train_ppo import _train_policy
+
+    class DummyNet(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.p = nn.Parameter(torch.zeros(1))
+
+        def refresh_rollout_static_memory(self):
+            pass
+
+    net = DummyNet()
+    opt = torch.optim.Adam(net.parameters(), lr=1e-5)
+    seg = {
+        "action": torch.zeros(2, 3, dtype=torch.long),
+        "valid": torch.zeros(2, dtype=torch.bool),
+        "logp": torch.zeros(2),
+        "candidate_logp": torch.zeros(2),
+        "adv": torch.zeros(2),
+    }
+    settings = {
+        "seed": 0, "epochs": 1, "minibatch_sequences": 8, "clip": .1,
+        "kl_initial": 0.0, "kl_min": 0.0, "kl_anneal": 1000,
+        "target_kl": .02, "entropy_coef": .01, "bf16": False,
+        "sequence_length": 2, "policy_lr": 1e-5,
+    }
+    result = _train_policy(net, opt, [seg], settings, torch.device("cpu"), 0)
+    assert result["minibatches_run"] == 0
+    assert result["skipped_empty_minibatches"] >= 1
+    assert result["approx_kl"] is None
+    assert result["policy_step"] == 0
+
+
+def test_kl_stop_skips_update_and_lr_warmup(monkeypatch):
+    from torch import nn
+    from training.crforge_rl import train_ppo
+
+    class DummyNet(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.p = nn.Parameter(torch.zeros(1))
+
+        def refresh_rollout_static_memory(self):
+            pass
+
+    def make_outputs(logp_value, old_logp_value, requires_grad=True):
+        logp = torch.full((2,), logp_value, dtype=torch.float32, requires_grad=requires_grad)
+        return {
+            "adv": torch.ones(2), "valid": torch.ones(2, dtype=torch.bool),
+            "old_logp": torch.full((2,), old_logp_value), "logp": logp,
+            "gate": torch.zeros(2, 2), "candidate": torch.zeros(2, 6),
+            "location": torch.zeros(2, 576), "grid": torch.zeros(2, dtype=torch.bool),
+            "legal": torch.ones(2, dtype=torch.bool), "entropy": torch.zeros(2),
+            "actions_flat": torch.zeros(2, 3, dtype=torch.long),
+        }
+
+    seg = {
+        "action": torch.zeros(16, 3, dtype=torch.long),
+        "valid": torch.ones(16, dtype=torch.bool),
+        "logp": torch.zeros(16), "candidate_logp": torch.zeros(16), "adv": torch.zeros(16),
+    }
+    settings = {
+        "seed": 0, "epochs": 1, "minibatch_sequences": 1, "clip": .1,
+        "kl_initial": 0.0, "kl_min": 0.0, "kl_anneal": 1000,
+        "target_kl": .02, "entropy_coef": .01, "bf16": False,
+        "sequence_length": 16, "policy_lr": 1e-4,
+    }
+    net = DummyNet()
+    opt = torch.optim.Adam(net.parameters(), lr=1e-4)
+    monkeypatch.setattr(train_ppo, "_post_update_kl", lambda *a, **k: {})
+    # approx_kl = expm1(delta) - delta; delta .1 gives ~0.005, delta .5 gives ~0.149.
+    monkeypatch.setattr(train_ppo, "_replay_minibatch",
+                        lambda *a, **k: make_outputs(.5, 0.0))
+    before = net.p.detach().clone()
+    result = train_ppo._train_policy(net, opt, [seg], settings, torch.device("cpu"), 0)
+    assert result["stopped_early"] is True
+    assert result["minibatches_run"] == 0
+    assert result["policy_step"] == 0
+    assert result["kl_trigger_approx_kl"] > 1.5 * settings["target_kl"]
+    assert torch.equal(net.p.detach(), before)
+
+    # Two small-KL minibatches apply two warmup steps: 1/20 and 2/20 of base lr.
+    monkeypatch.setattr(train_ppo, "_replay_minibatch",
+                        lambda *a, **k: make_outputs(.001, 0.0))
+    settings["epochs"] = 2
+    result = train_ppo._train_policy(net, opt, [seg], settings, torch.device("cpu"), 0)
+    assert result["minibatches_run"] == 2
+    assert result["policy_step"] == 2
+    assert opt.param_groups[0]["lr"] == pytest.approx(settings["policy_lr"] * 2 / 20)
+
+
+def test_cached_adapter_encode_matches_base_field_by_field(everlight):
+    from cr_agent.policy.firstlight_adapter import FirstLightAdapter
+    from cr_agent.state.schemas import CardSlot, CycleState, ElixirInterval, GameState, TowerState, UnitState
+    from cr_agent.state.tables import load_catalog
+    from training.crforge_rl.duel import ROOT
+    from training.crforge_rl.sim_policy import BatchedFirstLight
+
+    net, bundle = everlight
+    catalog = load_catalog(str(ROOT / "configs/cards.yaml"))
+    wrapper = BatchedFirstLight(net, bundle, catalog)
+    base = FirstLightAdapter(net.config, wrapper._names, wrapper._raw_ids, catalog)
+    cached = wrapper._new_seat().adapter
+
+    def compare(a, b, path="record"):
+        if torch.is_tensor(a):
+            assert torch.is_tensor(b), path
+            assert a.shape == b.shape and a.dtype == b.dtype, path
+            assert torch.equal(a, b), path
+        elif is_dataclass(a):
+            assert type(a) is type(b), path
+            for item in fields(a):
+                compare(getattr(a, item.name), getattr(b, item.name), f"{path}.{item.name}")
+        elif isinstance(a, (list, tuple)):
+            assert type(a) is type(b) and len(a) == len(b), path
+            for i, (x, y) in enumerate(zip(a, b, strict=True)):
+                compare(x, y, f"{path}[{i}]")
+        elif isinstance(a, dict):
+            assert a.keys() == b.keys(), path
+            for key in a:
+                compare(a[key], b[key], f"{path}.{key}")
+        else:
+            assert a == b, path
+
+    cycle = CycleState(("knight", "giant", "archers", "musketeer"), ("giant", "knight"), None, (), 4,
+                       {}, (), ())
+    unit_variants = (
+        (),
+        (UnitState("knight", "unit", "enemy", 6., 20., .5, track_id=1),),
+        (UnitState("knight", "unit", "ally", 2., 8., .8, track_id=2),
+         UnitState("giant", "unit", "enemy", 9., 25., 1., track_id=3),
+         UnitState("cannon", "building", "ally", 3., 7., .6, track_id=4),
+         UnitState("bats", "unit", "enemy", 5., 18., .3, air=True, track_id=5),
+         UnitState("mini_pekka", "unit", "unknown", 1., 2., None, track_id=-1)),
+    )
+    for i, units in enumerate(unit_variants):
+        towers = {
+            "ally_king": TowerState(None, None, "king"), "ally_left": TowerState(5000., 1., "princess"),
+            "ally_right": TowerState(5000., 1., "princess"), "enemy_king": TowerState(None, None, "king"),
+            "enemy_left": TowerState(0., 0., "princess") if i >= 1 else TowerState(None, None, "princess"),
+            "enemy_right": TowerState(None, None, "princess"),
+        }
+        state = GameState(
+            elapsed_s=15. + i, phase=1, own_elixir=8.,
+            opponent_elixir=ElixirInterval(4., 4.), opponent_cycle=cycle,
+            hand=(CardSlot(0, "giant", 5, True), CardSlot(1, "knight", 3, True),
+                  CardSlot(2, "archers", 3, True), CardSlot(3, "fireball", 4, True)),
+            units=units, towers=towers,
+            own_deck=("giant", "minions", "musketeer", "knight", "mini_pekka", "archers", "arrows", "fireball"),
+        )
+        for adapter in (base, cached):
+            adapter.note_time(state)
+        out_base, plan_base = base.encode(state)
+        out_cached, plan_cached = cached.encode(state)
+        compare(out_base, out_cached)
+        compare(plan_base, plan_cached, "plan")
+
+
+def test_t1_batched_inference_and_seeded_reproducibility(everlight):
+    import numpy as np
+    from training.crforge_rl.sim_policy import BatchedFirstLight
+
+    net, bundle = everlight
+    mask = np.ones(1 + 4 * 18 * 32, dtype=bool)
+    state = _state()
+    requests = {7: (state, mask), 8: (replace(state, elapsed_s=15.25), mask)}
+    ticks = {7: 10, 8: 10}
+
+    def run():
+        policy = BatchedFirstLight(net, bundle, temperature=1.0, decision_ticks=5)
+        torch.manual_seed(123)
+        actions = policy.act(requests, ticks=ticks)
+        return actions, policy.batch_calls, policy.policy_steps, policy.encoding_s
+
+    actions_a, calls_a, steps_a, _ = run()
+    actions_b, calls_b, steps_b, _ = run()
+    # Both T=1 seats are inferred in one batched call.
+    assert calls_a == 1 and steps_a == 2
+    assert calls_b == 1 and steps_b == 2
+    assert actions_a == actions_b
+
+
+def test_snapshot_prune_defers_locked_file(tmp_path, monkeypatch):
+    from training.crforge_rl import train_ppo
+
+    for i in range(10):
+        (tmp_path / f"snapshot-{i}.pt").write_bytes(b"x")
+    monkeypatch.setattr(train_ppo, "MAX_SNAPSHOTS", 8)
+
+    def locked_unlink(self, *args, **kwargs):
+        if self.name == "snapshot-0.pt":
+            raise PermissionError("locked")
+        return original_unlink(self, *args, **kwargs)
+
+    original_unlink = Path.unlink
+    monkeypatch.setattr(Path, "unlink", locked_unlink)
+    train_ppo._prune_snapshots(tmp_path)  # must not raise
+    assert (tmp_path / "snapshot-0.pt").exists()
+    assert (tmp_path / "snapshot-1.pt").exists()
+    monkeypatch.setattr(Path, "unlink", original_unlink)
+    train_ppo._prune_snapshots(tmp_path)
+    assert len(train_ppo._snapshot_list(tmp_path)) == 8
+    assert not (tmp_path / "snapshot-0.pt").exists()

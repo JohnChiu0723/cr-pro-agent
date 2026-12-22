@@ -1,0 +1,240 @@
+"""First-command policy distribution, returns and checkpoint I/O for crforge PPO."""
+
+import time
+from dataclasses import asdict, dataclass
+from pathlib import Path
+
+import torch
+from torch import nn
+
+from cr_agent.policy.firstlight_v4.decoding import ShadowCandidateLegality, elixir_multiplier_from_match_scalars
+from cr_agent.policy.firstlight_v4.model import _distribution
+from cr_agent.policy.firstlight_v4.tensors import (
+    GATE_ACT, TARGET_GRID, concatenate_tensor_records,
+)
+
+
+@dataclass
+class FirstStep:
+    action: torch.Tensor  # [gate, candidate, cell]; auxiliary candidate/cell even on waits
+    log_prob: torch.Tensor
+    gate: torch.Tensor  # normalized log probabilities
+    candidate: torch.Tensor
+    location: torch.Tensor
+    grid: torch.Tensor
+    legal: torch.Tensor
+    entropy: torch.Tensor  # gate entropy
+    state: object
+
+
+def first_distribution(net, batch, context, *, action=None, sample_rows=None):
+    """Marginal of V4's native sampler up to and including the first target.
+
+    Draw a candidate even on a wait for the conditional location KL estimator.
+    Its draw and the target draw contribute zero to the executed wait's logp.
+    ``sample_rows`` (bool [B]) allows mixing sampled and forced rows in one
+    batch: True rows sample (as if ``action`` were None), False rows use
+    ``action``. It requires ``action``.
+    """
+    if action is not None and sample_rows is not None:
+        sample_rows = sample_rows.to(device=action.device, dtype=torch.bool)
+        if tuple(sample_rows.shape) != (int(action.shape[0]),):
+            raise ValueError("sample_rows must be bool [B] matching action")
+    shadow = ShadowCandidateLegality(
+        batch.candidates, net.config,
+        elixir_multiplier=elixir_multiplier_from_match_scalars(batch.match_scalars),
+        allowed_delay_bins=net._inference_delay_offset_mask,
+    )
+    candidates = shadow.candidate_mask()
+    legal = candidates.any(dim=-1)
+    gate = _distribution(net.gate_head(context.policy_context),
+                         mask=torch.stack((torch.ones_like(legal), legal), dim=1),
+                         temperature=1., validate=False)
+    dec = net._decoder_context(net.decoder_initial(context.policy_context), context.encoded)
+    memory = context.encoded.candidate_memory
+    candidate = _distribution(net.candidate_logits(dec, memory), mask=candidates,
+                              temperature=1., validate=False)
+    if action is None:
+        g, c = gate.sample(), candidate.sample()
+    elif sample_rows is None:
+        g, c = action[:, 0], action[:, 1]
+    else:
+        g = torch.where(sample_rows, gate.sample(), action[:, 0])
+        c = torch.where(sample_rows, candidate.sample(), action[:, 1])
+    grid = batch.candidates.target_mode.gather(1, c[:, None])[:, 0] == TARGET_GRID
+    location_logits, _ = net._location_logits(dec, net._selected_candidate_memory(memory, c),
+                                               context.encoded.spatial_memory)
+    location = _distribution(location_logits.flatten(1), mask=shadow.selected_placement(c).flatten(1),
+                             temperature=1., validate=False)
+    if action is None:
+        xy = location.sample()
+    elif sample_rows is None:
+        xy = action[:, 2]
+    else:
+        xy = torch.where(sample_rows, location.sample(), action[:, 2])
+    play = g == GATE_ACT
+    logp = gate.log_prob(g) + torch.where(play, candidate.log_prob(c), 0.)
+    logp = logp + torch.where(play & grid, location.log_prob(xy), 0.)
+    return FirstStep(torch.stack((g, c, xy), dim=1), logp, gate.logits, candidate.logits,
+                     location.logits, grid, legal, gate.entropy(), context.next_state)
+
+
+def first_step(net, batch, state, *, action=None, episode_start=None, sample_rows=None):
+    return first_distribution(net, batch, net(batch, state, episode_start=episode_start, validate=False),
+                              action=action, sample_rows=sample_rows)
+
+
+def replay_sequence(net, rows, initial, starts, actions):
+    state = initial
+    for row, start, action in zip(rows, starts, actions, strict=True):
+        step = first_step(net, row, state, action=action, episode_start=start)
+        state = step.state
+        yield step
+
+
+def replay_packed(net, observations, initial, starts, actions, *, encode_block=8):
+    """Encode in bounded chunks, then unroll time-major observations via the V4 core."""
+    length, width = starts.shape
+    states = initial
+    contexts = []
+    blocks = []
+    for t in range(0, length, encode_block):
+        rows = min(encode_block, length - t)
+        batch = observations.narrow_batch(t * width, rows * width)
+        encoded = net.encode_observation(batch, validate=False)
+        for j in range(rows):
+            ctx = net.advance_core(encoded.narrow_batch(j * width, width), states, episode_start=starts[t + j])
+            states = ctx.next_state
+            contexts.append(ctx)
+        ctx = concatenate_tensor_records(tuple(contexts))
+        blocks.append(first_distribution(net, batch, ctx,
+                                         action=actions[t:t + rows].flatten(0, 1)))
+        contexts.clear()
+    return blocks
+
+
+def _categorical_kl(current, reference):
+    # V4 uses a p=0 finite sentinel for masked logits, so there is no inf-inf.
+    return (current.exp() * (current - reference)).sum(dim=-1)
+
+
+def reference_kl(step, gate, candidate, location, behavior_candidate):
+    """Gate/candidate exact; Rao-Blackwellized location KL at behavior-sampled candidate.
+
+    Importance weighting gives the current candidate expectation even after PPO
+    updates. The auxiliary draw on waits uses the same proposal.
+    """
+    chosen = step.candidate.gather(1, step.action[:, 1:2]).squeeze(1)
+    location_kl = _categorical_kl(step.location, location)
+    action_kl = _categorical_kl(step.candidate, candidate) + torch.where(
+        step.grid, (chosen - behavior_candidate).exp() * location_kl, 0.,
+    )
+    return _categorical_kl(step.gate, gate) + step.gate[:, GATE_ACT].exp() * action_kl
+
+
+def shaped_reward(before, after, gamma, terminal=None):
+    """Absorbing terminal potential is zero, regardless of the final scoreboard."""
+    return gamma * after - before if terminal is None else terminal - before
+
+
+def gae(rewards, values, dones, bootstrap, *, gamma, lam):
+    """Backward scan for one uninterrupted seat stream, allowing multiple games."""
+    # Use NumPy for the scalar CPU scan; outputs retain the input dtype.
+    r, v, d = (x.detach().cpu().numpy() for x in (rewards, values, dones))
+    out = r.copy()
+    next_value, carry = float(bootstrap), 0.
+    for t in range(len(r) - 1, -1, -1):
+        keep = not d[t]
+        carry = float(r[t]) - float(v[t]) + keep * gamma * (next_value + lam * carry)
+        out[t] = carry
+        next_value = float(v[t])
+    adv = torch.from_numpy(out).to(values.device)
+    return adv, adv + values
+
+
+def policy_objective(logp, old_logp, advantage, valid, clip):
+    # Mask before exp so excluded rows cannot produce overflow or NaN gradients.
+    delta = torch.where(valid, logp - old_logp, 0.)
+    advantage = torch.where(valid, advantage, 0.)
+    ratio = delta.exp()
+    denom = valid.sum().clamp_min(1)
+    loss = -torch.minimum(ratio * advantage, ratio.clamp(1. - clip, 1. + clip) * advantage).sum() / denom
+    approx_kl = (torch.expm1(delta) - delta).sum() / denom
+    return loss, approx_kl
+
+
+class Critic(nn.Module):
+    input_dim = 24
+
+    def __init__(self):
+        super().__init__()
+        self.body = nn.Sequential(nn.Linear(self.input_dim, 128), nn.Tanh(),
+                                  nn.Linear(128, 128), nn.Tanh(), nn.Linear(128, 1))
+
+    def forward(self, x):
+        return self.body(x.float()).squeeze(-1)
+
+
+def atomic_save(value, target):
+    target = Path(target)
+    tmp = target.with_name(target.name + ".tmp")
+    try:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+        for attempt in range(20):
+            try:
+                torch.save(value, tmp)
+                break
+            except OSError:
+                if attempt == 19:
+                    raise
+                time.sleep(0.1)
+        for attempt in range(20):
+            try:
+                tmp.replace(target)
+                break
+            except PermissionError:
+                # Windows can transiently refuse to replace a file another
+                # process (e.g. a just-finished actor) still has open; retry.
+                if attempt == 19:
+                    raise
+                time.sleep(0.1)
+    finally:
+        try:
+            tmp.unlink(missing_ok=True)
+        except OSError:
+            pass
+
+
+def cpu_state(module):
+    return {k: v.detach().cpu() for k, v in module.state_dict().items()}
+
+
+def export_policy(net, target):
+    atomic_save({"model_state_dict": cpu_state(net), "contract": {"model_config": asdict(net.config)}}, target)
+
+
+def save_training(path, net, critic, policy_opt, critic_opt, iteration, settings, *, export=None,
+                  policy_step=0):
+    atomic_save({
+        "version": 1, "model_state_dict": cpu_state(net), "critic": cpu_state(critic),
+        "policy_optimizer": policy_opt.state_dict(), "critic_optimizer": critic_opt.state_dict(),
+        "iteration": iteration, "settings": settings, "policy_step": int(policy_step),
+        "torch_rng": torch.get_rng_state(),
+    }, path)
+    if export is not None:
+        export_policy(net, export)
+
+
+def load_training(path, net, critic, policy_opt, critic_opt):
+    # Only the trainer's own local checkpoints are trusted here.
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    if payload["version"] != 1:
+        raise ValueError("unsupported crforge PPO checkpoint version")
+    net.load_state_dict(payload["model_state_dict"])
+    critic.load_state_dict(payload["critic"])
+    policy_opt.load_state_dict(payload["policy_optimizer"])
+    critic_opt.load_state_dict(payload["critic_optimizer"])
+    return payload

@@ -13,13 +13,24 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
-from cr_agent.policy.firstlight_adapter import GRID_HEIGHT, GRID_WIDTH, FirstLightAdapter
+from cr_agent.policy.firstlight_adapter import (
+    BOARD_HEIGHT,
+    BOARD_WIDTH,
+    GRID_HEIGHT,
+    GRID_WIDTH,
+    FirstLightAdapter,
+    _physical_mask_for,
+    cr_tile_to_firstlight,
+)
+from cr_agent.policy.firstlight_v4.catalogs import UNKNOWN_CARD_VOCAB_ID
+from cr_agent.policy.firstlight_v4.config import CHILD_FEATURE_NAMES, GROUP_FEATURE_NAMES
 from cr_agent.policy.firstlight_v4.tensors import (
+    BattleGroupSetV4,
     RecurrentPolicyStateV4,
     concatenate_padded_tensor_records,
 )
 from cr_agent.state.schemas import ActionCommand, GameState
-from cr_agent.state.tables import Catalog
+from cr_agent.state.tables import Catalog, resolve_card_name
 
 
 WAIT = 0
@@ -91,6 +102,161 @@ def project_play(action: int, mask: Mask, stats: MaskStats) -> int:
     stats.projected += 1
     stats.displacement_sum += sqrt(int(distances_sq[nearest]))
     return start + int(cells[nearest])
+
+
+class CachedFirstLightAdapter(FirstLightAdapter):
+    """FirstLightAdapter with a pure placement-mask cache.
+
+    ``_physical_mask_for`` depends only on the resolved card name/kind and the
+    destroyed enemy lanes (it explicitly discards ``ready`` and ``state``).
+    Caching its result changes no encoded field; ``test_cached_adapter_encode
+    _matches_base`` asserts field-by-field equality against the base adapter.
+    """
+
+    def __init__(self, *args, **kwargs) -> None:
+        super().__init__(*args, **kwargs)
+        self._placement_cache: dict[tuple, tuple[list[list[bool]], int]] = {}
+
+    def _candidates(self, state: GameState) -> list[dict]:
+        elixir = min(10.0, max(0.0, float(state.own_elixir)))
+        destroyed = self._open_lanes()
+        plan = []
+        for slot in state.hand:
+            vocab = self._candidate_vocab(slot)
+            cost = self.card_cost(slot.name, slot.cost) if slot.name else int(slot.cost or 0)
+            resolved_name = resolve_card_name(slot.name) if slot.name else None
+            kind = "unknown"
+            if self.catalog is not None and slot.name:
+                stats = self.catalog.get(slot.name)
+                kind = "unknown" if stats is None else stats.kind
+            legal = bool(slot.ready)
+            if legal:
+                key = (resolved_name, kind, destroyed)
+                cached = self._placement_cache.get(key)
+                if cached is None:
+                    placement_rows = _physical_mask_for(
+                        card_name=resolved_name,
+                        card_kind=kind,
+                        ready=legal,
+                        state=state,
+                        destroyed=destroyed,
+                    )
+                    legal_tiles = sum(1 for row in placement_rows for cell in row if cell)
+                    cached = (placement_rows, legal_tiles)
+                    self._placement_cache[key] = cached
+                placement_rows, legal_tiles = cached
+            else:
+                placement_rows = None
+                legal_tiles = 0
+            plan.append(
+                {
+                    "slot": int(slot.index),
+                    "legal": legal,
+                    "vocab": int(vocab if vocab >= 2 or (legal and vocab == UNKNOWN_CARD_VOCAB_ID) else 0),
+                    "form": 1 if slot.evolution_ready else 0,
+                    "cost": float(cost if legal else 0.0),
+                    "kind": kind,
+                    "name": resolved_name,
+                    "elixir": elixir,
+                    "placement_rows": placement_rows,
+                    "legal_tiles": legal_tiles,
+                }
+            )
+        return plan
+
+    def _groups(self, state: GameState):
+        """Equivalent to FirstLightAdapter._groups, writing only active rows."""
+        config = self.config
+        units = [unit for unit in state.units if unit.side in {"ally", "enemy", "unknown"}][
+            :int(config.max_battle_groups)]
+        group_count = int(config.max_battle_groups)
+        child_count = int(config.max_children_total)
+        group_width = int(config.group_feature_dim)
+        child_width = int(config.child_feature_dim)
+        cache = self.__dict__.setdefault("_group_templates", {})
+        key = (group_count, child_count, group_width, child_width)
+        template = cache.get(key)
+        if template is None:
+            template = cache[key] = {
+                "source_card_vocab_id": torch.zeros(1, group_count, dtype=torch.long),
+                "group_type": torch.zeros(1, group_count, dtype=torch.long),
+                "owner_type": torch.full((1, group_count), 2, dtype=torch.long),
+                "runtime_form": torch.zeros(1, group_count, dtype=torch.long),
+                "features": torch.zeros(1, group_count, group_width, dtype=torch.float32),
+                "position": torch.zeros(1, group_count, 2, dtype=torch.float32),
+                "extent": torch.zeros(1, group_count, 4, dtype=torch.float32),
+                "mask": torch.zeros(1, group_count, dtype=torch.bool),
+                "child_archetype_id": torch.zeros(1, child_count, dtype=torch.long),
+                "child_group_index": torch.zeros(1, child_count, dtype=torch.long),
+                "child_type": torch.zeros(1, child_count, dtype=torch.long),
+                "child_features": torch.zeros(1, child_count, child_width, dtype=torch.float32),
+                "child_position": torch.zeros(1, child_count, 2, dtype=torch.float32),
+                "child_extent": torch.zeros(1, child_count, 4, dtype=torch.float32),
+                "child_radius": torch.zeros(1, child_count, dtype=torch.float32),
+                "child_mask": torch.zeros(1, child_count, dtype=torch.bool),
+            }
+        out = {name: tensor.clone() for name, tensor in template.items()}
+        count = len(units)
+        if count:
+            member_idx = GROUP_FEATURE_NAMES.index("member_count_over_16")
+            group_hp_idx = GROUP_FEATURE_NAMES.index("mean_hitpoints_ratio")
+            child_hp_idx = CHILD_FEATURE_NAMES.index("hitpoints_ratio")
+            child_x_idx = CHILD_FEATURE_NAMES.index("x_over_board_width")
+            child_y_idx = CHILD_FEATURE_NAMES.index("y_over_board_height")
+            source, gtype, owner, form = [], [], [], []
+            gfeat, gpos, gext, gmask = [], [], [], []
+            archetype, child_group, child_type = [], [], []
+            cfeat, cpos, cext, cmask = [], [], [], []
+            for index, unit in enumerate(units):
+                vocab = self.vocab_of(unit.name)
+                fx, fy = cr_tile_to_firstlight(unit.x, unit.y)
+                side = 0 if unit.side == "ally" else 1 if unit.side == "enemy" else 2
+                building = unit.category == "building"
+                half = 0.6 if building else 0.0
+                feature = [0.0] * group_width
+                if member_idx < group_width:
+                    feature[member_idx] = 1.0 / 16.0
+                hp = 1.0 if unit.hp_ratio is None else float(unit.hp_ratio)
+                if group_hp_idx < group_width:
+                    feature[group_hp_idx] = hp
+                child = [0.0] * child_width
+                if child_hp_idx < child_width:
+                    child[child_hp_idx] = hp
+                if child_x_idx < child_width:
+                    child[child_x_idx] = fx / BOARD_WIDTH
+                if child_y_idx < child_width:
+                    child[child_y_idx] = fy / BOARD_HEIGHT
+                source.append(vocab if vocab >= 2 else UNKNOWN_CARD_VOCAB_ID)
+                gtype.append(0)
+                owner.append(side)
+                form.append(1 if unit.evolved or unit.category == "evolution" else 0)
+                gfeat.append(feature)
+                gpos.append((fx, fy))
+                gext.append((fx - half, fy - half, fx + half, fy + half))
+                gmask.append(True)
+                archetype.append(UNKNOWN_CARD_VOCAB_ID)
+                child_group.append(index)
+                child_type.append(1 if building else 3 if unit.category == "spell_projectile" else 0)
+                cfeat.append(child)
+                cpos.append((fx, fy))
+                cext.append((fx - half, fy - half, fx + half, fy + half))
+                cmask.append(True)
+            out["source_card_vocab_id"][0, :count] = torch.tensor(source, dtype=torch.long)
+            out["group_type"][0, :count] = torch.tensor(gtype, dtype=torch.long)
+            out["owner_type"][0, :count] = torch.tensor(owner, dtype=torch.long)
+            out["runtime_form"][0, :count] = torch.tensor(form, dtype=torch.long)
+            out["features"][0, :count] = torch.tensor(gfeat, dtype=torch.float32)
+            out["position"][0, :count] = torch.tensor(gpos, dtype=torch.float32)
+            out["extent"][0, :count] = torch.tensor(gext, dtype=torch.float32)
+            out["mask"][0, :count] = torch.tensor(gmask, dtype=torch.bool)
+            out["child_archetype_id"][0, :count] = torch.tensor(archetype, dtype=torch.long)
+            out["child_group_index"][0, :count] = torch.tensor(child_group, dtype=torch.long)
+            out["child_type"][0, :count] = torch.tensor(child_type, dtype=torch.long)
+            out["child_features"][0, :count] = torch.tensor(cfeat, dtype=torch.float32)
+            out["child_position"][0, :count] = torch.tensor(cpos, dtype=torch.float32)
+            out["child_extent"][0, :count] = torch.tensor(cext, dtype=torch.float32)
+            out["child_mask"][0, :count] = torch.tensor(cmask, dtype=torch.bool)
+        return BattleGroupSetV4(**out)
 
 
 @dataclass
@@ -166,7 +332,7 @@ class BatchedFirstLight:
         self._seats.pop(seat, None)
 
     def _new_seat(self) -> _SeatMemory:
-        adapter = FirstLightAdapter(
+        adapter = CachedFirstLightAdapter(
             self.net.config, self._names, self._raw_ids, self.catalog, legacy_names=self._legacy_names,
         )
         return _SeatMemory(adapter, self.net.initial_state(1, device=self.device))

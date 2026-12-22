@@ -1,0 +1,477 @@
+"""Spawn-safe crforge collection; only CPU tensors cross the process boundary."""
+
+from collections import defaultdict
+from contextlib import ExitStack, nullcontext
+from dataclasses import dataclass
+from pathlib import Path
+import random
+import signal
+from time import perf_counter
+import traceback
+
+import numpy as np
+import torch
+
+from cr_agent.policy.firstlight_v4.build import load_catalog_bundle, load_firstlight_model
+from cr_agent.policy.firstlight_v4.tensors import (
+    RecurrentPolicyStateV4,
+    concatenate_padded_tensor_records,
+)
+from cr_agent.state.tables import load_catalog
+from .decks import TRAIN_DECKS, USER_DECK
+from .duel import DECISION_TICKS, INSTALL, ROOT, TABLES, _deck_rows, _engine_module
+from .ppo_core import atomic_save, first_distribution, first_step, shaped_reward
+from .sim_policy import BatchedFirstLight, MaskStats, WAIT, encode_play, project_play
+from .sim_state import NameMap, SeatState, convert_observation
+from .vision_noise import VisionNoise
+
+
+EVERLIGHT = ROOT / "models/firstlight/everlight.pt"
+OPPONENTS = ("current", "everlight", "snapshot", "scripted")
+TRAIN_SEED_LIMIT = 2**30
+
+
+def training_seed(seed, game_id):
+    """One permutation per run; no collisions within a run before wrapping."""
+    return (seed + 0x2C9277B5 * game_id) % TRAIN_SEED_LIMIT
+
+
+def autocast(device, bf16):
+    return torch.autocast("cuda", dtype=torch.bfloat16) if device.type == "cuda" and bf16 else nullcontext()
+
+
+def process_rss():
+    try:
+        import psutil
+    except ImportError:
+        return None
+    return psutil.Process().memory_info().rss
+
+
+class CleanFeatures:
+    """Critic-only data. Both sides' gauges are read from their own observation."""
+
+    def __init__(self, vector):
+        self.schema = vector.schema
+        self.scalar_names = ("entity.count.true",)
+        fields = {f["name"]: f for f in vector.metadata["fields"]["fields"]}
+        self.count = fields["entity.count.true"]["offset"]
+        self.columns = {name: fields[f"entity.{name}.true"]["offset"]
+                        for name in ("hp", "max_hp", "flags", "kind", "side", "y")}
+        self.hp_order = [f"own_{tower}" for tower in ("left", "right", "king")]
+
+    def __call__(self, vector, seat, info, settings):
+        s = self.schema
+        block = vector.fields[0]
+        n = int(block[self.count])
+        cols = {name: block[i:i + n] for name, i in self.columns.items()}
+        char = (cols["kind"] == s.kinds["character"]) & ((cols["flags"] & s.flags["alive"]) != 0)
+        air = (cols["flags"] & s.flags["air"]) != 0
+        building = (cols["flags"] & s.flags["building"]) != 0
+        features, towers = [], []
+        for side in (seat, 1 - seat):
+            obs = vector.observations[0, side]
+            features.append(s.field(obs, "elixir") / (s.scales["elixir_scale"] * vector.max_elixir))
+            hp = [max(0, s.field(obs, f"{name}_hp")) / max(1, s.field(obs, f"{name}_max_hp"))
+                  for name in self.hp_order]
+            towers.append(sum(hp) / 3.)
+            features.extend(hp)
+            selected = char & (cols["side"] == side)
+            for category in (~air & ~building, air & ~building, building):
+                matches = selected & category
+                features.extend((np.log1p(np.count_nonzero(matches)), np.log1p(cols["hp"][matches].clip(0).sum() / 1000)))
+            y = cols["y"][selected]
+            norm_y = float(y.mean() / 32_000) if len(y) else .5
+            features.append(norm_y if side == 0 else 1. - norm_y)
+        own = vector.observations[0, seat]
+        features.extend((s.field(own, "time_ms") / 300_000, float(s.field(own, "overtime"))))
+        crown_diff = (info[f"crowns_{seat}"] - info[f"crowns_{1 - seat}"]) / 3.
+        phi = settings["crown_shaping"] * crown_diff + settings["hp_shaping"] * (towers[0] - towers[1])
+        return torch.tensor(features, dtype=torch.float32), phi
+
+
+@dataclass
+class Decision:
+    obs: object
+    initial: object
+    action: torch.Tensor
+    logp: torch.Tensor
+    gate: torch.Tensor
+    entropy: torch.Tensor
+    candidate_logp: torch.Tensor
+    reference: torch.Tensor | None
+    features: torch.Tensor
+    reward: float
+    done: bool
+    start: bool
+    valid: bool
+
+
+def _segment(rows):
+    data = {name: torch.stack([getattr(r, name) for r in rows]) for name in
+            ("action", "logp", "gate", "entropy", "candidate_logp", "features")}
+    data.update({name: torch.tensor([getattr(r, name) for r in rows]) for name in
+                 ("reward", "done", "start", "valid")})
+    if rows[0].obs is not None:
+        data["obs"] = concatenate_padded_tensor_records(tuple(r.obs for r in rows))
+        data["initial"] = rows[0].initial
+        if rows[0].reference is not None:
+            data["reference"] = torch.stack([r.reference for r in rows])
+    return data
+
+
+class Match:
+    def __init__(self, vector, bot, wrapper):
+        self.vector = vector
+        self.bot = bot
+        self.wrapper = wrapper
+        self.game_index = 0
+        self.snapshot = None
+        self.done = True
+
+    def reset(self, kind, snapshot, seat, seed, own_deck, other_deck, settings):
+        self.kind, self.snapshot, self.seat = kind, snapshot, seat
+        self.game_seed = seed
+        self.rng = np.random.default_rng(seed)
+        self.noise = [VisionNoise(seed * 2 + i) if settings["vision_noise"] and
+                      (i == seat or settings["opponent_noise"]) else None for i in range(2)]
+        self.vector.reset([seed], own_deck if seat == 0 else other_deck,
+                          other_deck if seat == 0 else own_deck)
+        if self.vector.dones[0]:
+            raise RuntimeError(f"crforge reset failed, seed={seed}: {self.vector.fault(0)}")
+        self.seat_state = [SeatState(), SeatState()]
+        self.memory = [self.wrapper._new_seat(), self.wrapper._new_seat()]
+        self.ref = self.wrapper.net.initial_state(1)
+        self.start, self.done = True, False
+        self.full = self.full_wait = 0
+        self.game_index += 1
+
+    def encode(self, side, names):
+        v = self.vector
+        state = convert_observation(v.observations[0, side], v.schema, names, self.seat_state[side])
+        if self.noise[side] is not None:
+            state = self.noise[side](state)
+        adapter = self.memory[side].adapter
+        adapter.note_time(state)
+        return adapter.encode(state)[0]
+
+
+def _infer(net, device, rows, *, bf16=False, forced=None):
+    """Batched inference at one decision tick.
+
+    ``rows`` are ``(match, side, encoded_observation)``; ``side`` may be ``0``,
+    ``1`` or ``"ref"`` (the reference-policy recurrent state). ``forced`` is an
+    optional per-row list: a 3-element action tensor forces that row, ``None``
+    samples it. Mixing sampled and forced rows lets the fixed Everlight
+    opponent and the Everlight reference share a single model forward.
+    """
+    if not rows:
+        return None
+    batches = concatenate_padded_tensor_records(tuple(row[2] for row in rows)).to(device)
+    states = [m.ref if side == "ref" else m.memory[side].recurrent for m, side, _ in rows]
+    hidden = torch.cat([s.hidden for s in states], dim=0)
+    cell = torch.cat([s.cell for s in states], dim=0)
+    initial = RecurrentPolicyStateV4(hidden=hidden, cell=cell)
+    if forced is None:
+        with autocast(device, bf16):
+            step = first_step(net, batches, initial)
+    else:
+        sample = [f is None for f in forced]
+        if all(sample):
+            with autocast(device, bf16):
+                step = first_step(net, batches, initial)
+        elif not any(sample):
+            actions = torch.stack(tuple(f.to(device) for f in forced), dim=0)
+            with autocast(device, bf16):
+                step = first_step(net, batches, initial, action=actions)
+        else:
+            padded = [torch.zeros(3, dtype=torch.long, device=device) if f is None else f.to(device)
+                      for f in forced]
+            actions = torch.stack(padded, dim=0)
+            sample_rows = torch.tensor(sample, dtype=torch.bool, device=device)
+            with autocast(device, bf16):
+                context = net(batches, initial, validate=False)
+                step = first_distribution(net, batches, context, action=actions, sample_rows=sample_rows)
+    hidden_out, cell_out = step.state.hidden, step.state.cell
+    for i, (match, side, _) in enumerate(rows):
+        state = RecurrentPolicyStateV4(hidden=hidden_out[i:i + 1].to(device),
+                                       cell=cell_out[i:i + 1].to(device))
+        if side == "ref":
+            match.ref = state
+        else:
+            match.memory[side].recurrent = state
+    return step
+
+
+def _prefix_step(step, count: int):
+    """First ``count`` rows of a step record, enough for ``_commands``."""
+    from types import SimpleNamespace
+    return SimpleNamespace(action=step.action[:count], grid=step.grid[:count], legal=step.legal[:count])
+
+
+def _commands(rows, step, stats):
+    packed = torch.cat((step.action, step.grid[:, None], step.legal[:, None]), 1).cpu().tolist()
+    valid, has_legal = [], []
+    for (m, side, batch), (gate, c, cell, grid, legal) in zip(rows, packed, strict=True):
+        v, adapter = m.vector, m.memory[side].adapter
+        proposed = WAIT
+        if gate:
+            candidates = batch.candidates
+            slot = int(candidates.native_hand_slot[0, c])
+            x, y = (cell % 18, cell // 18) if grid else (9, 12)
+            proposed = encode_play(slot, x, y)
+        action = project_play(proposed, v.masks[0, side], stats)
+        if action == WAIT:
+            adapter.remember_wait()
+        else:
+            actual_cell = (action - 1) % (18 * 32)
+            adapter.remember_action(int(candidates.visible_card_vocab_id[0, c]),
+                                    int(candidates.effective_form[0, c]), actual_cell)
+        v.actions[0, side] = action
+        locked = v.schema.field(v.observations[0, side], "play_open_in_ticks") > 0
+        valid.append(bool(legal) and not locked and action == proposed)
+        has_legal.append(bool(legal))
+    return valid, has_legal
+
+
+def collect(matches, names, pools, settings, models, paths, rng, actor, iteration, pipe, record_policy):
+    device = next(models["current"].parameters()).device
+    bf16 = settings["bf16"]
+    snapshot_path, snapshots = paths
+    quota, extra = divmod(settings["decisions_per_actor"], len(matches))
+    limits = [quota + (i < extra) for i in range(len(matches))]
+    rows_by_stream = [[] for _ in matches]
+    segments = [[] for _ in matches]
+    games, timing = [], defaultdict(float)
+    resolver = CleanFeatures(matches[0].vector)
+    mask_stats = MaskStats()
+    counts = defaultdict(float)
+    active_snapshot = snapshot_path
+    need_ref = record_policy and (settings["kl_initial"] > 0 or settings["kl_min"] > 0)
+    max_games = TRAIN_SEED_LIMIT // (settings["actors"] * settings["envs"])
+    # Absolute iteration blocks keep the seed namespace disjoint across resume.
+    games_per_rollout = settings["decisions_per_actor"] + 1
+    if device.type == "cuda":
+        torch.cuda.reset_peak_memory_stats(device)
+    start = perf_counter()
+    for t in range(max(limits)):
+        if pipe.poll():
+            if pipe.recv() != "stop":
+                raise RuntimeError("unexpected actor command during collection")
+            return None, active_snapshot
+        tick_start = perf_counter()
+        active = [(i, m) for i, m in enumerate(matches) if t < limits[i]]
+        groups = defaultdict(list)
+        learned = []
+        for i, m in active:
+            if m.done:
+                kind = rng.choices(OPPONENTS, weights=settings["league"], k=1)[0]
+                if kind == "snapshot" and not snapshots:
+                    kind = "everlight"
+                if kind == "snapshot" and not any(other.snapshot and not other.done for other in matches):
+                    picked = rng.choice(snapshots)
+                    if picked != active_snapshot:
+                        net = models.get("snapshot")
+                        if net is None:
+                            net = models["snapshot"] = load_firstlight_model(
+                                EVERLIGHT, bundle=m.wrapper.bundle, device=device)
+                        # No mmap: Windows keeps memory-mapped checkpoints
+                        # locked and blocks later replace/delete.
+                        weights = torch.load(picked, map_location="cpu", weights_only=True)
+                        net.load_state_dict(weights["model_state_dict"])
+                        del weights
+                        with autocast(device, bf16):
+                            net.refresh_rollout_static_memory()
+                        active_snapshot = picked
+                episode_id = iteration * games_per_rollout + t
+                if episode_id >= max_games:
+                    raise RuntimeError("training seed namespace exhausted")
+                seed = training_seed(settings["seed"], episode_id * settings["actors"] * len(matches)
+                                     + actor * len(matches) + i)
+                deck = pools[0] if rng.random() < .5 else rng.choice(pools[1:])
+                m.reset(kind, active_snapshot if kind == "snapshot" else None, rng.randrange(2),
+                        seed, pools[0], deck, settings)
+            m.vector.actions.fill(WAIT)
+            other = 1 - m.seat
+            learner = (m, m.seat, m.encode(m.seat, names))
+            learned.append(learner)
+            groups["current"].append(learner)
+            if m.kind == "scripted":
+                m.vector.actions[0, other] = m.bot(m.vector.observations[0, other], m.vector.masks[0, other], m.rng)
+            else:
+                groups[m.kind].append((m, other, m.encode(other, names)))
+        timing["encode_and_reset"] += perf_counter() - tick_start
+        tick_start = perf_counter()
+        if record_policy and t % settings["sequence_length"] == 0:
+            states = [m.memory[side].recurrent for m, side, _ in learned]
+            if states:
+                hidden_cpu = torch.cat([s.hidden for s in states], dim=0).to("cpu")
+                cell_cpu = torch.cat([s.cell for s in states], dim=0).to("cpu")
+                initial = [RecurrentPolicyStateV4(hidden=hidden_cpu[j:j + 1], cell=cell_cpu[j:j + 1])
+                           for j in range(len(states))]
+            else:
+                initial = None
+        else:
+            initial = None
+        positions = {id(m): j for j, (m, side, _) in enumerate(learned)}
+
+        # Learner and any "current"-opponent rows share one forward.
+        current_group = groups.pop("current")
+        step = _infer(models["current"], device, current_group, bf16=bf16)
+        valid, has_legal = _commands(current_group, step, mask_stats)
+        ix = torch.tensor([j for j, (m, side, _) in enumerate(current_group) if side == m.seat],
+                          device=device)
+        action_gpu = step.action.index_select(0, ix)
+        value = torch.stack((step.log_prob, step.gate[:, 1].exp(), step.entropy,
+                             step.candidate.gather(1, step.action[:, 1:2]).squeeze(1)), dim=1)
+        numbers = value.index_select(0, ix).cpu()
+        learner_valid = [v for v, (m, side, _) in zip(valid, current_group, strict=True) if side == m.seat]
+        learner_legal = [v for v, (m, side, _) in zip(has_legal, current_group, strict=True) if side == m.seat]
+
+        everlight_rows = groups.pop("everlight", [])
+        for kind, group in groups.items():
+            if not group:
+                continue
+            step_o = _infer(models[kind], device, group, bf16=bf16)
+            _commands(group, step_o, mask_stats)
+
+        ref_cpu = None
+        if need_ref:
+            # The fixed Everlight opponent and the Everlight reference share
+            # weights: run them as one mixed sample/forced batch.
+            n_opp = len(everlight_rows)
+            ref_rows = [(m, "ref", obs) for m, _side, obs in learned]
+            combined = everlight_rows + ref_rows
+            forced = [None] * n_opp + [action_gpu[j] for j in range(len(ref_rows))]
+            step_e = _infer(models["everlight"], device, combined, bf16=bf16, forced=forced)
+            if n_opp:
+                _commands(everlight_rows, _prefix_step(step_e, n_opp), mask_stats)
+            if record_policy:
+                ref_cpu = torch.cat((step_e.gate[n_opp:], step_e.candidate[n_opp:],
+                                     step_e.location[n_opp:]), dim=1).cpu()
+        elif everlight_rows:
+            step_e = _infer(models["everlight"], device, everlight_rows, bf16=bf16)
+            _commands(everlight_rows, step_e, mask_stats)
+        action = action_gpu.cpu()
+        timing["inference"] += perf_counter() - tick_start
+        tick_start = perf_counter()
+        for i, m in active:
+            j = positions[id(m)]
+            vector, side = m.vector, m.seat
+            own = vector.observations[0, side]
+            full = vector.schema.field(own, "elixir") >= vector.max_elixir * vector.schema.scales["elixir_scale"]
+            wait = vector.actions[0, side] == WAIT
+            m.full += int(full)
+            m.full_wait += int(full and wait)
+            counts["full"] += int(full)
+            counts["full_wait"] += int(full and wait)
+            if full and learner_legal[j]:
+                counts["full_legal"] += 1
+                counts["full_legal_gate_prob_sum"] += float(numbers[j][1])
+            features, phi = resolver(vector, side, vector.info(0), settings)
+            vector.step()
+            info = vector.info(0)
+            if info["fault"] or info["truncated"]:
+                raise RuntimeError(f"crforge fault/truncation seed={m.game_seed}, info={info}: {vector.fault(0)}")
+            m.done = bool(vector.dones[0])
+            terminal = None
+            if m.done:
+                # The other seat's enemy_play_count counts accepted, executed plays.
+                plays = vector.schema.field(vector.observations[0, 1 - side], "enemy_play_count")
+                winner = info["winner"]
+                if winner not in (side, 1 - side, vector.schema.winner_draw):
+                    raise RuntimeError(f"unrecognized terminal result {info}")
+                won = winner == side
+                draw = winner == vector.schema.winner_draw
+                terminal = 1. if won else settings["draw_reward"] if draw else -1.
+                games.append((m.kind, "win" if won else "draw" if draw else "loss", plays, m.full, m.full_wait))
+                after = 0.
+            else:
+                _, after = resolver(vector, side, info, settings)
+            reward = shaped_reward(phi, after, settings["gamma"], terminal)
+            logp, gate, entropy, clp = numbers[j].unbind()
+            rows = rows_by_stream[i]
+            rows.append(Decision(learned[j][2] if record_policy else None,
+                                 initial[j] if initial is not None else None,
+                                 action[j], logp, gate, entropy, clp,
+                                 ref_cpu[j] if ref_cpu is not None else None, features,
+                                 reward, m.done, m.start, learner_valid[j]))
+            m.start = False
+            if len(rows) == settings["sequence_length"] or t + 1 == limits[i]:
+                segments[i].append(_segment(rows))
+                rows.clear()
+        timing["sim_features_and_pack"] += perf_counter() - tick_start
+    streams = [{"segments": seq, "bootstrap": None if m.done else
+                resolver(m.vector, m.seat, m.vector.info(0), settings)[0]}
+               for m, seq in zip(matches, segments, strict=True)]
+    return {"streams": streams, "games": games, "timing": dict(timing),
+            "decisions": sum(limits), "full_counts": dict(counts), "mask_stats": vars(mask_stats),
+            "seconds": perf_counter() - start, "rss_bytes": process_rss(),
+            "allocated": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None,
+            "reserved": torch.cuda.max_memory_reserved(device) if device.type == "cuda" else None}, active_snapshot
+
+
+def actor_main(pipe, actor, settings, scratch):
+    signal.signal(signal.SIGINT, signal.SIG_IGN)
+    torch.set_num_threads(settings["actor_threads"])
+    device = torch.device(settings["actor_device"])
+    seed = settings["seed"] + 1_000_003 * actor
+    torch.manual_seed(seed)
+    rng = random.Random(seed)
+    try:
+        engine = _engine_module()
+        config = engine.LadderConfig(decision_ticks=DECISION_TICKS, level=11, tower_level=11)
+        bundle = load_catalog_bundle()
+        model = load_firstlight_model(EVERLIGHT, bundle=bundle, device=device)
+        models = {"current": model}
+        if settings["league"][1] or settings["league"][2] or settings["kl_initial"] or settings["kl_min"]:
+            models["everlight"] = load_firstlight_model(EVERLIGHT, bundle=bundle, device=device)
+            with autocast(device, settings["bf16"]):
+                models["everlight"].refresh_rollout_static_memory()
+        wrapper = BatchedFirstLight(model, bundle, load_catalog(str(ROOT / "configs/cards.yaml")))
+        snapshot = None
+        with ExitStack() as stack, torch.no_grad():
+            matches = []
+            for _ in range(settings["envs"]):
+                # The Python vector API cannot replace the decks of one live
+                # slot. Independent 1-wide vectors share this actor's one JVM.
+                v = stack.enter_context(engine.VectorBattle(
+                    1, 1, install=INSTALL, tables=TABLES, config=config, fields=True,
+                    jvm_args=("-Xmx1500m", "-XX:ActiveProcessorCount=2"),
+                ))
+                matches.append(Match(v, engine.ScriptedBot().bind(v), wrapper))
+            names = NameMap(v.metadata)
+            pools = [_deck_rows(v, deck) for deck in (USER_DECK, *TRAIN_DECKS)]
+            pipe.send(("ready", None))
+            while (cmd := pipe.recv()) != "stop":
+                iteration, weightfile, snapshots, record_policy = cmd
+                # Per-iteration seeding makes the RNG namespace continue across
+                # --resume independently of process lifetime.
+                iter_seed = settings["seed"] + 1_000_003 * actor + 7_000_013 * iteration
+                torch.manual_seed(iter_seed)
+                rng = random.Random(iter_seed)
+                started = perf_counter()
+                weights = torch.load(weightfile, map_location="cpu", weights_only=True)
+                model.load_state_dict(weights)
+                del weights
+                with autocast(device, settings["bf16"]):
+                    model.refresh_rollout_static_memory()
+                load_seconds = perf_counter() - started
+                result, snapshot = collect(matches, names, pools, settings, models, (snapshot, snapshots),
+                                           rng, actor, iteration, pipe, record_policy)
+                if result is None:
+                    return
+                artifact = Path(scratch) / f"actor-{actor}.pt"
+                started = perf_counter()
+                atomic_save(result, artifact)
+                pipe.send(("result", (str(artifact), load_seconds, perf_counter() - started)))
+    except (BrokenPipeError, EOFError):
+        return
+    except Exception:
+        try:
+            pipe.send(("error", traceback.format_exc()))
+        except (BrokenPipeError, EOFError):
+            pass
+        raise
+    finally:
+        pipe.close()
