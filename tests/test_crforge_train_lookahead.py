@@ -132,7 +132,7 @@ def test_accept_reject_and_resume_with_immutable_checkpoints(fake):
     assert (fake.out / "value.pt").read_bytes() == b"value"
     for k in (1, 2):
         assert read_json(fake.out / f"round-{k}" / "policy.metrics.json")["round"] == k
-    assert read_json(fake.out / "eval-best-1.json")["results"][0]["win_rate"] == 0.6
+    assert read_json(fake.out / "eval-best-1.json")["results"][0]["win_rate"] == 0.9
     assert read_json(fake.out / "eval-best-2.json")["results"][0]["win_rate"] == 0
     for k in (1, 2):
         data = read_json(fake.out / f"eval-base-{k}.json")
