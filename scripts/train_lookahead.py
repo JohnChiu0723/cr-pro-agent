@@ -1,8 +1,9 @@
 """Run an overnight, offline crforge lookahead/distillation loop.
 
 Rerun with the same --out, --base, --mark, --pairs and --eval-seed to resume completed
-stages. --hours is the budget for this invocation. Use one supervisor per OUT;
-incomplete attempts are kept under each round for diagnostics, not for training.
+stages. --hours is the budget for this invocation. --proposal-temperature can change
+on resume and applies to new collections. Use one supervisor per OUT; incomplete
+attempts are kept under each round for diagnostics, not for training.
 """
 from __future__ import annotations
 
@@ -152,7 +153,8 @@ class Supervisor:
             if quota < 1:
                 raise Pause("insufficient time for even one estimated state")
             flags += ["--states", quota, "--options", args.options, "--repeats", args.repeats,
-                      "--horizon", args.horizon, "--marks", args.mark]
+                      "--horizon", args.horizon, "--marks", args.mark,
+                      "--proposal-temperature", args.proposal_temperature]
 
         attempt = self.attempt(round_dir, stage)
         staging = attempt / "data"
@@ -335,6 +337,8 @@ def main(argv=None):
     parser.add_argument("--base", type=Path, required=True)
     parser.add_argument("--hours", type=float, default=10)
     parser.add_argument("--value-minutes", type=float, default=10)
+    parser.add_argument("--proposal-temperature", type=float, default=2.0,
+                        help="proposal sampling temperature for collection (default: %(default)s)")
     for name, default in (("states-per-round", 4000), ("options", 8), ("repeats", 1),
                           ("horizon", 60), ("mark", 60), ("envs", 24), ("workers", 8),
                           ("pairs", 200), ("eval-seed", 1)):
@@ -342,6 +346,8 @@ def main(argv=None):
     args = parser.parse_args(argv)
     if not all(math.isfinite(v) and v > 0 for v in (args.hours, args.value_minutes)):
         parser.error("--hours and --value-minutes must be positive and finite")
+    if not math.isfinite(args.proposal_temperature) or args.proposal_temperature <= 0:
+        parser.error("--proposal-temperature must be positive and finite")
     if args.value_minutes * 60 + COLLECT_GRACE > STAGE_LIMITS["bootstrap"]:
         parser.error("--value-minutes exceeds the bootstrap watchdog limit")
     if min(args.states_per_round, args.repeats, args.envs, args.workers) < 1 or args.options < 2:

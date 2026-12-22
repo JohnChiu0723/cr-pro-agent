@@ -1,8 +1,40 @@
 import importlib.util
 
+import pytest
 import torch
 
 from test_crforge_ppo import _observations, everlight
+
+
+def test_support_preserves_excluded_logp_and_only_redistributes_supported_mass():
+    from cr_agent.policy.firstlight_v4.play_adapter import PlayAdapter
+
+    adapter = PlayAdapter(2, support=.125)
+    base = torch.tensor([[.625, .25, .125, 0.], [.875, .0625, .0625, 0.]]).log()
+    delta = torch.tensor([[0., 2., -1., 1e5], [0., 10., 50., 1e5]], requires_grad=True)
+    corrected = adapter.redistribute(base, delta)
+    assert corrected[0, -1].item() == base[0, -1].item()
+    assert torch.equal(corrected[1], base[1])
+    weights = base[0, :3].exp() * delta[0, :3].exp()
+    torch.testing.assert_close(corrected[0, :3].exp(), weights / weights.sum())
+    corrected.exp().square().sum().backward()
+    assert delta.grad.isfinite().all()
+    assert not delta.grad[1].any()
+    assert delta.grad[0, -1] == 0
+
+
+def test_support_checkpoint_defaults_only_when_key_is_missing():
+    from cr_agent.policy.firstlight_v4.play_adapter import PlayAdapter
+
+    adapter = PlayAdapter(2, support=.125)
+    state = adapter.state_dict()
+    assert state["support"] == .125
+    restored = PlayAdapter(2)
+    restored.load_state_dict(state, strict=True)
+    assert restored.support == .125
+    del state["support"]
+    restored.load_state_dict(state, strict=True)
+    assert restored.support.item() == pytest.approx(.01)
 
 
 def test_full_location_matches_single_cell_under_autocast():
@@ -56,17 +88,25 @@ def test_legacy_checkpoint_and_adapter_round_trip(tmp_path, everlight):
     q, k = net.candidate_query(dec.float()), net.candidate_key(memory.float())
     expected = torch.einsum("bd,bcd->bc", q, k) / net.config.candidate_dim**.5
     torch.testing.assert_close(net.candidate_logits(dec, memory), expected, rtol=0, atol=0)
-    base = first_distribution(net, row, ctx)
+    base = first_distribution(net, row, ctx, action=torch.tensor([[1, 0, 0]]))
+    base.action[:, 1] = base.candidate.argmax(1)
+    base = first_distribution(net, row, ctx, action=base.action)
     selected = net._selected_candidate_memory(memory, base.action[:, 1])
     old_loc, old_keys = net._location_logits(dec, selected, ctx.encoded.spatial_memory)
     try:
         net.play_adapter = PlayAdapter(dec.shape[-1], memory.shape[-1], ctx.encoded.spatial_memory.shape[1],
                                        members=2).eval()
         logits, keys = net._location_logits(dec, selected, ctx.encoded.spatial_memory)
-        assert not torch.equal(logits, old_loc)
+        assert torch.equal(logits, old_loc)
         torch.testing.assert_close(keys, old_keys, rtol=0, atol=0)
+        torch.testing.assert_close(net.candidate_logits(dec, memory), expected, rtol=0, atol=0)
         result = first_distribution(net, row, ctx, action=base.action)
         assert not torch.equal(result.candidate, base.candidate)
+        for key in ("candidate", "location"):
+            before, after = getattr(base, key), getattr(result, key)
+            excluded = before.exp() < .01
+            assert torch.equal(before[excluded], after[excluded])
+            torch.testing.assert_close(after.exp().sum(1), torch.ones(1))
         calls = {"card": 0, "location": 0}
 
         def count(key):
@@ -88,13 +128,30 @@ def test_legacy_checkpoint_and_adapter_round_trip(tmp_path, everlight):
         first = first_distribution(net, row, ctx, action=command)
         index = torch.arange(len(command))
         torch.testing.assert_close(native.action_components.candidate_log_prob[:, 0],
-                                   first.candidate[index, command[:, 1]])
+                                   first.candidate[index, command[:, 1]], rtol=0, atol=0)
         torch.testing.assert_close(native.action_components.target_log_prob[:, 0],
-                                   torch.where(first.grid, first.location[index, command[:, 2]], 0.))
+                                   torch.where(first.grid, first.location[index, command[:, 2]], 0.),
+                                   rtol=0, atol=0)
+        greedy = net._decode(row, ctx, sample=False, forced_actions=None, gate_temperature=1.,
+                             action_temperature=2., continue_temperature=1., validate=False,
+                             preselected_gate=native.actions.gate)
+        greedy_command = torch.stack((greedy.actions.gate, greedy.actions.candidate_index[:, 0],
+                                      greedy.actions.target_cell[:, 0].clamp_min(0)), dim=1)
+        greedy_first = first_distribution(net, row, ctx, action=greedy_command)
+        for key, value, column in (("candidate", greedy.action_components.candidate_log_prob, 1),
+                                   ("location", greedy.action_components.target_log_prob, 2)):
+            if key == "location" and not greedy_first.grid.item():
+                continue
+            lp = getattr(greedy_first, key)
+            assert greedy_command[0, column] == lp.argmax(1)
+            torch.testing.assert_close(value[0, 0], (lp / 2).log_softmax(-1)[0, greedy_command[0, column]])
         net.set_ppo_action_temperature(.75)
+        net.play_adapter.support.fill_(.0125)
+        result = first_distribution(net, row, ctx, action=base.action)
         export_policy(net, path)
         restored = load_firstlight_model(path, bundle=bundle, device="cpu")
         assert restored.ppo_action_temperature == .75
+        assert restored.play_adapter.support.item() == pytest.approx(.0125)
         step = first_distribution(restored, row, restored(row, restored.initial_state(1), validate=False),
                                   action=base.action)
         for key in ("gate", "candidate", "location"):

@@ -16,6 +16,7 @@ import torch
 from cr_agent.policy.firstlight_v4.build import load_firstlight_model, preferred_device
 from cr_agent.policy.firstlight_v4.decoding import ShadowCandidateLegality, elixir_multiplier_from_match_scalars
 from cr_agent.policy.firstlight_v4.model import _distribution
+from cr_agent.policy.firstlight_v4.play_adapter import DEFAULT_PLAY_SUPPORT
 from cr_agent.policy.firstlight_v4.tensors import (
     TARGET_GRID, concatenate_padded_tensor_records, concatenate_tensor_records,
 )
@@ -46,7 +47,8 @@ class Features:
     spatial: torch.Tensor
     cell: torch.Tensor
     grid: torch.Tensor
-    logp: torch.Tensor
+    candidate_logp: torch.Tensor
+    location_logp: torch.Tensor
     q: torch.Tensor
     height: int = 32
     width: int = 18
@@ -106,12 +108,8 @@ def _extract_chunk(net, examples, device):
         locations = _distribution(ll.flatten(1), mask=shadow.placement()[owner, chosen].flatten(1),
                                   temperature=1., validate=False)
         grid = (obs.candidates.target_mode[owner, chosen] == TARGET_GRID)[pair_device]
-        logp = candidates.logits[owner, chosen][pair_device]
-        # Adding two finite masked-logit sentinels can underflow; keep the
-        # equivalent zero-weight sentinel for the later option softmax.
-        logp = (logp + torch.where(grid, locations.logits[pair_device, safe], 0.)).clamp_min(
-            torch.finfo(logp.dtype).min
-        )
+        candidate_logp = candidates.logits[owner, chosen][pair_device]
+        location_logp = torch.where(grid, locations.logits[pair_device, safe], 0.)
         spatial_map = enc.spatial_memory
         if net.constant_spatial_memory is not None:
             spatial_map = net.constant_spatial_memory.unsqueeze(0).expand(len(examples), -1, -1, -1)
@@ -119,7 +117,8 @@ def _extract_chunk(net, examples, device):
     return {
         "counts": counts, "pair": pair, "cell": action[:, 2].clone(), "grid": grid.cpu(),
         "dec": dec.cpu().half(), "candidate": candidate.cpu().half(), "spatial": spatial.cpu().half(),
-        "logp": logp.cpu(), "q": torch.cat([ex.q for ex in examples]),
+        "candidate_logp": candidate_logp.cpu(), "location_logp": location_logp.cpu(),
+        "q": torch.cat([ex.q for ex in examples]),
     }
 
 
@@ -143,7 +142,8 @@ def extract_features(net, shards, value, *, mark, device):
         raise ValueError("no eligible play examples in the input shards")
     data = Features(games, **{name: torch.cat(parts) for name, parts in columns.items()},
                     height=net.config.board_height, width=net.config.board_width)
-    if not all(x.isfinite().all() for x in (data.dec, data.candidate, data.spatial, data.logp, data.q)):
+    if not all(x.isfinite().all() for x in (data.dec, data.candidate, data.spatial,
+                                           data.candidate_logp, data.location_logp, data.q)):
         raise ValueError("non-finite frozen features or targets")
     return data
 
@@ -226,37 +226,68 @@ def _predict(adapter, data, ids, predictions, device):
         loc = torch.cat((cand, spatial, pos), -1)
         card, location = zip(*[(member.card(cand, dec), member.location(loc, dec))
                                for member in adapter.members])
-        combined = torch.stack(card).mean(0) + _center(torch.stack(location).mean(0), pair, nc)
+        location_delta = _center(torch.stack(location).mean(0), pair, nc)
+        combined = torch.stack(card).mean(0) + torch.where(_to(data.grid[rows], device), location_delta, 0.)
         predictions[rows] = _center(combined, state, ns).cpu()
 
 
-def _report(data, predictions, scales):
+def _report(data, predictions, scales, *, support):
     n = len(data.games)
-    rows, state = data.option_rows(torch.arange(n))
-    assert len(rows) == len(predictions)
+    state = torch.arange(n).repeat_interleave(data.counts, output_size=len(predictions))
     game_map = {game: i for i, game in enumerate(sorted(set(data.games)))}
     game = torch.tensor([game_map[g] for g in data.games])
-    q = _center(data.q.double(), state, data.counts)
 
-    def softmax(logits):
+    # Match the sampled-option proxy in rep2, not the full-board decoder:
+    # renormalize both policies over just the supported sampled options.
+    eligible = (data.candidate_logp.exp() >= support) & (
+        ~data.grid | (data.location_logp.exp() >= support)
+    )
+    eligible &= torch.bincount(state[eligible], minlength=n)[state] >= 2
+    q = data.q[eligible].double()
+    state = state[eligible]
+    lp = data.candidate_logp[eligible].double() + torch.where(
+        data.grid[eligible], data.location_logp[eligible].double(), 0.
+    )
+    predictions = predictions[eligible].double()
+    index = torch.arange(len(state))
+
+    def measure(logits):
         peak = logits.new_full((n,), -torch.inf).scatter_reduce_(0, state, logits, reduce="amax")
-        w = (logits - peak[state]).exp()
-        return w / w.new_zeros(n).index_add_(0, state, w)[state]
+        shifted = logits - peak[state]
+        logp = shifted - logits.new_zeros(n).index_add_(0, state, shifted.exp())[state].log()
+        best = index.new_full((n,), len(index)).scatter_reduce_(
+            0, state, torch.where(shifted == 0, index, len(index)), reduce="amin"
+        )
+        return logp, best
 
-    lp = data.logp.double()
-    base = softmax(lp)
+    base_logp, base_best = measure(lp)
+    base = base_logp.exp()
+    compared = int((base_best != len(index)).sum())
     results = []
     for scale in scales:
-        change = softmax(lp + scale * predictions.double()) - base
-        delta = q.new_zeros(n).index_add_(0, state, change * q)
+        logp, best = measure(lp + scale * predictions)
+        prob = logp.exp()
+        delta = q.new_zeros(n).index_add_(0, state, (prob - base) * q)
         mean = delta.mean()
         residuals = delta.new_zeros(len(game_map)).index_add_(0, game, delta - mean)
-        results.append({"scale": scale, "states": n, "games": len(game_map),
-                        "improvement_mean": mean.item(), "improvement_se": residuals.norm().item() / n})
+        results.append({"scale": scale, "states": n, "compared_states": compared, "games": len(game_map),
+                        "improvement_mean": mean.item(), "improvement_se": residuals.norm().item() / n,
+                        "mean_kl": (prob * (logp - base_logp)).sum().item() / n,
+                        "argmax_changed_fraction": (best != base_best).sum().item() / n})
     return results
 
 
-def cross_validate(data, *, device, epochs, members, seed, scales):
+def _select_scale(results):
+    def lower(row):
+        return row["improvement_mean"] - row["improvement_se"]
+
+    best = max(results, key=lambda row: (lower(row), -row["scale"]))
+    if lower(best) <= 0.:
+        return min(row["scale"] for row in results), True
+    return best["scale"], False
+
+
+def cross_validate(data, *, device, epochs, members, seed, scales, support=DEFAULT_PLAY_SUPPORT):
     folds = game_folds(data.games, seed=seed)
     predictions = torch.empty_like(data.q)
     ids = torch.arange(len(folds))
@@ -269,10 +300,9 @@ def cross_validate(data, *, device, epochs, members, seed, scales):
         print(f"[adapter] fold {fold + 1}/5: train={len(train)}, held={len(held)}", flush=True)
     if not predictions.isfinite().all():
         raise ValueError("non-finite adapter predictions")
-    results = _report(data, predictions, scales)
-    best = max(results, key=lambda row: (row["improvement_mean"], -row["scale"]))
-    fallback = best["improvement_mean"] <= 0.
-    return (min(scales) if fallback else best["scale"]), results, fallback
+    results = _report(data, predictions, scales, support=support)
+    scale, fallback = _select_scale(results)
+    return scale, results, fallback
 
 
 def main(argv=None):
@@ -286,11 +316,14 @@ def main(argv=None):
     p.add_argument("--device", help="default: CUDA if available, otherwise CPU")
     p.add_argument("--epochs", type=int, default=30)
     p.add_argument("--members", type=int, default=3)
-    p.add_argument("--scales", type=float, nargs="+", default=[100., 200., 400.])
+    p.add_argument("--scales", type=float, nargs="+", default=[50., 100., 200.])
+    p.add_argument("--support", type=float, default=DEFAULT_PLAY_SUPPORT)
     p.add_argument("--cuda-memory-limit-gib", type=float, help="optional CUDA allocator cap in GiB")
     args = p.parse_args(argv)
     if min(args.epochs, args.members) < 1 or any(not 0 < v < math.inf for v in args.scales):
         p.error("epochs, members and scales must be positive; scales must be finite")
+    if not 0 < args.support <= 1:
+        p.error("--support must be in (0, 1]")
     if not args.weights.is_file() or not args.value.is_file():
         p.error("--weights and --value must be local files")
     device = torch.device(args.device) if args.device is not None else preferred_device()
@@ -326,22 +359,24 @@ def main(argv=None):
         print(f"[adapter] states={len(data.games)}, games={len(set(data.games))}, options={len(data.q)}",
               flush=True)
         fit = dict(device=device, epochs=args.epochs, members=args.members, seed=args.seed)
-        scale, rows, fallback = cross_validate(data, **fit, scales=args.scales)
+        scale, rows, fallback = cross_validate(data, **fit, scales=args.scales, support=args.support)
         for row in rows:
             print(f"[adapter] scale={row['scale']:g}: {row['improvement_mean']:+.6f}"
-                  f" ± {row['improvement_se']:.6f}", flush=True)
-        reason = "best CV improvement was nonpositive; using minimum scale" if fallback else None
+                  f" ± {row['improvement_se']:.6f}; KL={row['mean_kl']:.6f},"
+                  f" argmax changed={row['argmax_changed_fraction']:.2%}", flush=True)
+        reason = "all CV mean - SE scores were nonpositive; using minimum scale" if fallback else None
         print(f"[adapter] selected scale={scale:g}" + (f" ({reason})" if reason else ""), flush=True)
         net.play_adapter = fit_members(data, torch.arange(len(data.games)), **fit)
         net.play_adapter.scale.fill_(scale)
+        net.play_adapter.support.fill_(args.support)
         if not all(x.isfinite().all() for x in net.play_adapter.state_dict().values()):
             raise ValueError("non-finite final adapter weights")
         out.parent.mkdir(parents=True, exist_ok=True)
         export_policy(net, out)
         report = {
             "weights": str(args.weights.resolve()), "mark": args.mark, "seed": args.seed, "members": args.members,
-            "best_epoch": args.epochs, "selected_scale": scale,
-            "cv": {"method": "sampled_option_proxy", "folds": 5, "scales": rows,
+            "best_epoch": args.epochs, "selected_scale": scale, "support": args.support,
+            "cv": {"method": "support_only_sampled_option_proxy", "folds": 5, "scales": rows,
                    "selected_scale": scale, "fallback_reason": reason},
             "epochs": [{"epoch": args.epochs, "holdout": next(row for row in rows if row["scale"] == scale)}],
             "elapsed_seconds": perf_counter() - started,

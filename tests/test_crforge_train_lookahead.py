@@ -185,6 +185,35 @@ def test_interrupted_collection_restarts_in_fresh_source_directory(fake):
     assert (fake.out / "round-1" / "data" / "worker-0-00000.pt").is_file()
 
 
+def test_collection_uses_proposal_temperature_without_binding_resume_config(fake):
+    fake.interrupt_round = 1
+    assert fake.main() == 130
+    kind, round_number, flags = fake.calls[-1]
+    assert (kind, round_number) == ("lookahead", 1)
+    assert float(flags["--proposal-temperature"][0]) == 2.0
+    assert "--proposal-temperature" not in fake.calls[0][2]  # Bootstrap has no branches.
+    config = read_json(fake.out / "state.json")["config"]
+    assert set(config) == {"base", "mark", "pairs", "eval_seed"}
+
+    fake.stop_at = 2
+    fake.calls.clear()
+    assert fake.main("--proposal-temperature", "1.5") == 0
+    kind, round_number, flags = fake.calls[0]
+    assert (kind, round_number) == ("lookahead", 1)
+    assert float(flags["--proposal-temperature"][0]) == 1.5
+    assert read_json(fake.out / "state.json")["config"] == config
+
+
+@pytest.mark.parametrize("temperature", ["0", "-1", "nan", "inf"])
+def test_rejects_invalid_proposal_temperature(fake, capsys, temperature):
+    with pytest.raises(SystemExit) as exc:
+        fake.main("--proposal-temperature", temperature)
+    assert exc.value.code == 2
+    assert "--proposal-temperature must be positive and finite" in capsys.readouterr().err
+    assert not fake.calls
+    assert not fake.out.exists()
+
+
 def test_saved_distill_stage_recovers_existing_legacy_policy(fake):
     fake.stop_at = 2
     assert fake.main() == 0

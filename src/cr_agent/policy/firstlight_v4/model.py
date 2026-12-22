@@ -636,9 +636,25 @@ class UniversalCardPolicyV4(nn.Module):
             query = self.candidate_query(decoder_context.float())
             key = self.candidate_key(candidate_memory.float())
             logits = torch.einsum("bd,bcd->bc", query, key) / math.sqrt(self.config.candidate_dim)
-        if self.play_adapter is not None:
-            logits = logits + self.play_adapter.card(decoder_context, candidate_memory)
         return logits
+
+    def _candidate_distribution(self, dec, memory, mask, *, temperature, validate):
+        logits = self.candidate_logits(dec, memory)
+        if self.play_adapter is None:
+            return _distribution(logits, mask=mask, temperature=temperature, validate=validate)
+        base = _distribution(logits, mask=mask, temperature=1., validate=validate)
+        delta = self.play_adapter.card(dec, memory)
+        return self._adapt_play_distribution(base, delta, mask, temperature, validate)
+
+    def _adapt_play_distribution(self, base, delta, mask, temperature, validate, *, rows=None):
+        logp = self.play_adapter.redistribute(base.logits, delta, rows=rows)
+        if temperature != 1.:
+            return _distribution(logp, mask=mask, temperature=temperature, validate=validate)
+        # The corrected log probabilities are already normalized. A second
+        # normalization would perturb entries outside support.
+        base.logits = logp
+        base.probs = logp.exp()
+        return base
 
     def _selected_candidate_memory(self, memory: Tensor, candidate_index: Tensor) -> Tensor:
         return gather_memory(memory, candidate_index[:, None])[:, 0]
@@ -659,9 +675,19 @@ class UniversalCardPolicyV4(nn.Module):
             keys = self.location_key(conditioned)
             query = self.location_query(condition_input)
             logits = torch.einsum("bd,bdhw->bhw", query, keys) / math.sqrt(query.shape[-1])
-        if self.play_adapter is not None:
-            logits = logits + self.play_adapter.location(decoder_context, candidate_memory, spatial_memory)
         return logits, keys
+
+    def _location_distribution(self, dec, candidate, spatial, placement, grid, *, temperature, validate):
+        logits, keys = self._location_logits(dec, candidate, spatial)
+        mask = placement.flatten(1)
+        base = _distribution(logits.flatten(1), mask=mask,
+                             temperature=temperature if self.play_adapter is None else 1., validate=validate)
+        if self.play_adapter is not None:
+            if self.constant_spatial_memory is not None:
+                spatial = self.constant_spatial_memory.unsqueeze(0).expand(dec.shape[0], -1, -1, -1)
+            delta = self.play_adapter.location(dec, candidate, spatial).flatten(1)
+            base = self._adapt_play_distribution(base, delta, mask, temperature, validate, rows=grid)
+        return base, keys
 
     def _target_feature(self, keys: Tensor, target_cell: Tensor, grid: Tensor) -> Tensor:
         safe = target_cell.clamp_min(0)
@@ -801,9 +827,8 @@ class UniversalCardPolicyV4(nn.Module):
             legal_candidates = shadow.candidate_mask()
             if validate and torch.any(active & ~legal_candidates.any(dim=-1)):
                 raise ValueError("active decoder step has no legal candidate")
-            candidate_distribution = _distribution(
-                self.candidate_logits(decoder_context, context.encoded.candidate_memory),
-                mask=legal_candidates,
+            candidate_distribution = self._candidate_distribution(
+                decoder_context, context.encoded.candidate_memory, legal_candidates,
                 temperature=action_temperature,
                 validate=validate,
             )
@@ -816,12 +841,10 @@ class UniversalCardPolicyV4(nn.Module):
                 raise ValueError("stored candidate is illegal under shadow state")
             selected_memory = self._selected_candidate_memory(context.encoded.candidate_memory, selected_candidate)
             selected_mode = candidates.target_mode.gather(1, selected_candidate[:, None])[:, 0]
-            location_logits, location_keys = self._location_logits(
-                decoder_context, selected_memory, context.encoded.spatial_memory
-            )
             placement = shadow.selected_placement(selected_candidate)
-            location_distribution = _distribution(
-                location_logits.flatten(1), mask=placement.flatten(1), temperature=action_temperature, validate=validate
+            location_distribution, location_keys = self._location_distribution(
+                decoder_context, selected_memory, context.encoded.spatial_memory, placement, selected_mode == TARGET_GRID,
+                temperature=action_temperature, validate=validate,
             )
             grid = active & (selected_mode == TARGET_GRID)
             selected_target = (

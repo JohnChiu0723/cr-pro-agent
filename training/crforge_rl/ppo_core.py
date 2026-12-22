@@ -53,8 +53,7 @@ def first_distribution(net, batch, context, *, action=None, sample_rows=None):
                          temperature=1., validate=False)
     dec = net._decoder_context(net.decoder_initial(context.policy_context), context.encoded)
     memory = context.encoded.candidate_memory
-    candidate = _distribution(net.candidate_logits(dec, memory), mask=candidates,
-                              temperature=1., validate=False)
+    candidate = net._candidate_distribution(dec, memory, candidates, temperature=1., validate=False)
     if action is None:
         g, c = gate.sample(), candidate.sample()
     elif sample_rows is None:
@@ -63,10 +62,10 @@ def first_distribution(net, batch, context, *, action=None, sample_rows=None):
         g = torch.where(sample_rows, gate.sample(), action[:, 0])
         c = torch.where(sample_rows, candidate.sample(), action[:, 1])
     grid = batch.candidates.target_mode.gather(1, c[:, None])[:, 0] == TARGET_GRID
-    location_logits, _ = net._location_logits(dec, net._selected_candidate_memory(memory, c),
-                                               context.encoded.spatial_memory)
-    location = _distribution(location_logits.flatten(1), mask=shadow.selected_placement(c).flatten(1),
-                             temperature=1., validate=False)
+    location, _ = net._location_distribution(
+        dec, net._selected_candidate_memory(memory, c), context.encoded.spatial_memory,
+        shadow.selected_placement(c), grid, temperature=1., validate=False,
+    )
     if action is None:
         xy = location.sample()
     elif sample_rows is None:

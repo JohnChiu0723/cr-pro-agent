@@ -1,8 +1,10 @@
-"""Small ensemble of additive corrections to FirstLight play logits."""
+"""Small ensemble of support-constrained corrections to FirstLight log probabilities."""
 
 import torch
 from torch import nn
 from torch.nn import functional as F
+
+DEFAULT_PLAY_SUPPORT = .01
 
 
 def position_features(cell, grid, height, width):
@@ -36,10 +38,13 @@ class _Member(nn.Module):
 
 
 class PlayAdapter(nn.Module):
-    def __init__(self, dec_dim, candidate_dim=256, spatial_dim=128, height=32, width=18, members=3):
+    def __init__(self, dec_dim, candidate_dim=256, spatial_dim=128, height=32, width=18, members=3,
+                 support=DEFAULT_PLAY_SUPPORT):
         super().__init__()
         if min(dec_dim, candidate_dim, spatial_dim, height, width, members) < 1:
             raise ValueError("play adapter dimensions and member count must be positive")
+        if not 0 < support <= 1:
+            raise ValueError("play adapter support must be in (0, 1]")
         self.settings = dict(dec_dim=dec_dim, candidate_dim=candidate_dim, spatial_dim=spatial_dim,
                              height=height, width=width, members=members)
         self.height = height
@@ -53,8 +58,26 @@ class PlayAdapter(nn.Module):
             self.register_buffer(f"{name}_mean", torch.zeros(size))
             self.register_buffer(f"{name}_scale", torch.ones(size))
         self.register_buffer("scale", torch.tensor(1.))
+        self.register_buffer("support", torch.tensor(float(support)))
         col = torch.arange(width)
         self.register_buffer("sym_col", torch.minimum(col, width - 1 - col), persistent=False)
+
+    def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
+        state_dict.setdefault(prefix + "support", self.support.new_full((), DEFAULT_PLAY_SUPPORT))
+        super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+    def redistribute(self, logp, delta, *, rows=None):
+        supported = logp.exp() >= self.support
+        active = supported.sum(-1, keepdim=True) >= 2
+        if rows is not None:
+            active = active & rows[:, None]
+        # Reduce over the full row for inactive rows to avoid logsumexp(-inf, ...).
+        eligible = supported | ~active
+        base = logp.masked_fill(~eligible, -torch.inf)
+        peak = delta.masked_fill(~eligible, -torch.inf).amax(-1, keepdim=True)
+        adjusted = base + (delta - peak)
+        normalized = adjusted - adjusted.logsumexp(-1, keepdim=True)
+        return torch.where(supported & active, normalized + base.logsumexp(-1, keepdim=True), logp)
 
     def card(self, dec, candidate_memory):
         with torch.autocast(device_type=dec.device.type, enabled=False):

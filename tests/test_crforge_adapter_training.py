@@ -1,6 +1,8 @@
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
 import torch
 
 from training.crforge_rl.adapter import Features, _extract_chunk, cross_validate, game_folds
@@ -18,6 +20,38 @@ def test_game_folds_keep_whole_games_and_distinguish_directories():
         assert train and held and not train & held
 
 
+def test_cv_metrics_only_compare_supported_choices_but_keep_all_states():
+    from training.crforge_rl import adapter
+
+    assert hasattr(adapter, "_select_scale")
+    data = SimpleNamespace(
+        games=[(Path("synthetic"), i) for i in range(3)],
+        counts=torch.tensor([4, 1, 1]),
+        grid=torch.tensor([False, True, True, True, True, True]),
+        candidate_logp=torch.tensor([.3, .4, .009, .2, .5, .005]).log(),
+        location_logp=torch.tensor([0., .25, 1., .009, .25, .001]).log(),
+        q=torch.tensor([0., 1., 100., 100., 100., 100.]),
+    )
+    # Only the first two options qualify in state 0, at relative odds 3:1.
+    # State 1 has one supported option; state 2 has none.
+    pred = torch.tensor([0., torch.tensor(9.).log(), 100., 100., 100., 100.])
+    row, = adapter._report(data, pred, [1.], support=.01)
+    assert row["improvement_mean"] == pytest.approx(.5 / 3)
+    assert row["argmax_changed_fraction"] == pytest.approx(1 / 3)
+    assert row["mean_kl"] == pytest.approx(.5 * torch.tensor(3.).log().item() / 3)
+
+
+def test_cv_selects_best_lower_bound_and_uses_smallest_scale_if_nonpositive():
+    from training.crforge_rl import adapter
+
+    assert hasattr(adapter, "_select_scale")
+    rows = [dict(scale=50., improvement_mean=.02, improvement_se=.015),
+            dict(scale=100., improvement_mean=.03, improvement_se=.01),
+            dict(scale=200., improvement_mean=.05, improvement_se=.045)]
+    assert adapter._select_scale(rows) == (100., False)
+    assert adapter._select_scale([dict(row, improvement_se=.1) for row in rows]) == (50., True)
+
+
 def test_cross_validated_adapter_improves_synthetic_play_choices():
     games = [(Path("synthetic"), i) for i in range(10) for _ in range(2)]
     n = len(games)
@@ -30,7 +64,8 @@ def test_cross_validated_adapter_improves_synthetic_play_choices():
         spatial=torch.tensor([[-1.], [1.]], dtype=torch.float16).repeat(2 * n, 1),
         cell=torch.tensor([0, 18]).repeat(2 * n),
         grid=torch.ones(4 * n, dtype=torch.bool),
-        logp=torch.zeros(4 * n),
+        candidate_logp=torch.zeros(4 * n),
+        location_logp=torch.zeros(4 * n),
         q=torch.tensor([-1., -.5, .5, 1.]).repeat(n),
     )
     threads = torch.get_num_threads()
@@ -94,16 +129,18 @@ def test_frozen_extraction_matches_first_distribution():
         assert cache["pair"].tolist() == [0, 0, 1]
         assert cache["grid"].tolist() == [True, True, False]
 
-        lp, spatial = [], []
+        lc, lx, spatial = [], [], []
         for ex in examples:
             ctx = net(ex.obs, ex.initial, validate=False)
             for action in ex.actions:
                 result = first_distribution(net, ex.obs, ctx, action=action[None])
-                lp.append(result.log_prob[0] - result.gate[0, 1])
+                lc.append(result.candidate[0, action[1]])
+                lx.append(result.location[0, action[2]] if result.grid.item() else torch.tensor(0.))
                 if not result.grid.item():
                     assert result.location[0, 0] == 0 and result.location[0, 1:].exp().sum() == 0
                 spatial.append(ctx.encoded.spatial_memory[0].flatten(1)[:, action[2]])
-        torch.testing.assert_close(cache["logp"], torch.stack(lp), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(cache["candidate_logp"], torch.stack(lc), atol=1e-5, rtol=1e-5)
+        torch.testing.assert_close(cache["location_logp"], torch.stack(lx), atol=1e-5, rtol=1e-5)
         torch.testing.assert_close(cache["spatial"].float(), torch.stack(spatial), atol=2e-3, rtol=1e-3)
     finally:
         torch.set_num_threads(threads)
