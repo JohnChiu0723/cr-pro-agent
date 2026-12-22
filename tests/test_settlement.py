@@ -262,7 +262,7 @@ class EngineMeterIntegrationTests(unittest.TestCase):
         self.assertEqual(detect_screen_state(occluded), "non_battle")  # 不手填 defeat
         meter.observe(_state("non_battle"), wait_action())
         self.assertEqual(meter.matches_done, 0)
-        clock.t = 6.0
+        clock.t = self.module.SETTLE_TIMEOUT_S + 1.0
         meter.observe(_state("non_battle"), wait_action())
         self.assertEqual(meter.matches_done, 1)
         self.assertIsNone(meter.summary()["outcome"])

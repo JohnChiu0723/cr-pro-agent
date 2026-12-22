@@ -88,7 +88,8 @@ def write_sidecar(path: Path, record: dict) -> None:
 # 對戰迴圈大約 16fps。raw 只留每秒 2 張，避免一場灌出上萬張原圖。
 RAW_SAVE_INTERVAL_S = 0.5
 # 離開對戰後，等這麼久（單調時鐘）還沒讀到明確勝負，才結成 outcome=null。
-SETTLE_TIMEOUT_S = 5.0
+# 實機三冠動畫超過 5 秒（2026-12-22），留 20 秒；讀到勝負會立刻結算，不必等滿。
+SETTLE_TIMEOUT_S = 20.0
 
 
 def should_save_raw(now: float, last_saved_at: float, *, interval_s: float = RAW_SAVE_INTERVAL_S) -> bool:

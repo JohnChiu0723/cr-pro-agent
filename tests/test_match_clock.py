@@ -86,7 +86,7 @@ class MatchClockTests(unittest.TestCase):
         self.tick("battle", 0.0)
         for index in range(25):
             self.tick("non_battle", 30.0 + index * 0.1)
-        self.assertEqual(self.tick("battle", 40.0).elapsed_s, 0.0)
+        self.assertEqual(self.tick("battle", 60.0).elapsed_s, 0.0)
 
     def test_overtime_flag_and_elixir_phase(self):
         self.tick("battle", 0.0)
