@@ -49,6 +49,7 @@ def test_analyzes_metrics_and_battle_frames(tmp_path):
         "max_gap_s": 5.0,
         "wait_full_s": 0.5,
         "enemy_per_frame": 1.0,
+        "battle_frames": 4,
         "skipped_lines": {"metrics": 0, "decision": 0},
     }
 
@@ -105,3 +106,10 @@ def test_missing_outcome_is_unknown(tmp_path):
         [{"screen": "battle", "elapsed_s": 1, "own_elixir": 0, "units": []}],
     )
     assert analyzer.analyze_match(folder)["outcome"] == "unknown"
+
+
+def test_total_weights_enemy_average_by_frames():
+    base = {"cards": {}, "duration_s": 1.0, "max_gap_s": None, "plays": 0, "spells": 0, "wait_full_s": 0.0,
+            "skipped_lines": {"metrics": 0, "decision": 0}}
+    total = analyzer._total([{**base, "enemy_per_frame": 1.0, "battle_frames": 1}, {**base, "enemy_per_frame": 3.0, "battle_frames": 3}])
+    assert total["enemy_per_frame"] == 2.5
