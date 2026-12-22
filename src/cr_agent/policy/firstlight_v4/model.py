@@ -701,6 +701,7 @@ class UniversalCardPolicyV4(nn.Module):
         validate: bool,
         preselected_gate: Tensor | None = None,
         collect_argmax: bool = False,
+        collect_gate_play_prob: bool = False,
     ) -> PolicyOutputV4:
         config = self.config
         candidates = batch.candidates
@@ -962,6 +963,7 @@ class UniversalCardPolicyV4(nn.Module):
             next_state=context.next_state,
             action_components=components,
             argmax=argmax,
+            gate_play_prob=gate_distribution.probs[:, GATE_ACT] if collect_gate_play_prob else None,
         )
 
     def _select_action(
@@ -972,6 +974,7 @@ class UniversalCardPolicyV4(nn.Module):
         sample: bool,
         validate: bool,
         preselected_act: bool = False,
+        collect_gate_play_prob: bool = False,
     ) -> PolicyOutputV4:
         return self._decode(
             batch,
@@ -982,6 +985,7 @@ class UniversalCardPolicyV4(nn.Module):
             action_temperature=self.ppo_action_temperature if sample else 1.0,
             continue_temperature=self.ppo_continue_temperature if sample else 1.0,
             validate=validate,
+            collect_gate_play_prob=collect_gate_play_prob,
             preselected_gate=(
                 torch.full((batch.batch_size,), GATE_ACT, dtype=torch.long, device=context.policy_context.device)
                 if preselected_act
@@ -996,9 +1000,12 @@ class UniversalCardPolicyV4(nn.Module):
         *,
         episode_start: Tensor | None = None,
         validate: bool = True,
+        collect_gate_play_prob: bool = False,
     ) -> PolicyOutputV4:
         context = self.forward(batch, state, episode_start=episode_start, validate=validate)
-        return self._select_action(batch, context, sample=False, validate=validate)
+        return self._select_action(
+            batch, context, sample=False, validate=validate, collect_gate_play_prob=collect_gate_play_prob,
+        )
 
     def sample_for_ppo_rollout(
         self,
@@ -1007,9 +1014,13 @@ class UniversalCardPolicyV4(nn.Module):
         *,
         episode_start: Tensor | None = None,
         validate: bool = True,
+        collect_gate_play_prob: bool = False,
     ) -> PolicyOutputV4:
         context = self.forward(batch, state, episode_start=episode_start, validate=validate)
-        return self._select_action(batch, context, sample=self.ppo_rollout_sampling, validate=validate)
+        return self._select_action(
+            batch, context, sample=self.ppo_rollout_sampling, validate=validate,
+            collect_gate_play_prob=collect_gate_play_prob,
+        )
 
     def sample_after_preselected_act(
         self, batch: UniversalSemanticBatchV4, context: PolicyContextV4, *, validate: bool = True

@@ -1,4 +1,4 @@
-"""純模型、20 Hz 節拍、手牌 CNN、單位平滑，以及實機套件的 import 邊界。"""
+"""純模型、4 Hz 節拍、手牌 CNN、單位平滑，以及實機套件的 import 邊界。"""
 
 from __future__ import annotations
 
@@ -11,11 +11,13 @@ import tempfile
 import time
 import unittest
 from pathlib import Path
+from unittest.mock import Mock
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 
 from cr_agent.estimator.belief_engine import BeliefEngine
+from cr_agent.exec.humanizer import Gesture
 from cr_agent.loop.engine import Engine, Observation
 from cr_agent.perception.card_cnn import IMAGE_SIZE, CardSlotCNN
 from cr_agent.perception.hud_reader import TemplateCardClassifier, build_card_classifier
@@ -469,6 +471,116 @@ class _FakeNet:
     sample_for_ppo_rollout = act
 
 
+class FixedCadenceTests(unittest.TestCase):
+    def setUp(self):
+        self.policy = FirstLightPolicy(
+            _FakeNet(), {"raw_card_ids": tuple(range(30)), "name_to_vocab": {"knight": 4}},
+        )
+
+    def test_sixty_seconds_at_160_ms_per_frame_stays_near_250_ms(self):
+        inference_times = []
+        for frame in range(376):  # Includes t=0 and t=60.
+            elapsed = frame * 0.16
+            if self.policy.choose(_state(elapsed_s=elapsed)).reason != "policy_clock":
+                inference_times.append(elapsed)
+        self.assertEqual(len(inference_times), 241)
+        self.assertEqual(self.policy.policy_steps, len(inference_times))
+        self.assertAlmostEqual((inference_times[-1] - inference_times[0]) / 240, 0.25, delta=0.002)
+
+    def test_stall_reanchors_without_catchup(self):
+        for after_stall in (10.5, 25.0):
+            with self.subTest(after_stall=after_stall):
+                self.policy.choose(_state(screen="non_battle", elapsed_s=0.0))
+                self.policy.choose(_state(elapsed_s=10.0))
+                before = self.policy.policy_steps
+                self.policy.choose(_state(elapsed_s=after_stall))
+                self.assertEqual(self.policy.policy_steps, before + 1)
+                for lag in (0.0, 0.01, 0.16):
+                    action = self.policy.choose(_state(elapsed_s=after_stall + lag))
+                    self.assertEqual(action.reason, "policy_clock")
+                    self.assertEqual(self.policy.policy_steps, before + 1)
+                self.policy.choose(_state(elapsed_s=after_stall + 0.25))
+                self.assertEqual(self.policy.policy_steps, before + 2)
+
+    def test_rewind_from_skipped_frame_infers_immediately(self):
+        self.policy.choose(_state(elapsed_s=10.0))
+        self.assertEqual(self.policy.choose(_state(elapsed_s=10.16)).reason, "policy_clock")
+        resets = self.policy.adapter.resets
+        self.policy.choose(_state(elapsed_s=10.08))
+        self.assertEqual(self.policy.policy_steps, 2)
+        self.assertEqual(self.policy.adapter.resets, resets + 1)
+        self.assertEqual(self.policy.choose(_state(elapsed_s=10.32)).reason, "policy_clock")
+
+    def test_adapter_reset_is_checked_even_on_early_frame(self):
+        self.policy.choose(_state(elapsed_s=10.0))
+        resets = self.policy.adapter.resets
+        self.policy.adapter.needs_reset = lambda state: True
+        self.policy.choose(_state(elapsed_s=10.01))
+        self.assertEqual(self.policy.policy_steps, 2)
+        self.assertEqual(self.policy.adapter.resets, resets + 1)
+
+    def test_engine_non_battle_restarts_cadence_with_monotonic_time(self):
+        for engine_policy in (self.policy, TacticalGuard(self.policy, _guard_catalog(), ANCHORS)):
+            with self.subTest(policy=type(engine_policy).__name__):
+                engine = Engine(BeliefEngine({}), engine_policy, detector=object(), bc_weights=None)
+                hand = _hand("knight", 3, True)
+                engine.tick_observation(Observation(elapsed_s=10.0, own_elixir=6.0, hand=hand, screen="battle"))
+                before = self.policy.policy_steps
+                resets = self.policy.adapter.resets
+                out = engine.tick_observation(
+                    Observation(elapsed_s=10.01, own_elixir=6.0, hand=hand, screen="non_battle")
+                )
+                self.assertEqual(out.action.kind, "wait")
+                self.assertEqual(self.policy.policy_steps, before)
+                self.assertEqual(self.policy.adapter.resets, resets + 1)
+                engine.tick_observation(Observation(elapsed_s=10.02, own_elixir=6.0, hand=hand, screen="battle"))
+                self.assertEqual(self.policy.policy_steps, before + 1)
+
+    def test_training_reset_restarts_cadence_without_timestamp_rewind(self):
+        from scripts.auto_rl_train import reset_match
+
+        engine = Engine(BeliefEngine({}), self.policy, detector=object(), bc_weights=None)
+        self.policy.choose(_state(elapsed_s=0.0))
+        reset_match(engine)
+        self.policy.choose(_state(elapsed_s=0.0))
+        self.assertEqual(self.policy.policy_steps, 2)
+
+
+class ExecutionFailureTraceTests(unittest.TestCase):
+    def test_failed_execution_exposes_decision_once_and_preserves_original_error(self):
+        for failure_stage in ("gesture", "driver", "diagnostic_callback"):
+            with self.subTest(stage=failure_stage):
+                policy = FirstLightPolicy(
+                    _FakeNet(), {"raw_card_ids": tuple(range(30)), "name_to_vocab": {"knight": 4}},
+                )
+                error = OSError("execution failed")
+                gesture = Gesture("tap", 0, 0.0, ())
+                driver = Mock(send=Mock(side_effect=error))
+                engine = Engine(
+                    BeliefEngine({}), policy, detector=object(), bc_weights=None,
+                    calibration=Mock(), humanizer=Mock(), driver=driver, execute=True,
+                )
+                engine._gesture = Mock(return_value=gesture, side_effect=error if failure_stage == "gesture" else None)
+                callback_error = OSError("diagnostics could not be written")
+                failure = Mock(side_effect=callback_error if failure_stage == "diagnostic_callback" else None)
+                engine.on_execution_failure = failure
+                observation = Observation(elapsed_s=3.0, own_elixir=6.0, hand=_hand("knight", 3, True))
+
+                with self.assertRaises(OSError) as caught:
+                    engine.tick_observation(observation)
+                self.assertIs(caught.exception, error)
+                self.assertEqual(policy.policy_steps, 1)
+                failure.assert_called_once()
+                state, action, attempted_gesture, driver_called, exception = failure.call_args.args
+                self.assertEqual(state.elapsed_s, observation.elapsed_s)
+                self.assertEqual(state.hand, observation.hand)
+                self.assertEqual(action.kind, "play")
+                self.assertIs(exception, error)
+                self.assertEqual(driver_called, failure_stage != "gesture")
+                self.assertIs(attempted_gesture, gesture if driver_called else None)
+                self.assertEqual(driver.send.call_count, int(driver_called))
+
+
 class PolicyClockTests(unittest.TestCase):
     policy: FirstLightPolicy
 
@@ -481,7 +593,7 @@ class PolicyClockTests(unittest.TestCase):
     def test_intermediate_frames_do_not_step_the_lstm(self):
         import torch
 
-        self.assertEqual(self.policy.policy_tick_hz, 20.0)
+        self.assertEqual(self.policy.policy_tick_hz, 4.0)
         self.policy.choose(_state(screen="non_battle", elapsed_s=0.0))
         self.policy.choose(_state(elapsed_s=10.0))
         hidden = self.policy._recurrent.hidden.detach().clone()
@@ -489,7 +601,7 @@ class PolicyClockTests(unittest.TestCase):
         hidden_ptr = self.policy._recurrent.hidden.data_ptr()
         cell_ptr = self.policy._recurrent.cell.data_ptr()
         steps = self.policy.policy_steps
-        mid = self.policy.choose(_state(elapsed_s=10.03))
+        mid = self.policy.choose(_state(elapsed_s=10.16))
         self.assertEqual(mid.kind, "wait")
         self.assertEqual(mid.reason, "policy_clock")
         self.assertEqual(self.policy.policy_steps, steps)
@@ -497,7 +609,7 @@ class PolicyClockTests(unittest.TestCase):
         self.assertEqual(self.policy._recurrent.cell.data_ptr(), cell_ptr)
         self.assertTrue(torch.equal(self.policy._recurrent.hidden, hidden))
         self.assertTrue(torch.equal(self.policy._recurrent.cell, cell))
-        self.policy.choose(_state(elapsed_s=10.06))
+        self.policy.choose(_state(elapsed_s=10.25))
         self.assertGreater(self.policy.policy_steps, steps)
 
     def test_zero_temperature_is_stable_and_cuda_graph_stays_under_8ms(self):
@@ -518,15 +630,17 @@ class PolicyClockTests(unittest.TestCase):
         self.assertFalse(bool(placement[0, 0, 15, 8].item()))
         self.assertFalse(bool(placement[0, 0, 6, 3].item()))
         self.assertTrue(bool(placement[0, 0, 10, 8].item()))
+        steps = self.policy.policy_steps
         samples = []
         for index in range(8):
             started = torch.cuda.Event(enable_timing=True)
             finished = torch.cuda.Event(enable_timing=True)
             started.record()
-            self.policy.choose(_state(elapsed_s=41.0 + index * 0.06))
+            self.policy.choose(_state(elapsed_s=41.0 + index * 0.25))
             finished.record()
             torch.cuda.synchronize()
             samples.append(started.elapsed_time(finished))
+        self.assertEqual(self.policy.policy_steps, steps + len(samples))
         samples.sort()
         median = samples[len(samples) // 2]
         self.assertLess(median, 8.0, f"FirstLight 前向中位數 {median:.2f} ms")
@@ -706,7 +820,7 @@ class DeterministicInferenceTests(unittest.TestCase):
         policy = FirstLightPolicy(net, bundle, temperature=0.0)
         seen = []
         for index in range(100):
-            action = policy.choose(_state(hand=_hand("knight", 3, True), elapsed_s=10.0 + index * 0.06))
+            action = policy.choose(_state(hand=_hand("knight", 3, True), elapsed_s=10.0 + index * 0.25))
             seen.append((action.kind, action.card_slot, action.target_x, action.target_y))
         self.assertEqual(net.calls, ["act"] * 100)
         self.assertEqual(len(set(seen)), 1)

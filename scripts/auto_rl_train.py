@@ -526,6 +526,9 @@ def reset_match(engine) -> None:
     if hud is not None and hasattr(hud, "evolution"):
         hud.evolution.charges.clear()
     inner = getattr(engine.policy, "inner", engine.policy)
+    reset = getattr(inner, "reset_match", None)
+    if reset is not None:
+        reset()
     if hasattr(inner, "_memory"):
         inner._memory.clear()
         inner._last_t = -1.0

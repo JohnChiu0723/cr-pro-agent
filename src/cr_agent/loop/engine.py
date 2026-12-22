@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from collections.abc import Callable
 from dataclasses import dataclass, field
 
 from cr_agent.estimator.belief_engine import BeliefEngine
@@ -106,6 +107,7 @@ class Engine:
         self.driver = driver
         self.execute = execute
         self.pace = pace
+        self.on_execution_failure: Callable[[GameState, ActionCommand, Gesture | None, bool, Exception], None] | None = None
         self.tracker = tracker or DeploymentTracker()
         self.unit_tracker = unit_tracker if unit_tracker is not None else UnitTracker()
         self.claims = PlayClaims()
@@ -120,6 +122,9 @@ class Engine:
         started = time.perf_counter()
         if obs.screen != "battle":
             # 結算、寶箱、大廳沒有可出的牌。不記單位，也不把策略的出牌送出去。
+            reset = getattr(self.policy, "reset_match", None)
+            if reset is not None:
+                reset()
             self._deploy_attempts.clear()
             self._reject_until.clear()
             quiet = Observation(
@@ -168,9 +173,19 @@ class Engine:
             and state.screen == "battle"
         ):
             began = time.perf_counter()
-            gesture = self._gesture(state, action, obs)
-            if gesture is not None and self.execute and self.driver is not None:
-                self.driver.send(gesture, pace=self.pace)
+            driver_called = False
+            try:
+                gesture = self._gesture(state, action, obs)
+                if gesture is not None and self.execute and self.driver is not None:
+                    driver_called = True
+                    self.driver.send(gesture, pace=self.pace)
+            except Exception as error:
+                if self.on_execution_failure is not None:
+                    try:
+                        self.on_execution_failure(state, action, gesture, driver_called, error)
+                    except Exception as trace_error:
+                        error.add_note(f"Decision trace failed: {trace_error}")
+                raise
             exec_ms = (time.perf_counter() - began) * 1000.0
         return TickResult(
             state,

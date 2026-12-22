@@ -6,6 +6,7 @@ import argparse
 import json
 import sys
 import time
+from dataclasses import asdict
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -707,6 +708,17 @@ class DecisionTrace:
         with self.path.open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(row, ensure_ascii=False) + "\n")
 
+    def record_frame(
+        self, mono, state, action, gesture, policy, *,
+        driver_called: bool, error: Exception | None = None,
+    ) -> None:
+        row = decision_trace_row(
+            self.next_frame(), mono, state, action, gesture, policy, driver_called=driver_called
+        )
+        if error is not None:
+            row["execution_error"] = {"type": type(error).__name__, "message": str(error)}
+        self.record(row)
+
 
 def decision_trace_row(frame_no, mono, state, action, gesture, policy, *, driver_called: bool) -> dict:
     """同一幀串起：畫面 → 推論 → 模型輸出 → 解碼 → engine 最終動作 → 手勢/驅動。"""
@@ -719,6 +731,20 @@ def decision_trace_row(frame_no, mono, state, action, gesture, policy, *, driver
         "screen": state.screen,
         "elixir": round(float(state.own_elixir), 2),
         "hand": hand,
+        # 保留舊欄位的精度與格式；重播使用以下未四捨五入的狀態。
+        "mono_exact": float(mono),
+        "elapsed_s_exact": float(state.elapsed_s),
+        "time_left_s": None if state.time_left_s is None else float(state.time_left_s),
+        "phase": state.phase,
+        "overtime": state.overtime,
+        "own_elixir": float(state.own_elixir),
+        "hand_details": [asdict(slot) for slot in state.hand],
+        "own_deck": list(state.own_deck),
+        "next_card": None if state.next_card is None else asdict(state.next_card),
+        "units": [asdict(unit) for unit in state.units],
+        "towers": {name: asdict(tower) for name, tower in state.towers.items()},
+        "opponent_elixir": asdict(state.opponent_elixir),
+        "opponent_cycle": asdict(state.opponent_cycle),
     }
     if policy is not None:
         row["policy"] = dict(getattr(policy, "last_trace", None) or {})
@@ -744,9 +770,9 @@ def run(args) -> int:
     source = WindowCaptureSource(args.window_title, viewport_crop=arena.viewport_crop)
     policy = build_policy(args, catalog, arena, root)
     decision_trace = DecisionTrace(Path(args.decision_trace) if args.decision_trace else None)
-    fl_policy = _unwrap_firstlight(policy)
-    if fl_policy is not None and decision_trace.path is not None:
-        fl_policy.trace_enabled = True
+    trace_policy = _unwrap_firstlight(policy) if decision_trace.path is not None else None
+    if trace_policy is not None:
+        trace_policy.trace_enabled = True
     belief = BeliefEngine(catalog.costs(), catalog.evo_map(), catalog.crown_table())
     hud = HudReader(catalog, build_card_classifier(root / "assets" / "cards"))
     pure = resolve_pure_model(
@@ -780,6 +806,15 @@ def run(args) -> int:
         bc_weights=None,
         pure_model=pure,
     )
+    if decision_trace.path is not None:
+        def trace_execution_failure(state, action, gesture, driver_called: bool, error: Exception) -> None:
+            # tick_frame 會重新拋出例外，不會回傳 TickResult；在還有局勢與動作時記錄。
+            decision_trace.record_frame(
+                time.perf_counter(), state, action, gesture, trace_policy,
+                driver_called=driver_called, error=error,
+            )
+
+        engine.on_execution_failure = trace_execution_failure
     started = time.perf_counter()
     last_print = started
     fps_origin = started
@@ -819,6 +854,9 @@ def run(args) -> int:
                     return 0
                 frame = source.grab()
                 elapsed = time.perf_counter() - started
+                if trace_policy is not None:
+                    # 戰術斬殺可能不呼叫 FirstLight，不能沿用上一幀的推論資訊。
+                    trace_policy.last_trace.clear()
                 result = engine.tick_frame(frame, elapsed)
                 action, gesture = suppress_off_battle(result.state, result.action, result.gesture)
                 if not live or overlay_dir is not None:
@@ -863,22 +901,18 @@ def run(args) -> int:
                     for event in meter.take_events():
                         ending_seq += 1
                         save_ending_raw(ending_dir, frame.image, result.state.screen, now, ending_seq)
-                if meter.finished:
-                    print(json.dumps(meter.summary(), ensure_ascii=False), flush=True)
-                    return 0
             if decision_trace.path is not None and result is not None:
-                trace_no = decision_trace.next_frame()
-                decision_trace.record(
-                    decision_trace_row(
-                        trace_no,
-                        now,
-                        result.state,
-                        result.action,
-                        result.gesture,
-                        fl_policy,
-                        driver_called=live and result.gesture is not None,
-                    )
+                decision_trace.record_frame(
+                    now,
+                    result.state,
+                    result.action,
+                    result.gesture,
+                    trace_policy,
+                    driver_called=live and result.gesture is not None,
                 )
+            if meter is not None and result is not None and meter.finished:
+                print(json.dumps(meter.summary(), ensure_ascii=False), flush=True)
+                return 0
             if overlay_dir is not None and canvas is not None and result is not None and result.state.screen == "battle":
                 overlay_index += 1
                 frame_name = f"f{overlay_index:06d}.jpg"

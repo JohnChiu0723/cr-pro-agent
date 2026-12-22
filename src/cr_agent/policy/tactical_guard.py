@@ -82,6 +82,11 @@ class TacticalGuard:
         # RulePolicy 仍做貼近幾何點的校準。BCPolicy 由 Engine 把這個旗標打開，落點保持模型輸出。
         self.bypass_geometry_snap = bool(bypass_geometry_snap)
 
+    def reset_match(self) -> None:
+        reset = getattr(self.inner, "reset_match", None)
+        if reset is not None:
+            reset()
+
     def choose(self, state: GameState) -> ActionCommand:
         lethal = self.lethal_command(state)
         if lethal is not None:
