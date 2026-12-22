@@ -242,7 +242,7 @@ def build_train_command(
         TRAIN_BASE,
         "--hours",
         f"{float(hours):g}",
-        "--states-per-round", "4000",
+        "--states-per-round", "10000",
         "--options", "8",
         "--repeats", "1",
         "--horizon", "60",

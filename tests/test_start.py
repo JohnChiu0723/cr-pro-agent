@@ -154,7 +154,7 @@ def test_train_command_matches_lookahead_parser(tmp_path):
     assert command[command.index("--hours") + 1] == "8"
     expected = {
         "--base": "runs/crforge/base/everlight_sharp.pt",
-        "--states-per-round": "4000", "--options": "8", "--repeats": "1",
+        "--states-per-round": "10000", "--options": "8", "--repeats": "1",
         "--horizon": "60", "--mark": "60", "--value-minutes": "8", "--pairs": "200",
     }
     for option, value in expected.items():
@@ -206,7 +206,7 @@ def test_print_command_prints_but_does_not_execute(monkeypatch, capsys, tmp_path
     assert "scripts/train_lookahead.py" in train_output
     assert "--out runs/crforge/lookahead_v1" in train_output
     assert "--hours 8" in train_output
-    assert "--states-per-round 4000" in train_output
+    assert "--states-per-round 10000" in train_output
     assert "--pairs 200" in train_output
 
 
