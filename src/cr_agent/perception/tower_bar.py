@@ -107,7 +107,13 @@ def _shifted_boundary(
     # otherwise yield k=0 and agree with two slot-colored outline rows.
     has_evidence = (row_fill | slot[rows, cols]).any(axis=-1).all(axis=-1)
     valid = np.flatnonzero(has_evidence & _consistent(row_fill, costs[good].argmin(axis=-1)))
-    return int(costs[good[valid[0]]].argmin()) if valid.size else None
+    if not valid.size:
+        return None
+    # The dark outline under a bar passes for an empty slot. Seasonal towers put
+    # the bar several rows higher, so believe "empty" only when no offset fills.
+    found = costs[good[valid]].argmin(axis=-1)
+    filled = np.flatnonzero(found)
+    return int(found[filled[0]]) if filled.size else 0
 
 
 def tower_bar_ratio(image_rgb: np.ndarray, name: str) -> float | None:
@@ -126,8 +132,9 @@ def tower_bar_ratio(image_rgb: np.ndarray, name: str) -> float | None:
         costs = _boundary_costs(voted)
         if 10 * costs.min() <= n and (fill | slot).any(axis=-1).all() and _consistent(fill, costs.argmin()):
             k = int(costs.argmin())
-    if k is None:
-        k = _shifted_boundary(image_rgb, x0, x1, y0, y1, ally, king)
+    if not k:
+        shifted = _shifted_boundary(image_rgb, x0, x1, y0, y1, ally, king)
+        k = k if shifted is None else shifted
     if k is None:
         return None
     # The crown covers up to three columns of possible fill.
