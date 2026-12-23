@@ -140,11 +140,12 @@ def test_best_weights_prefer_trained_then_base_then_official(tmp_path, capsys):
     base.write_bytes(b"base")
     command = start.build_run_live_command(config, "live", root=tmp_path)
     assert command[command.index("--firstlight-weights") + 1] == start.TRAIN_BASE
-    trained = tmp_path / start.TRAIN_OUT / "best.pt"
+    trained = tmp_path / start.TRAIN_OUT / "round-2" / "policy.pt"
     trained.parent.mkdir(parents=True)
     trained.write_bytes(b"best")
+    (tmp_path / start.TRAIN_OUT / "state.json").write_text('{"best_round": 2}', encoding="utf-8")
     command = start.build_run_live_command(config, "live", root=tmp_path)
-    assert command[command.index("--firstlight-weights") + 1] == (start.TRAIN_OUT / "best.pt").as_posix()
+    assert command[command.index("--firstlight-weights") + 1] == (start.TRAIN_OUT / "round-2/policy.pt").as_posix()
 
 
 def test_train_command_matches_lookahead_parser(tmp_path):
