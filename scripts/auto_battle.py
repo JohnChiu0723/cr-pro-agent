@@ -74,6 +74,23 @@ def summarize(outcomes: list[str | None]) -> str:
 
 MAX_FAILURES = 3
 MIN_FREE_GB = 20
+# 出牌程式約用 3 GB 實體、5 GB 認可記憶體；和訓練同時跑時曾把記憶體用光，讓桌面當掉。
+MIN_RAM_GB, MIN_COMMIT_GB = 6.0, 15.0
+
+
+def free_memory_gb() -> tuple[float, float]:
+    """(可用實體記憶體, 還能認可的記憶體)。"""
+    import ctypes
+
+    class Status(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+            (name, ctypes.c_ulonglong)
+            for name in ("total", "free", "commit_total", "commit_free", "virtual", "virtual_free", "extended")
+        ]
+
+    status = Status(length=ctypes.sizeof(Status))
+    ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
+    return status.free / 2**30, status.commit_free / 2**30
 
 
 class StopRun(Exception):
@@ -128,7 +145,7 @@ class AutoBattle:
     def __init__(self, *, reader, navigator, grab, tap, screen_state, start_child, out: Path,
                  matches: int, deadline: float, match_timeout_s: float = 900.0,
                  clock=time.monotonic, sleep=time.sleep, emergency=lambda: False, save=None,
-                 recover=None, record=None) -> None:
+                 recover=None, record=None, memory=lambda: (1e9, 1e9)) -> None:
         self.reader, self.navigator = reader, navigator
         self.grab, self.tap, self.screen_state = grab, tap, screen_state
         self.start_child, self.out = start_child, Path(out)
@@ -137,6 +154,7 @@ class AutoBattle:
         self.save = save or (lambda image, name: None)
         self.recover = recover
         self.record = record or (lambda image, run_dir, seconds: None)
+        self.memory = memory
         self.attempts = 0
         self.recoveries = 0
         self.outcomes: list[str | None] = []
@@ -176,7 +194,24 @@ class AutoBattle:
         self.collect_result()
         return "已打完指定場數"
 
+    def wait_for_memory(self, timeout_s: float = 1200.0) -> None:
+        end = self.clock() + timeout_s
+        told = False
+        while True:
+            ram, commit = self.memory()
+            if ram >= MIN_RAM_GB and commit >= MIN_COMMIT_GB:
+                return
+            if self.emergency():
+                raise StopRun("使用者按了緊急停止")
+            if self.clock() >= end:
+                raise StopRun(f"記憶體不足（剩 {ram:.1f} GB），等了 {timeout_s / 60:.0f} 分鐘")
+            if not told:
+                told = True
+                print(f"記憶體剩 {ram:.1f} GB，先等別的程式釋放再開下一場。", flush=True)
+            self.sleep(5)
+
     def play_one(self) -> None:
+        self.wait_for_memory()
         index = len(self.outcomes) + 1
         self.attempts += 1
         run_dir = self.out / f"match{self.attempts:03d}"
@@ -337,6 +372,7 @@ def main(argv=None) -> int:
             emergency=emergency_stop_requested, save=save,
             recover=None if args.no_recover else recover,
             record=None if args.no_frames else record,
+            memory=free_memory_gb,
         )
         reason = runner.run()
         print(f"停止：{reason}。{summarize(runner.outcomes)}，重開遊戲 {runner.recoveries} 次"

@@ -217,6 +217,16 @@ def test_never_starts_a_second_player_program(tmp_path):
     assert "手動確認" in runner.run()
 
 
+def test_waits_for_memory_then_stops_without_starting(tmp_path):
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.start_child = lambda run_dir: pytest.fail("記憶體不足還開打")
+    runner.memory = lambda: (3.0, 40.0)
+    assert "記憶體不足" in runner.run()
+    ram, commit = auto_battle.free_memory_gb()
+    assert 0 < ram < commit + 1024
+
+
 def test_user_stop_is_not_retried(tmp_path):
     world = _World([])
     runner = _runner(world, tmp_path, 1)
