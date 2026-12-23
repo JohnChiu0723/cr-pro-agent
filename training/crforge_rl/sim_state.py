@@ -177,9 +177,9 @@ def _ratio(hp: int, max_hp: int) -> float | None:
     return min(1.0, hp / max_hp) if hp >= 0 and max_hp > 0 else None
 
 
-def _towers(obs: _Observation) -> dict[str, TowerState]:
+def _towers(obs: _Observation, scales=(1., 1.)) -> dict[str, TowerState]:
     towers = {}
-    for live_side, sim_side in (("ally", "own"), ("enemy", "enemy")):
+    for live_side, sim_side, scale in (("ally", "own", scales[0]), ("enemy", "enemy", scales[1])):
         for lane in ("left", "right", "king"):
             prefix = f"{sim_side}_{lane}"
             hp = int(obs.get(f"{prefix}_hp", -1))
@@ -190,7 +190,7 @@ def _towers(obs: _Observation) -> dict[str, TowerState]:
             ratio = 0.0 if hp == 0 else _ratio(hp, maximum)
             if troop == "king" and ratio == 1.0:
                 ratio = None
-            absolute = None if ratio is None else float(estimate_tower_abs_hp(ratio, troop, 11))
+            absolute = None if ratio is None else scale * estimate_tower_abs_hp(ratio, troop, 11)
             towers[f"{live_side}_{lane}"] = TowerState(absolute, ratio, troop)
     return towers
 
@@ -315,7 +315,7 @@ def _elixir(value, scale: int) -> float:
     return max(0.0, min(10.0, float(value) / scale))
 
 
-def convert_observation(observation, schema, names: NameMap, state: SeatState) -> GameState:
+def convert_observation(observation, schema, names: NameMap, state: SeatState, tower_scales=(1., 1.)) -> GameState:
     """Read a flat single-seat v4 row with ``schema`` (or a decoded field mapping).
 
     Only ``state`` and ``names.unknown_counts`` are changed. A ``SeatState``
@@ -352,7 +352,7 @@ def convert_observation(observation, schema, names: NameMap, state: SeatState) -
         overtime=overtime,
         next_card=next_card,
         units=_unit_states(obs, names),
-        towers=_towers(obs),
+        towers=_towers(obs, tower_scales),
         screen="battle" if obs.get("result", 0) == 0 else "non_battle",
         own_deck=tuple(name for vocab_id in deck_ids if (name := names.resolve(vocab_id)) is not None),
     )

@@ -1,5 +1,6 @@
 """Reaction delay and uneven levels: timing, legality and an end-to-end CPU collection."""
 
+from dataclasses import replace
 import os
 from pathlib import Path
 from random import Random
@@ -8,7 +9,7 @@ import sys
 
 import pytest
 
-from training.crforge_rl.live_conditions import Conditions, LevelSampler, Reaction, reactions
+from training.crforge_rl.live_conditions import DELAYS, Conditions, LevelSampler, Reaction, reactions
 from training.crforge_rl.sim_policy import WAIT
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -62,6 +63,29 @@ def test_waiting_consumes_no_randomness_and_forks_are_independent():
     while fork.busy:
         given = fork(WAIT, OPEN)
     assert given == 4 and hand.busy
+
+
+def test_delay_mix_replaces_the_default():
+    slow = Conditions(live_delay=True, delay_mix=(0., 0., 1.))
+    assert Conditions(live_delay=True).delays == DELAYS and slow.delays[-1][0] == 3
+    hand = slow.reactions(5)[0]
+    hand(4, OPEN)
+    assert [hand(WAIT, OPEN) for _ in range(3)] == [WAIT, WAIT, 4]
+    assert slow.flags == ["--live-delay", "--delay-mix", 0., 0., 1.]
+
+
+def test_lasting_errors_stay_with_the_unit():
+    from cr_agent.state.schemas import UnitState
+    from training.crforge_rl.vision_noise import NoiseConfig, VisionNoise
+
+    units = tuple(UnitState(name="giant", category="unit", side="enemy", x=5., y=5., hp_ratio=1., track_id=i)
+                  for i in range(400))
+    config = replace(NoiseConfig.disabled(), unit_lost_prob=.1, unit_mistaken_prob=.2)
+    noise = VisionNoise(3, config)
+    first, second = ({u.track_id: u.name for u in noise._units(units)} for _ in range(2))
+    assert first == second
+    assert 20 <= 400 - len(first) <= 60
+    assert 50 <= sum(name != "giant" for name in first.values()) <= 110
 
 
 def test_off_means_nothing():
@@ -165,7 +189,7 @@ def test_collection_under_live_conditions(local_engine, tmp_path):
     )
     assert run.returncode == 0, run.stdout + run.stderr
     shards = [torch.load(p, weights_only=True) for p in out.glob("*.pt")]
-    assert all(s["conditions"] == {"live_delay": True, "live_levels": 1.0} for s in shards)
+    assert all(s["conditions"] == {"live_delay": True, "live_levels": 1.0, "delay_mix": ()} for s in shards)
     states = [s for shard in shards for s in shard["states"]]
     assert len(states) == 2
     for record in states + [g for shard in shards for g in shard["base_games"]]:
@@ -208,7 +232,8 @@ def test_ppo_collection_with_the_account_deck(local_engine, tmp_path, monkeypatc
         ["--base", str(base), "--out", str(tmp_path), "--actors", "2", "--envs", "2", "--actor-device", where,
          "--no-bf16", "--decisions-per-actor", "320", "--no-vision-noise", "--league", "0.4", "0.3", "0.3", "0",
          "--gamma", "1", "--account-deck", "--live-delay", "--live-levels", "1",
-         "--critic", "units" if where == "server" else "plain", *(["--anchor", str(base), "--explore", "2", "3", "--opponent-styles", "rush=1"] if anchored else [])])
+         "--critic", "units" if where == "server" else "plain", *(["--anchor", str(base), "--explore", "2", "3", "--opponent-styles", "rush=1", "--see-levels",
+            "--delay-mix", "0.1", "0.6", "0.3"] if anchored else [])])
     settings = train_ppo._build_settings(args)
     bundle, device = train_ppo.load_catalog_bundle(), torch.device("cpu")
     net = train_ppo.load_firstlight_model(base, bundle=bundle, device=device)

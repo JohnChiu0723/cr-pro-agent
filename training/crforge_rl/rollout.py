@@ -35,12 +35,12 @@ from .decks import (
 )
 from .duel import DECISION_TICKS, INSTALL, ROOT, TABLES, DeckRowCache, _engine_module
 from .inference_server import ask
-from .live_conditions import DELAYS, Conditions, LevelSampler, busy, give
+from .live_conditions import Conditions, LevelSampler, busy, give
 from .ppo_core import MAX_TOKENS, TOKEN_DIM, atomic_save, first_distribution, first_step, shaped_reward
 from .sim_policy import BatchedFirstLight, MaskStats, WAIT, encode_play, project_play
 from .styles import SELF, draw
 from .sim_state import NameMap, SeatState, convert_observation
-from .vision_noise import VisionNoise
+from .vision_noise import NoiseConfig, VisionNoise
 
 
 EVERLIGHT = ROOT / "models/firstlight/everlight.pt"
@@ -240,12 +240,16 @@ class Match:
         self.kind, self.snapshot, self.seat = kind, snapshot, seat
         self.reactions = reactions
         self.levels = None if levels is None else [side.plain for side in levels]
+        # What each seat sees of its own and the enemy's tower levels.
+        self.tower_scales = [(1., 1.)] * 2 if levels is None or not settings.get("see_levels") else [
+            (own.seen_from(own), enemy.seen_from(own)) for own, enemy in (levels, levels[::-1])]
         setups = {} if levels is None else {f"setup{i}": side.setup() for i, side in enumerate(levels)}
         self.game_seed = seed
         self.own_deck = tuple(own_deck)
         self.other_deck = tuple(other_deck)
         self.rng = np.random.default_rng(seed)
-        self.noise = [VisionNoise(seed * 2 + i) if settings["vision_noise"] and
+        config = NoiseConfig.live() if settings.get("live_noise") else NoiseConfig()
+        self.noise = [VisionNoise(seed * 2 + i, config) if settings["vision_noise"] and
                       (i == seat or settings["opponent_noise"]) else None for i in range(2)]
         own_rows = self.deck_cache(self.own_deck)
         other_rows = self.deck_cache(self.other_deck)
@@ -263,7 +267,8 @@ class Match:
 
     def encode(self, side, names):
         v = self.vector
-        state = convert_observation(v.observations[0, side], v.schema, names, self.seat_state[side])
+        state = convert_observation(v.observations[0, side], v.schema, names, self.seat_state[side],
+                                    self.tower_scales[side])
         if self.noise[side] is not None:
             state = self.noise[side](state)
         adapter = self.memory[side].adapter
@@ -412,7 +417,8 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
     max_games = TRAIN_SEED_LIMIT // (settings["actors"] * settings["envs"])
     # Absolute iteration blocks keep the seed namespace disjoint across resume.
     # One environment starts at most one game per decision of its own quota.
-    games_per_rollout = max(limits) * (1 + DELAYS[-1][0] if settings.get("live_delay") else 1)
+    slowest = extras["conditions"].delays[-1][0] if settings.get("live_delay") else 0
+    games_per_rollout = max(limits) * (1 + slowest)
     completed = [0] * len(matches)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
@@ -668,7 +674,8 @@ def actor_main(pipe, actor, settings, scratch):
             if settings.get("live_delay") or settings.get("live_levels"):
                 sampler, cache = LevelSampler(TABLES), matches[0].deck_cache
                 extras = {
-                    "conditions": Conditions(settings["live_delay"], settings["live_levels"]),
+                    "conditions": Conditions(settings["live_delay"], settings["live_levels"],
+                                             tuple(settings.get("delay_mix") or ())),
                     "levels": sampler,
                     "low_pool": low_arena_pool(sampler.lowest, cache.resolve),
                 }

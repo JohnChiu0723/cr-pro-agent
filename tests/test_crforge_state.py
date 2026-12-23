@@ -133,6 +133,18 @@ def test_tower_order_invisible_full_king_and_level_11_hp(observation, names):
     assert towers["enemy_king"].hp == estimate_tower_abs_hp(0.5, "enemy_king", 11)
 
 
+def test_tower_levels_scale_the_health_but_not_the_ratio(observation, names):
+    from training.crforge_rl.live_conditions import Levels
+    own, enemy = Levels(2, (5,) * 8), Levels(6, (6,) * 8)
+    scales = own.seen_from(own), enemy.seen_from(own)
+    assert scales == pytest.approx((1.1 ** -3, 1.1))
+    towers = convert_observation(observation, FixtureSchema(), names, SeatState(), scales).towers
+    assert towers["ally_left"].hp_ratio == 0.5
+    assert towers["ally_left"].hp == pytest.approx(estimate_tower_abs_hp(0.5, "ally_left", 11) * 1.1 ** -3)
+    assert towers["enemy_king"].hp == pytest.approx(estimate_tower_abs_hp(0.5, "enemy_king", 11) * 1.1)
+    assert towers["ally_right"].hp == 0.0
+
+
 def test_clock_and_public_opponent_estimate(observation, names):
     state = SeatState()
     game = convert_observation(observation, FixtureSchema(), names, state)

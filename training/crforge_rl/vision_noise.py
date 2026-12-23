@@ -29,12 +29,27 @@ class NoiseConfig:
     burst_max_frames: int = 4
     position_std_tiles: float = 0.22
     unit_label_error_prob: float = 0.018
+    # Errors that last as long as the unit does: never seen, or always taken for another one.
+    unit_lost_prob: float = 0.
+    unit_mistaken_prob: float = 0.
     confusion_groups: tuple[tuple[str, ...], ...] = _CONFUSIONS
     unit_hp_missing_prob: float = 0.12
     enemy_elixir_drift_std_per_sqrt_second: float = 0.11
     enemy_elixir_max_bias: float = 1.8
     hand_slot_missing_prob: float = 0.015
     tower_hp_std_ratio: float = 0.009
+
+    @classmethod
+    def live(cls) -> NoiseConfig:
+        """From 14 live matches up to 2026-12-24.
+
+        A recognized unit drops out of 0.6% of frames, far less than the defaults assume, but
+        about one played unit in eight was never recognized as itself near where it was put
+        (minions 7 of 60, giant 6 of 48, knight 6 of 51, musketeer 0 of 45; archers and
+        mini P.E.K.K.A. were worse).
+        """
+        return cls(unit_miss_prob=.004, burst_start_prob=.001, unit_label_error_prob=.002,
+                   unit_lost_prob=.06, unit_mistaken_prob=.08, unit_hp_missing_prob=.02)
 
     @classmethod
     def disabled(cls) -> NoiseConfig:
@@ -48,7 +63,7 @@ class NoiseConfig:
     def __post_init__(self) -> None:
         probabilities = (
             self.unit_miss_prob, self.burst_start_prob, self.unit_label_error_prob,
-            self.unit_hp_missing_prob, self.hand_slot_missing_prob,
+            self.unit_hp_missing_prob, self.hand_slot_missing_prob, self.unit_lost_prob, self.unit_mistaken_prob,
         )
         scales = (
             self.position_std_tiles, self.enemy_elixir_drift_std_per_sqrt_second,
@@ -83,6 +98,7 @@ class VisionNoise:
         self.config = config
         self._rng = Random(seed)
         self._remaining: dict[tuple[str, int], int] = {}
+        self._fate: dict[tuple[str, int], str | None] = {}  # a lasting error: "" unseen, or the wrong name
         self._last_elapsed: float | None = None
         self._elixir_bias = 0.0
         self._confusions = {
@@ -90,12 +106,28 @@ class VisionNoise:
             for group in config.confusion_groups for label in group
         }
 
+    def _draw_fate(self, unit: UnitState) -> str | None:
+        draw = self._rng.random()
+        if draw < self.config.unit_lost_prob:
+            return ""
+        others = self._confusions.get(unit.name)
+        if others and not unit.evolved and draw < self.config.unit_lost_prob + self.config.unit_mistaken_prob:
+            return self._rng.choice(others)
+        return None
+
     def _units(self, units: tuple[UnitState, ...]) -> tuple[UnitState, ...]:
         config, rng = self.config, self._rng
         old, self._remaining = self._remaining, {}
         visible = []
         for unit in units:
             key = None if unit.track_id is None or unit.track_id < 0 else (unit.side, unit.track_id)
+            fate = None
+            if key is not None and (config.unit_lost_prob or config.unit_mistaken_prob):
+                if key not in self._fate:
+                    self._fate[key] = self._draw_fate(unit)
+                fate = self._fate[key]
+                if fate == "":
+                    continue
             if key is not None:
                 remaining = old.get(key, 0)
                 if not remaining and rng.random() < config.burst_start_prob:
@@ -110,7 +142,7 @@ class VisionNoise:
             if config.position_std_tiles:
                 x = _clamp(x + rng.gauss(0, config.position_std_tiles), 0, 17.999999)
                 y = _clamp(y + rng.gauss(0, config.position_std_tiles), 0, 31.999999)
-            name = unit.name
+            name = fate or unit.name
             alternatives = self._confusions.get(name)
             if alternatives and not unit.evolved and rng.random() < config.unit_label_error_prob:
                 name = rng.choice(alternatives)

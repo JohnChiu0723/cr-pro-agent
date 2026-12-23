@@ -25,8 +25,8 @@ MAX_LEVEL = 16
 class Reaction:
     """One seat's hand. Call it once per decision; skip observing while ``busy``."""
 
-    def __init__(self, rng: Random):
-        self.rng = rng
+    def __init__(self, rng: Random, delays=DELAYS):
+        self.rng, self.delays = rng, delays
         self.action, self.left = WAIT, 0
 
     @property
@@ -41,7 +41,7 @@ class Reaction:
             return self.action if not self.left and mask[self.action] else WAIT
         if action != WAIT:
             self.action = int(action)
-            self.left = self.rng.choices(*zip(*DELAYS))[0]
+            self.left = self.rng.choices(*zip(*self.delays))[0]
         return WAIT
 
     def fork(self, seed) -> Reaction:
@@ -50,8 +50,8 @@ class Reaction:
         return other
 
 
-def reactions(seed) -> list[Reaction]:
-    return [Reaction(Random(f"reaction-{seed}-{side}")) for side in range(2)]
+def reactions(seed, delays=DELAYS) -> list[Reaction]:
+    return [Reaction(Random(f"reaction-{seed}-{side}"), delays) for side in range(2)]
 
 
 def busy(pair, side) -> bool:
@@ -74,6 +74,10 @@ class Levels:
     @property
     def plain(self):
         return self.tower, self.cards
+
+    def seen_from(self, own: Levels) -> float:
+        """This side's tower health on the scale where the other side's average card is level 11."""
+        return 1.1 ** (self.tower - sum(own.cards) / len(own.cards))
 
     def setup(self):
         from .duel import _engine_module
@@ -137,11 +141,14 @@ class Conditions:
 
     live_delay: bool = False
     live_levels: float = 0.
+    delay_mix: tuple[float, ...] = ()  # weights of 1, 2, ... decisions; empty means DELAYS
 
     @staticmethod
     def add_arguments(parser) -> None:
         parser.add_argument("--live-delay", action="store_true",
                             help="both seats play a card 0.25 to 0.75 s after choosing it, and look away meanwhile")
+        parser.add_argument("--delay-mix", type=float, nargs="+", default=[], metavar="WEIGHT",
+                            help="with --live-delay: how often a card takes 1, 2, ... decisions to come down")
         parser.add_argument("--live-levels", type=float, default=0., metavar="SHARE",
                             help="share of games with uneven, sampled levels (default: 0, everything level 11)")
 
@@ -149,15 +156,22 @@ class Conditions:
     def from_args(cls, parser, args) -> Conditions:
         if not 0 <= args.live_levels <= 1:
             parser.error("--live-levels must be between 0 and 1")
-        return cls(args.live_delay, args.live_levels)
+        if args.delay_mix and (not args.live_delay or min(args.delay_mix) < 0 or not sum(args.delay_mix)):
+            parser.error("--delay-mix needs --live-delay and nonnegative weights")
+        return cls(args.live_delay, args.live_levels, tuple(args.delay_mix))
+
+    @property
+    def delays(self) -> tuple:
+        return tuple(enumerate(self.delay_mix, 1)) or DELAYS
 
     @property
     def flags(self) -> list:
         """The command line that asks for these conditions."""
-        return ["--live-delay"] * self.live_delay + ["--live-levels", self.live_levels] * bool(self.live_levels)
+        return (["--live-delay"] * self.live_delay + ["--live-levels", self.live_levels] * bool(self.live_levels)
+                + ["--delay-mix", *self.delay_mix] * bool(self.delay_mix))
 
     def reactions(self, seed) -> list[Reaction] | None:
-        return reactions(seed) if self.live_delay else None
+        return reactions(seed, self.delays) if self.live_delay else None
 
     def levels(self, sampler: LevelSampler, seed, rows0, rows1) -> tuple[Levels, Levels] | None:
         """Levels of the physical seats for one battle seed, or None for level 11."""

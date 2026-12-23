@@ -52,7 +52,7 @@ from .ppo_core import (
     save_training,
 )
 from .rollout import EVERLIGHT, actor_main, autocast, full_speed, process_rss, training_seed  # noqa: F401
-from .styles import parse_mix
+from .styles import PAST, SCRIPTED, parse_mix
 
 DEFAULTS = {
     "base": EVERLIGHT,
@@ -148,6 +148,10 @@ def _parser() -> argparse.ArgumentParser:
     Conditions.add_arguments(parser)
     parser.add_argument("--vision-noise", action=argparse.BooleanOptionalAction,
                         default=DEFAULTS["vision_noise"])
+    parser.add_argument("--live-noise", action="store_true",
+                        help="use the recognition errors measured in live matches (see vision_noise.py)")
+    parser.add_argument("--see-levels", action="store_true",
+                        help="give each side the towers' health at their levels, relative to its own cards")
     parser.add_argument("--opponent-noise", action="store_true", default=DEFAULTS["opponent_noise"])
     parser.add_argument("--kl-initial", type=float, default=DEFAULTS["kl_initial"])
     parser.add_argument("--kl-min", type=float, default=DEFAULTS["kl_min"])
@@ -200,6 +204,9 @@ def _build_settings(args: argparse.Namespace) -> dict:
         "account_deck": args.account_deck,
         "live_delay": args.live_delay,
         "live_levels": args.live_levels,
+        "delay_mix": args.delay_mix,
+        "see_levels": args.see_levels,
+        "live_noise": args.live_noise,
         "vision_noise": args.vision_noise,
         "opponent_noise": args.opponent_noise,
         "kl_initial": args.kl_initial,
@@ -1036,8 +1043,8 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--anchor must be a local file and needs --actor-device server")
     if (args.explore or args.opponent_styles) and args.actor_device != "server":
         parser.error("--explore and --opponent-styles need --actor-device server")
-    if "scripted" in parse_mix(args.opponent_styles):
-        parser.error("the scripted opponent has its own weight in --league")
+    if {SCRIPTED, PAST} & parse_mix(args.opponent_styles).keys():
+        parser.error("scripted and past opponents have their own weights in --league")
     if args.explore and min(args.explore) < 1:
         parser.error("--explore values must be at least 1")
     if args.replay_chunk < 1:
