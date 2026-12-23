@@ -27,6 +27,8 @@ class AutoDeckClassifier(CardClassifier):
         self.fallback = fallback
         names = sorted(path.stem for path in Path(folder).glob("*.png"))
         self.known = LiveCardClassifier(names, CardClassifier(), folder)
+        # 大廳和配對畫面沒有手牌，照樣學會湊出 8 張假的牌。由主迴圈在戰鬥外關掉。
+        self.learning = True
         self.deck: tuple[str, ...] = ()
         self._locked: LiveCardClassifier | None = None
         self._votes: Counter[str] = Counter()
@@ -36,7 +38,7 @@ class AutoDeckClassifier(CardClassifier):
     def identify(self, image) -> str | None:
         if self._locked is None:
             name = self._read(image)
-            if name is not None and is_ready(image):
+            if self.learning and name is not None and is_ready(image):
                 self._learn(name, image)
             return name
         scores = self._locked.scores(image)
@@ -45,7 +47,7 @@ class AutoDeckClassifier(CardClassifier):
             return best
         if is_ready(image):
             name = self._read(image)
-            if name is not None and name not in self.deck:
+            if self.learning and name is not None and name not in self.deck:
                 self._outsiders[name] += 1
                 if self._outsiders[name] >= RELEARN_VOTES:
                     self._forget()

@@ -717,6 +717,7 @@ class UnitTrackerTests(unittest.TestCase):
         tracker = UnitTracker()
         self.assertEqual(tracker.max_hold_frames, 8)
         first = tracker.update([unit])
+        tracker.update([unit])
         self.assertEqual(len(first), 1)
         self.assertFalse(tracker.held[0])
         for _ in range(8):

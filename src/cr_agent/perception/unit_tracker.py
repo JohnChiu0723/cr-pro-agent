@@ -1,5 +1,6 @@
 """單位從畫面消失後最多再留 max_hold_frames 幀。
 
+只看過一次、又不確定是真的單位，只多留兩幀：特效和塔的誤認多半只閃一下，留滿會被放大成好幾倍。
 血量已經低於 0.25 的不留。讀不到血量的漏幀仍留，避免偵測閃一下就把同一隻拆成新軌。
 同一條軌的 side 黏住：對上了就沿用，不因單幀類別前綴翻轉。只有新軌才重定 side。
 """
@@ -45,6 +46,7 @@ class _Track:
     missing: int = 0
     confidence: float = 1.0
     seen_side: str | None = None
+    hits: int = 1
 
 
 class UnitTracker:
@@ -52,12 +54,14 @@ class UnitTracker:
         self,
         *,
         max_hold_frames: int = 8,
+        max_hold_unconfirmed: int = 2,
         hp_keep: float = 0.25,
         match_radius: float = 1.75,
         iou_min: float = 0.15,
         box_half: float = 0.45,
     ) -> None:
         self.max_hold_frames = int(max_hold_frames)
+        self.max_hold_unconfirmed = int(max_hold_unconfirmed)
         self.hp_keep = float(hp_keep)
         self.match_radius = float(match_radius)
         self.iou_min = float(iou_min)
@@ -68,6 +72,10 @@ class UnitTracker:
         self.held: list[bool] = []
         # 這一幀偵測器給的敵我，還沒被黏住的 side 蓋掉。漏幀是 None。
         self.seen_sides: list[str | None] = []
+
+    @property
+    def units(self) -> list[UnitState]:
+        return [track.unit for track in self._tracks]
 
     def reset(self) -> None:
         self._tracks.clear()
@@ -80,7 +88,9 @@ class UnitTracker:
         units: list[UnitState],
         boxes: list[tuple[float, float, float, float]] | None = None,
         side_of_new=None,
+        trust_ally: bool = False,
     ) -> list[UnitState]:
+        """``trust_ally``：我方單位已經用牌組濾過，只看過一次也照留。"""
         incoming = [
             (
                 unit,
@@ -115,15 +125,19 @@ class UnitTracker:
             if track_index in matched:
                 unit, box = incoming[matched[track_index]]
                 kept = unit if unit.side == track.unit.side else replace(unit, side=track.unit.side)
-                output.append(_Track(self._carry_id(kept, track.unit.track_id), box, 0, 1.0, _known_side(unit)))
+                output.append(_Track(self._carry_id(kept, track.unit.track_id), box, 0, 1.0, _known_side(unit),
+                                     track.hits + 1))
                 continue
             if not _holdable(track.unit, self.hp_keep):
                 continue
             missing = track.missing + 1
-            if missing > self.max_hold_frames:
+            if missing > (
+                self.max_hold_frames if track.hits > 1 or (trust_ally and track.unit.side == "ally")
+                else min(self.max_hold_unconfirmed, self.max_hold_frames)
+            ):
                 continue
             confidence = max(0.0, 1.0 - missing / float(self.max_hold_frames))
-            output.append(_Track(track.unit, track.box, missing, confidence))
+            output.append(_Track(track.unit, track.box, missing, confidence, hits=track.hits))
         for unit_index, (unit, box) in enumerate(incoming):
             if unit_index in used_units:
                 continue

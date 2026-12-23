@@ -1058,6 +1058,8 @@ def _run(args, mumu) -> int:
                 if not deck and hand_reader.deck != engine.own_deck:
                     engine.own_deck = hand_reader.deck
                     print("認出牌組：" + (", ".join(engine.own_deck) or "手牌和原本不同，重新辨識中"), flush=True)
+                if not deck:
+                    hand_reader.learning = engine.in_battle
                 result = tick_match(engine, match_clock, frame, time.perf_counter())
                 total_ms = (time.perf_counter() - started) * 1000.0
                 action, gesture = suppress_off_battle(result.state, result.action, result.gesture)
