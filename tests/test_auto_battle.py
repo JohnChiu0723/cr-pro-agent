@@ -253,7 +253,8 @@ def test_child_command_keeps_model_choice_and_limits_to_one_match(tmp_path):
 @pytest.mark.parametrize("extra", [[], ["--follow-training", "old_dir"]])
 def test_child_follows_the_given_training_folder(tmp_path, extra):
     base = ["py", "scripts/run_live.py", "--metrics-log", "old.jsonl", *extra, "--deck", "a,b"]
-    command = auto_battle.child_command(base, tmp_path, tmp_path / "train")
+    command = auto_battle.child_command(base, tmp_path, tmp_path / "train", "cpu")
+    assert command[command.index("--policy-device") + 1] == "cpu"
     assert command.count("--follow-training") == 1 and "old_dir" not in command
     assert command[command.index("--follow-training") + 1] == str(tmp_path / "train")
     assert command[command.index("--deck") + 1] == "a,b"

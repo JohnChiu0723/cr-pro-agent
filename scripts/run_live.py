@@ -382,6 +382,13 @@ def resolve_firstlight_path(root: Path, args) -> Path:
     return firstlight_weights(root, args.firstlight_model)
 
 
+def load_firstlight(path, args, catalog):
+    return FirstLightPolicy.load(
+        str(path), catalog=catalog, temperature=float(args.temperature),
+        device=getattr(args, "policy_device", None),
+    )
+
+
 def replace_firstlight(engine, firstlight):
     """局間換上新載入的模型；有 TacticalGuard 時只換它包著的那一層。"""
     if type(engine.policy).__name__ == "FirstLightPolicy":
@@ -439,7 +446,7 @@ def build_policy(args, catalog, arena, root: Path):
         path = resolve_firstlight_path(root, args)
         if not path.is_file():
             raise SystemExit(f"找不到 FirstLight 權重 {path}")
-        policy = FirstLightPolicy.load(str(path), catalog=catalog, temperature=float(args.temperature))
+        policy = load_firstlight(path, args, catalog)
         if pure:
             print(f"決策 FirstLightPolicy {path} 純模型", flush=True)
             return policy
@@ -1007,7 +1014,7 @@ def _run(args, mumu) -> int:
         if follow:
             follower = ModelFollower(
                 follow,
-                lambda path: FirstLightPolicy.load(str(path), catalog=catalog, temperature=float(args.temperature)),
+                lambda path: load_firstlight(path, args, catalog),
                 trained,
             )
     ending_dir = None
@@ -1212,6 +1219,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--firstlight-weights",
         default=None,
         help="直接指定 FirstLight 決策權重檔，覆蓋 --firstlight-model 的路徑解析。",
+    )
+    parser.add_argument(
+        "--policy-device",
+        choices=("cpu", "cuda"),
+        default=None,
+        help="決策模型用哪裡算，預設有顯示卡就用。訓練同時在跑時，cpu 約 120 ms，搶顯示卡則約 400 ms。",
     )
     parser.add_argument(
         "--follow-training",

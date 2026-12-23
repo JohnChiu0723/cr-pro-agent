@@ -36,7 +36,8 @@ CHILD_BOOT = (
 )
 
 
-def child_command(play_command: list[str], run_dir: Path, training: Path | None = None) -> list[str]:
+def child_command(play_command: list[str], run_dir: Path, training: Path | None = None,
+                  policy_device: str | None = None) -> list[str]:
     """把 start.py 組好的實戰命令改成只打一場，紀錄寫進 run_dir。training 換掉跟隨的訓練目錄。"""
     args = list(play_command[play_command.index("scripts/run_live.py"):])
     args[args.index("--metrics-log") + 1] = str(run_dir / "metrics.jsonl")
@@ -45,6 +46,8 @@ def child_command(play_command: list[str], run_dir: Path, training: Path | None 
             at = args.index("--follow-training")
             del args[at:at + 2]
         args += ["--follow-training", str(training)]
+    if policy_device is not None:
+        args += ["--policy-device", policy_device]
     args += ["--max-matches", "1", "--decision-trace", str(run_dir / "decision.jsonl")]
     return [sys.executable, "-u", "-c", CHILD_BOOT, *args]
 
@@ -248,6 +251,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hours", type=float, default=2.0, help="最多跑幾小時，時間到就不再開新局。")
     parser.add_argument("--training", type=Path, default=None, metavar="DIR",
                         help="訓練輸出目錄，每場用它目前採用的模型；預設同 start.py。")
+    parser.add_argument("--policy-device", choices=("cpu", "cuda"), default=None,
+                        help="訓練同時在跑時用 cpu，免得搶顯示卡而變慢。")
     parser.add_argument("--no-frames", action="store_true", help="不存對戰畫面（預設每秒存一張）。")
     parser.add_argument("--no-recover", action="store_true", help="卡住時直接停，不重開遊戲。")
     parser.add_argument("--out", type=Path, default=None)
@@ -321,7 +326,7 @@ def main(argv=None) -> int:
             mumu.touch_up()
 
         def start_child(run_dir):
-            command = child_command(start.play_command("live"), run_dir, args.training)
+            command = child_command(start.play_command("live"), run_dir, args.training, args.policy_device)
             return LiveChild(command, run_dir / "console.log")
 
         runner = AutoBattle(
