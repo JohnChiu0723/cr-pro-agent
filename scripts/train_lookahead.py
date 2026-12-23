@@ -30,6 +30,7 @@ else:
 STAGE_LIMITS = {"bootstrap": 7200, "collect": 7200, "distill": 7200,
                 "fit-value": 3600, "eval-best": 2400, "eval-base": 2400}
 STAGE_ESTIMATES = {"distill": 60, "fit-value": 60, "eval-best": 120, "eval-base": 120}
+PAUSE_FILE = "pause"  # Create this file in --out to stop cleanly before the next stage.
 COLLECT_GRACE = 20  # Collector's timed stop plus watchdog polling/exit overhead.
 MIN_COLLECTION = 60
 ACCEPT_WIN_RATE = .52  # About one standard error above even at 400 games.
@@ -295,6 +296,11 @@ class Supervisor:
     def run(self):
         while self.remaining() > 0:
             number, stage = self.state["round"], self.state["stage"]
+            # Stages are resumable, so the gap between two of them is the safe place to hand over the GPU.
+            if (self.out / PAUSE_FILE).exists():
+                say(self.out, f"round={number} stage={stage} paused remaining_s={self.remaining():.1f}: "
+                              f"delete {PAUSE_FILE} and rerun the same command to continue")
+                return 0
             label = f"round={number} stage={stage}"
             started = monotonic()
             try:

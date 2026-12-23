@@ -341,3 +341,25 @@ def test_interrupt_cancels_eval_children_and_resumes_same_stage(fake, monkeypatc
     assert fake.main() == 0
     assert fake.calls[0][:2] == ("evaluate", 1)
     assert "eval-best" in fake.calls[0][2]["--out"][0]
+
+
+def test_pause_file_stops_between_stages_and_resumes(fake, monkeypatch):
+    original = train.Supervisor.step
+
+    def pause_after_distill(self, number, stage):
+        result = original(self, number, stage)
+        if number == 1 and stage == "distill":
+            (self.out / train.PAUSE_FILE).touch()
+        return result
+
+    monkeypatch.setattr(train.Supervisor, "step", pause_after_distill)
+    assert fake.main() == 0
+    state = read_json(fake.out / "state.json")
+    assert state["round"] == 1 and state["stage"] not in {"collect", "distill"}
+    calls = len(fake.calls)
+    assert fake.main() == 0
+    assert len(fake.calls) == calls  # Still paused.
+    monkeypatch.setattr(train.Supervisor, "step", original)
+    (fake.out / train.PAUSE_FILE).unlink()
+    assert fake.main() == 0
+    assert read_json(fake.out / "state.json")["round"] > 1
