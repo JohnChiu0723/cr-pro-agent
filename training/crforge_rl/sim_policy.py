@@ -459,6 +459,28 @@ class BatchedFirstLight:
             net.set_ppo_rollout_sampling(sampling)
 
 
+class StyledFirstLight(BatchedFirstLight):
+    """The same network sampled at temperature one with a playing style on top."""
+
+    def __init__(self, *args, style: str, **kwargs) -> None:
+        super().__init__(*args, temperature=1.0, **kwargs)
+        self.style = style
+
+    def _infer(self, batch, recurrent):
+        from .ppo_core import first_step
+        from .styles import restyle
+
+        step = first_step(self.net, batch, recurrent)
+        step = restyle(step, batch.match_scalars, [self.style] * len(step.action))
+        gate, candidate, cell = step.action.unbind(1)
+        cell = torch.where(step.grid.bool(), cell, -1)
+        return SimpleNamespace(
+            actions=SimpleNamespace(gate=gate, micro_action_count=gate,
+                                    candidate_index=candidate[:, None], target_cell=cell[:, None]),
+            next_state=step.state,
+        )
+
+
 def _command_action(command: ActionCommand) -> int:
     if command.kind == "wait":
         return WAIT

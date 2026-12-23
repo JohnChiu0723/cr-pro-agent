@@ -32,6 +32,7 @@ from .ppo_core import Critic, atomic_save, first_distribution
 from .rollout import CleanFeatures, Match, _commands, _infer, autocast, training_seed
 from .sim_policy import BatchedFirstLight, MaskStats, WAIT, encode_play, project_play
 from .sim_state import convert_observation
+from .styles import SCRIPTED, SELF, draw, parse_mix, restyle
 
 
 JVM_ARGS = ("-Xmx1500m", "-XX:ActiveProcessorCount=2")
@@ -161,7 +162,8 @@ def _remember(adapter, candidates, candidate, action):
 
 
 class Collector:
-    def __init__(self, args, wrapper, names, resolver, stats, stop, deadline):
+    def __init__(self, args, wrapper, names, resolver, stats, stop, deadline, bot=None):
+        self.bot = bot
         self.args, self.net, self.device = args, wrapper.net, wrapper.device
         self.names, self.resolver, self.stats = names, resolver, stats
         self.stop, self.deadline = stop, deadline
@@ -173,6 +175,9 @@ class Collector:
     def infer(self, rows, *, branch=False):
         start = perf_counter()
         step = _infer(self.net, self.device, rows, bf16=True)
+        styles = [SELF if side == match.seat else match.style for match, side, _ in rows]
+        if any(style != SELF for style in styles):
+            step = restyle(step, torch.cat([obs.match_scalars for _, _, obs in rows]), styles)
         valid, _ = _commands(rows, step, self.mask_stats)
         self.stats[INFER] += perf_counter() - start
         self.stats[ROWS] += len(rows)
@@ -182,6 +187,11 @@ class Collector:
             self.stats[VRAM] = torch.cuda.memory_reserved(self.device)
             self.stats[PEAK] = torch.cuda.max_memory_reserved(self.device)
         return step, valid
+
+    def play_script(self, match, side):
+        view = match.vector
+        action = int(self.bot(view.observations[0, side], view.masks[0, side], match.rng))
+        view.actions[0, side] = action if view.masks[0, side, action] else WAIT
 
     def run_branches(self, vector, pending):
         args, active = self.args, []
@@ -211,7 +221,11 @@ class Collector:
                     vector.actions[index] = match.vector.actions[0]
                     vector.actions[index, match.seat] = command
                     active.append((index, match.seat, record, option, repeat,
-                                   SimpleNamespace(vector=view, memory=memory, seat_state=states)))
+                                   SimpleNamespace(
+                                       vector=view, memory=memory, seat_state=states,
+                                       seat=match.seat, style=match.style,
+                                       # Same continuation luck for every option.
+                                       rng=np.random.default_rng(int(record["seeds"][repeat])))))
 
         mark_indices = {t: i for i, t in enumerate(args.marks)}
         for decision in range(1, args.horizon + 1):
@@ -222,6 +236,9 @@ class Collector:
                 rows = []
                 for _, _, _, _, _, branch in active:
                     for side, memory in enumerate(branch.memory):
+                        if side != branch.seat and branch.style == SCRIPTED:
+                            self.play_script(branch, side)
+                            continue
                         state = convert_observation(branch.vector.observations[0, side], vector.schema,
                                                     self.names, branch.seat_state[side])
                         memory.adapter.note_time(state)
@@ -271,6 +288,7 @@ def _base_game(match, info=None):
         "game_id": match.game_id, "seed": match.game_seed, "decks": _decks(match),
         "features": torch.stack(match.history, dim=1), "result": torch.tensor(result),
         "end_step": match.decisions if ended else -1, "valid": ended and valid,
+        "opponent_style": match.style, "seat": match.seat,
     }
 
 
@@ -307,8 +325,10 @@ def _collect_worker(args, worker, quota, stop, deadline, stats, stack):
     deck_cache = DeckRowCache(base[0])
     matches = [Match(v, None, wrapper, deck_cache) for v in base]
     branches = vector(args.branch_batch * args.options * args.repeats, 2) if args.branch_prob else None
-    collector = Collector(args, wrapper, deck_cache.names, CleanFeatures(base[0]), stats, stop, deadline)
+    bot = engine.ScriptedBot().bind(base[0]) if args.opponent_mix.get(SCRIPTED) else None
+    collector = Collector(args, wrapper, deck_cache.names, CleanFeatures(base[0]), stats, stop, deadline, bot)
     rng = random.Random(args.seed + 1_000_003 * worker)
+    style_rng = random.Random(f"style-{args.seed}-{worker}")
     cards, states, games, pending = Counter(), [], [], []
     paused = set()
     game_number = shard = 0
@@ -339,12 +359,16 @@ def _collect_worker(args, worker, quota, stop, deadline, stats, stack):
                 match.reset("current", None, rng.randrange(2), training_seed(args.seed, game_id),
                             *decks, NO_NOISE)
                 match.game_id, match.decisions, match.history = game_id, 0, []
+                match.style = draw(style_rng, args.opponent_mix)
                 match.warmup = rng.randrange(601) if match.game_index == 1 else 0
             ready.append(match)
             rows.extend((match, side, match.encode(side, collector.names)) for side in (0, 1))
         initial = [m.memory[m.seat].recurrent for m in ready]
         stats[ENCODE] += perf_counter() - start
         step, valid = collector.infer(rows)
+        for match in ready:
+            if match.style == SCRIPTED:
+                collector.play_script(match, 1 - match.seat)
         for j, match in enumerate(ready):
             side = match.seat
             row = 2 * j + side
@@ -367,6 +391,7 @@ def _collect_worker(args, worker, quota, stop, deadline, stats, stack):
                 features=collector.resolver(v, side, v.info(0), NO_SHAPING)[0],
                 time_ms=int(v.schema.field(v.observations[0, side], "time_ms")),
                 game_id=match.game_id, decision=match.decisions, seat=side, decks=_decks(match),
+                opponent_style=match.style,
                 seeds=torch.tensor(rng.sample(range(2**31), args.repeats)),
             )
             pending.append((match, obs, record))
@@ -436,6 +461,9 @@ def _parser():
     p.add_argument("--marks", nargs="+", type=int)
     p.add_argument("--branch-prob", type=float, default=.3)
     p.add_argument("--deck-mix", nargs=3, type=float, default=(.1, .2, .7))
+    p.add_argument("--opponent-mix", nargs="*", default=[], metavar="STYLE=WEIGHT",
+                   help="opponent playing styles, e.g. self=5 rush=1 turtle=1 saver=1 scripted=2 "
+                        "(default: self-play only)")
     p.add_argument("--device", default="cuda")
     p.add_argument("--minutes", type=float)
     p.add_argument("--proposal-temperature", type=float, default=3.)
@@ -452,6 +480,10 @@ def main(argv=None):
     if min(args.workers, args.envs, args.repeats, args.horizon,
            args.branch_batch, args.shard_states) < 1 or args.options < 2:
         p.error("counts must be positive and --options at least 2")
+    try:
+        args.opponent_mix = parse_mix(args.opponent_mix)
+    except ValueError as exc:
+        p.error(str(exc))
     if args.marks is None:
         args.marks = _default_marks(args.horizon)
     if len(set(args.marks)) != len(args.marks) or any(not 1 <= m <= args.horizon for m in args.marks):
