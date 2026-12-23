@@ -2,8 +2,7 @@
 
 Rerun with the same --out, --base, --mark, --pairs and --eval-seed to resume completed
 stages. --hours is the budget for this invocation. --proposal-temperature can change
-on resume and applies to new collections; so can --opponent-mix, and --style-pairs for
-later rounds. Use one supervisor per OUT; incomplete
+on resume and applies to new collections. Use one supervisor per OUT; incomplete
 attempts are kept under each round for diagnostics, not for training.
 """
 from __future__ import annotations
@@ -29,10 +28,8 @@ else:
 
 
 STAGE_LIMITS = {"bootstrap": 7200, "collect": 7200, "distill": 7200,
-                "fit-value": 3600, "eval-best": 2400, "eval-base": 2400,
-                "eval-styles": 2400}
-STAGE_ESTIMATES = {"distill": 60, "fit-value": 60, "eval-best": 120, "eval-base": 120,
-                   "eval-styles": 120}
+                "fit-value": 3600, "eval-best": 2400, "eval-base": 2400}
+STAGE_ESTIMATES = {"distill": 60, "fit-value": 60, "eval-best": 120, "eval-base": 120}
 COLLECT_GRACE = 20  # Collector's timed stop plus watchdog polling/exit overhead.
 MIN_COLLECTION = 60
 ACCEPT_WIN_RATE = .52  # About one standard error above even at 400 games.
@@ -145,10 +142,7 @@ class Supervisor:
             quota = 0
             flags += ["--branch-prob", 0]
         else:
-            after = ["distill", "fit-value", "eval-best", "eval-base"]
-            if args.style_pairs:
-                after.append("eval-styles")
-            duration = min(cap - self.reserve(*after),
+            duration = min(cap - self.reserve("distill", "fit-value", "eval-best", "eval-base"),
                            STAGE_LIMITS[stage] - COLLECT_GRACE)
             if duration < MIN_COLLECTION:
                 raise Pause(f"insufficient time for collection ({duration:.0f}s available)")
@@ -162,8 +156,6 @@ class Supervisor:
                       "--horizon", args.horizon, "--marks", args.mark,
                       "--proposal-temperature", args.proposal_temperature,
                       "--branch-batch", args.branch_batch]
-            if args.opponent_mix:
-                flags += ["--opponent-mix", *args.opponent_mix]
 
         attempt = self.attempt(round_dir, stage)
         staging = attempt / "data"
@@ -261,41 +253,6 @@ class Supervisor:
         })
         return result, False
 
-    def evaluate_styles(self, round_dir, stage, number, candidate, base):
-        """Win rate against each playing style. Informational: it never accepts or rejects."""
-        target = self.out / f"{stage}-{number}.json"
-        if target.is_file():
-            return read_json(target), True
-
-        from training.crforge_rl.evaluate import STYLE_OPPONENTS
-
-        attempt = self.attempt(round_dir, stage)
-        cancel = Event()
-
-        # The same seeds and the round-0 opponent every round keep rounds comparable.
-        def play(opponent):
-            path = attempt / f"{opponent}.json"
-            return self.watched(stage, "evaluate", path.with_suffix(".log"),
-                                "--weights", candidate, "--baseline", base, "--out", path,
-                                "--opponent", opponent, "--pairs", self.args.style_pairs,
-                                "--seed", self.args.eval_seed, "--temperature", 1,
-                                "--condition", "clean", "--workers", 1, "--envs", self.args.envs,
-                                cancel=cancel)
-
-        with ThreadPoolExecutor(EVAL_SHARDS) as pool:
-            try:
-                codes = list(pool.map(play, STYLE_OPPONENTS))
-            except KeyboardInterrupt:
-                cancel.set()
-                raise
-        paths = [attempt / f"{opponent}.json" for opponent in STYLE_OPPONENTS]
-        if any(codes) or not all(path.is_file() for path in paths):
-            raise StageError(f"codes={codes} or missing style reports; logs={attempt}")
-        result = {"pairs": self.args.style_pairs,
-                  "results": {o: read_json(p)["results"][0] for o, p in zip(STYLE_OPPONENTS, paths)}}
-        atomic_json(target, result)
-        return result, False
-
     def step(self, number, stage):
         """Run or recover exactly one stage; return the next committed state and its log data."""
         round_dir = self.round_path(number)
@@ -332,18 +289,7 @@ class Supervisor:
                 if result["accepted"]:
                     change["best_round"] = number
                 return change, recovered, details + f" accepted={int(result['accepted'])}"
-            if self.args.style_pairs:
-                return {"stage": "eval-styles"}, recovered, details
             return {"round": number + 1, "stage": "collect"}, recovered, details
-        if stage == "eval-styles":
-            change = {"round": number + 1, "stage": "collect"}
-            if not self.args.style_pairs:  # Resumed without the flag.
-                return change, True, "skipped"
-            result, recovered = self.evaluate_styles(round_dir, stage, number, candidate,
-                                                     self.round_path(0) / "policy.pt")
-            rates = " ".join(f"{name.removeprefix('style-')}={row['win_rate']:.1%}"
-                             for name, row in result["results"].items())
-            return change, recovered, f"pairs={result['pairs']} {rates}"
         raise ValueError(f"unknown saved stage: {stage}")
 
     def run(self):
@@ -398,11 +344,6 @@ def main(argv=None):
                           ("horizon", 60), ("mark", 60), ("envs", 24), ("workers", 10),
                           ("branch-batch", 8), ("pairs", 200), ("eval-seed", 1)):
         parser.add_argument(f"--{name}", type=int, default=default)
-    parser.add_argument("--opponent-mix", nargs="*", default=[], metavar="STYLE=WEIGHT",
-                        help="opponent styles for new collections, e.g. self=5 rush=1 turtle=1 "
-                             "saver=1 scripted=2 (default: self-play only)")
-    parser.add_argument("--style-pairs", type=int, default=0,
-                        help="also measure each round against every style with this many pairs")
     args = parser.parse_args(argv)
     if not all(math.isfinite(v) and v > 0 for v in (args.hours, args.value_minutes)):
         parser.error("--hours and --value-minutes must be positive and finite")
@@ -412,8 +353,6 @@ def main(argv=None):
         parser.error("--value-minutes exceeds the bootstrap watchdog limit")
     if min(args.states_per_round, args.repeats, args.envs, args.workers, args.branch_batch) < 1 or args.options < 2:
         parser.error("counts must be positive and --options at least 2")
-    if args.style_pairs < 0:
-        parser.error("--style-pairs must be nonnegative")
     if not 1 <= args.mark <= args.horizon:
         parser.error("--mark must be in [1, horizon]")
     if args.pairs < EVAL_SHARDS or not 0 <= args.eval_seed <= 2**30 - 2 * EVAL_SHARDS:

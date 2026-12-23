@@ -14,7 +14,6 @@ from time import perf_counter
 
 from . import duel
 from .decks import EVAL_DECKS, USER_DECK, sample_deck
-from .styles import SCRIPTED, STYLES
 from .vision_noise import NoiseConfig, VisionNoise
 
 
@@ -24,11 +23,6 @@ EVAL_SEED_STOP = 2**31
 # [0, 2**30) and the evaluation battle-seed partition [2**30, 2**31).
 EVAL_DECK_SEED_START = 3 * 2**30
 OPPONENTS = ("everlight", "scripted", "heldout", "random")
-# Random decks against one playing style each; run only when asked for.
-STYLE_OPPONENTS = tuple(f"style-{name}" for name in (*STYLES, SCRIPTED))
-# Positions seed the torch RNG, so only append here.
-ALL_OPPONENTS = OPPONENTS + STYLE_OPPONENTS
-RULE_BOTS = ("scripted", f"style-{SCRIPTED}")
 DEFAULT_BASELINE = duel.ROOT / "models" / "firstlight" / "everlight.pt"
 
 
@@ -216,7 +210,7 @@ def _random_deck_pairs(pairs: int, seed: int):
 def _seat_decks_for(opponent: str, spec, pair_decks, random_pairs):
     """Return physical seat-0 and seat-1 catalog decks for one scheduled game."""
     pair = spec.index // 2
-    if opponent == "random" or opponent in STYLE_OPPONENTS:
+    if opponent == "random":
         # Both legs of a pair keep the same physical-seat decks; the swapped
         # a_seat therefore swaps which policy controls each deck.
         return random_pairs[pair]
@@ -234,28 +228,23 @@ def _run_cell(options: _Options, cell: _Cell) -> dict:
     import torch
 
     seed = options.seed
-    for value in (ALL_OPPONENTS.index(cell.opponent), int(cell.temperature), int(cell.noisy)):
+    for value in (OPPONENTS.index(cell.opponent), int(cell.temperature), int(cell.noisy)):
         seed = (seed * 1_000_003 + value) % (2 ** 63)
     torch.manual_seed(seed)
     if torch.cuda.is_available():
         torch.cuda.manual_seed_all(seed)
 
     a, baseline = _POLICIES
-    b = None if cell.opponent in RULE_BOTS else baseline
-    if b is not None and cell.opponent in STYLE_OPPONENTS:
-        from .sim_policy import StyledFirstLight
-        b = StyledFirstLight(baseline.net, baseline.bundle, catalog=baseline.catalog,
-                             style=cell.opponent.removeprefix("style-"))
+    b = None if cell.opponent == "scripted" else baseline
     a.temperature = cell.temperature
     if b is not None:
-        # A style is a sampling bias, so it always samples.
-        b.temperature = 1. if cell.opponent in STYLE_OPPONENTS else cell.temperature
+        b.temperature = cell.temperature
     noise_a = NoiseConfig() if cell.noisy else None
     noise_b = noise_a if options.noise_opponent and b is not None else None
     specs = evaluation_schedule(2 * options.pairs, options.seed)
     random_pairs = (
         _random_deck_pairs(options.pairs, options.seed)
-        if cell.opponent == "random" or cell.opponent in STYLE_OPPONENTS else None
+        if cell.opponent == "random" else None
     )
     pair_decks = (
         _holdout_decks(options.pairs, options.seed)
@@ -317,7 +306,7 @@ def _run_cell(options: _Options, cell: _Cell) -> dict:
     return _summarize(rows, options.seed) | {
         "opponent": cell.opponent,
         "learner_temperature": cell.temperature,
-        "opponent_temperature": b.temperature if b is not None else None,
+        "opponent_temperature": cell.temperature if b is not None else None,
         "learner_vision_noise": cell.noisy,
         "opponent_vision_noise": noise_b is not None,
         "device": str(a.device),
@@ -356,7 +345,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--envs", type=int, default=2, help="concurrent battles per worker")
     parser.add_argument("--workers", type=int, default=3, help="processes evaluating separate matrix cells")
     parser.add_argument("--device", help="torch device (default: automatic, or CPU with multiple workers)")
-    parser.add_argument("--opponent", choices=ALL_OPPONENTS, action="append", help="restrict to selected opponents")
+    parser.add_argument("--opponent", choices=OPPONENTS, action="append", help="restrict to selected opponents")
     parser.add_argument("--temperature", choices=(0.0, 1.0), type=float, action="append", help="restrict temperatures")
     parser.add_argument("--condition", choices=("clean", "noisy"), action="append", help="restrict noise conditions")
     parser.add_argument("--noise-opponent", action="store_true", help="also perturb the baseline's view in noisy cells")
@@ -376,7 +365,7 @@ def main(argv: list[str] | None = None) -> int:
     ):
         parser.error("--out must not overwrite model weights or the catalog bundle")
     opponents = tuple(dict.fromkeys(args.opponent or OPPONENTS))
-    needs_baseline = any(opponent not in RULE_BOTS for opponent in opponents)
+    needs_baseline = any(opponent != "scripted" for opponent in opponents)
     if needs_baseline and not baseline.is_file():
         parser.error(f"--baseline must be a local file: {baseline}")
     missing = duel.engine_unavailable_reason()
