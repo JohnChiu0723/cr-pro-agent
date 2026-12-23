@@ -26,9 +26,11 @@ if __name__ == "__main__" and "--read-only" in sys.argv:
 
 if __package__:
     from . import start
+    from .launcher_cards import CardBook
     from .launcher_data import open_shared, read_matches, read_shared, rows, stage_progress
 else:
     import start
+    from launcher_cards import CardBook
     from launcher_data import open_shared, read_matches, read_shared, rows, stage_progress
 
 CODE_ROOT = Path(__file__).resolve().parents[1]
@@ -156,24 +158,57 @@ class Launcher:
         except (OSError, ValueError):
             translations = {}
         self.card_assets = assets = (CODE_ROOT / "assets").resolve()
-        self.card_images = {}
+        self.translations = translations
+        self.local_images = {}
         for key in catalog.cards:
             if re.fullmatch(r"[a-z0-9_]+", key):
                 # live_cards 是逐張核對過的實機裁圖，優先使用；cards 裡有幾張內容不對。
                 for folder in ("live_cards", "cards"):
                     path = (assets / folder / f"{key}.png").resolve()
                     if path.is_relative_to(assets) and card_image(path):
-                        self.card_images[key] = path
+                        self.local_images[key] = path
                         break
-        self.cards = [
-            dict(id=key, name=key.replace("_", " ").title(), zh=translations.get(key),
-                 cost=card.cost, type=card.kind, image=key in self.card_images)
-            for key, card in catalog.cards.items() if card.counts_as_play
-        ]
+        self.known_cards = {key: card for key, card in catalog.cards.items() if card.counts_as_play}
+        # 沒有標記過時，先把實機截到的手牌和已存的牌組當成已擁有。
+        starters = {path.stem for path in (assets / "live_cards").glob("*.png")}
+        try:
+            starters |= set(start.load_play_config(root=self.root, create=False)["deck"] or [])
+        except (OSError, ValueError):
+            pass
+        self.book = CardBook(self.store / "cards", catalog.cards, self.local_images.__contains__,
+                             starters & set(self.known_cards))
+        self.cards_revision = None
+        self.build_cards()
         self.stage_key = None
         self.stage_started = None
         if probe:
             threading.Thread(target=self.probe, daemon=True).start()
+            if not read_only:
+                threading.Thread(target=self.watch_cards, daemon=True).start()
+
+    def build_cards(self):
+        with self.book.lock:
+            revision, owned, removed = self.book.revision, self.book.owned, self.book.removed()
+            if revision == self.cards_revision:
+                return
+            rows = [dict(id=key, name=key.replace("_", " ").title(), cost=card.cost, type=card.kind, known=True)
+                    for key, card in self.known_cards.items()]
+            rows += [dict(id=row["id"], name=str(row.get("name")), cost=row.get("cost"), type=row.get("type"),
+                          known=False) for row in self.book.new_cards()]
+        images = dict(self.local_images)
+        for row in rows:
+            key = row["id"]
+            if key not in images and card_image(self.book.picture(key)):
+                images[key] = self.book.picture(key)
+            row.update(zh=self.translations.get(key), image=key in images, owned=key in owned,
+                       removed=key in removed)
+        self.card_images, self.cards, self.cards_revision = images, rows, revision
+
+    def watch_cards(self):
+        while not self.stop_probing.is_set():
+            if self.book.due():
+                self.book.update()
+            self.stop_probing.wait(60 if self.book.error is None else 600)
 
     def probe(self):
         while not self.stop_probing.is_set():
@@ -245,6 +280,7 @@ class Launcher:
     def state(self):
         with self.lock:
             config_error = None
+            self.build_cards()
             try:
                 config = self.config()
             except (ValueError, OSError) as exc:
@@ -270,7 +306,8 @@ class Launcher:
             if own:
                 work["train"] = self.job_view(own)
             return dict(read_only=self.read_only, config=config, config_error=config_error,
-                        cards=self.cards, training=training, jobs=work, gpu=self.gpu,
+                        cards=self.cards, cards_revision=self.cards_revision, card_check=self.book.status(),
+                        training=training, jobs=work, gpu=self.gpu,
                         environment=dict(mumu=None if self.processes is None else any(
                             with_name.search(cmd) for _, cmd in self.processes),
                             detector=dict(path=detector.as_posix(), exists=(self.root / detector).is_file()),
@@ -319,7 +356,7 @@ class Launcher:
         fields = {
             "play": {"mode", "confirm_training"}, "train": {"hours"}, "real-train": set(),
             "stop": {"job"}, "deck": {"deck"}, "settings": {"temperature", "policy_weights"},
-            "spectate": {"speed", "next"},
+            "spectate": {"speed", "next"}, "owned": {"card", "owned"}, "check-cards": set(),
         }
         if name not in fields:
             raise Failure(404, "沒有這個動作。")
@@ -333,7 +370,18 @@ class Launcher:
             deck = body["deck"]
             if deck is not None and (not isinstance(deck, list) or any(type(card) is not str for card in deck)):
                 raise ValueError("請選擇 8 張不同的牌，或改回自動辨識。")
-            return {"config": start.update_deck(deck, root=self.root)}
+            config = start.update_deck(deck, root=self.root)
+            self.book.set_owned(config["deck"] or [])
+            return {"config": config}
+        if name == "owned":
+            card, owned = body["card"], body["owned"]
+            if type(owned) is not bool or card not in [row["id"] for row in self.cards]:
+                raise ValueError("找不到這張牌。")
+            self.book.set_owned([card], owned)
+            return {}
+        if name == "check-cards":
+            threading.Thread(target=self.book.update, daemon=True).start()
+            return {}
         if name == "settings":
             temp, policy = body["temperature"], body["policy_weights"]
             if not finite(temp) or temp < 0 or policy not in ("best", None):
@@ -559,7 +607,7 @@ def make_server(app, port):
             if match := re.fullmatch(r"/cards/([a-z0-9_]+)\.png", unquote(url.path)):
                 if path := app.card_images.get(match[1]):
                     path = path.resolve()
-                    if path.is_relative_to(app.card_assets) and path.is_file():
+                    if (path.is_relative_to(app.card_assets) or path.is_relative_to(app.book.folder.resolve())) and path.is_file():
                         return self.send(200, path.read_bytes(), "image/png")
             raise Failure(404, "找不到這個檔案。")
 

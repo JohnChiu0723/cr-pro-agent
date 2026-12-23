@@ -8,6 +8,7 @@ const settingsDialog = $("dialog");
 let state = null, page = "", deck = [], editing = false, cardMap = new Map();
 let noticeTimer, dialogCallback, dialogFocus, pending = false, stateBusy = false, logBusy = false;
 let matches = null, matchBusy = false, currentJob, logOffset = 0, logText = "", logPreference = null;
+let marking = false, rank = new Map(), checkAsked = false, checkSeen = null;
 let deckSignature = "", lastCharts = "", lastRates = "", lastHand = "", accessError = "";
 const reported = new Set();
 
@@ -117,7 +118,7 @@ function meter(target, progress) {
 }
 function drawHand() {
   const selected = state.config.deck || [];
-  const sig = JSON.stringify([selected, cardMap.size]);
+  const sig = JSON.stringify([selected, state.cards_revision]);
   if (sig === lastHand) return;
   lastHand = sig;
   $("hand-title").textContent = selected.length ? "" : "未指定，對戰時自動辨識手牌。";
@@ -147,6 +148,8 @@ function controls() {
   $("auto-deck").disabled = !writable || !!state?.config_error;
   $("save-deck").disabled = !writable || deck.length !== 8 || !editing || !!state?.config_error;
   $("settings").disabled = !state;
+  $("mark-owned").disabled = !writable;
+  $("check-cards").disabled = !writable || !!state?.card_check?.busy;
   $("confirm").disabled = !writable;
   replay.permissions();
 }
@@ -216,6 +219,7 @@ async function refreshState() {
     if (first) fillFilters(next.cards);
     state = next;
     cardMap = new Map(state.cards.map(card => [card.id, card]));
+    renderCheck();
     renderState();
     if (first) { matches = null; refreshReports(); }  // 卡名到齊後再畫紀錄
     if (page === "lobby") refreshLog();
@@ -383,15 +387,52 @@ window.addEventListener("resize", () => {
 });
 
 function fillFilters(cards) {
-  const costs = [...new Set(cards.map(card => card.cost))].sort((a,b)=>a-b);
+  const costs = [...new Set(cards.map(card => card.cost).filter(Number.isFinite))].sort((a,b)=>a-b);
   $("cost-filter").append(...costs.map(cost => {
     const option = element("option", null, `${cost} 聖水`);
     option.value = cost;
     return option;
   }));
 }
+// 新卡檢查：啟動器每小時查一次，這裡顯示結果並提示新找到的牌。
+function renderCheck() {
+  const check = state.card_check;
+  const time = Number.isFinite(check.checked) ? new Date(check.checked * 1000).toLocaleString("zh-TW",
+    {month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false}) : "";
+  $("card-check").textContent = check.busy ? "檢查中" : check.error || (time ? `${time} 檢查過` : "尚未檢查");
+  $("card-check").title = $("card-check").textContent;
+  if (check.busy) return;
+  if (check.checked !== checkSeen) {
+    const found = check.found.filter(id => cardMap.has(id)).map(label);
+    if (found.length && (checkSeen !== null || localStorage.getItem("cards-seen") !== String(check.checked))) {
+      notify(`發現新卡：${found.join("、")}`);
+      localStorage.setItem("cards-seen", String(check.checked));
+    } else if (checkAsked) notify("沒有新卡。");
+    checkAsked = false;
+  } else if (checkAsked && check.error) { notify(check.error, true); checkAsked = false; }
+  checkSeen = check.checked;
+}
+$("check-cards").onclick = async () => {
+  try { await api("check-cards",{}); checkAsked = true; $("card-check").textContent = "檢查中"; $("check-cards").disabled = true; setTimeout(refreshState,1500); }
+  catch (error) { notify(error.message,true); }
+};
+$("mark-owned").onclick = () => {
+  marking = !marking;
+  $("mark-owned").setAttribute("aria-pressed",String(marking));
+  $("mark-owned").textContent = marking ? "完成標記" : "標記已擁有";
+  $("card-grid").classList.toggle("marking",marking);
+  renderDeck();
+};
+async function markOwned(card) {
+  try {
+    await api("owned",{card:card.id,owned:!card.owned});
+    await refreshState();
+    [...$("card-grid").children].find(tile => tile.dataset.id === card.id)?.focus({preventScroll:true});
+  } catch (error) { notify(error.message,true); }
+}
 function toggleCard(id, source) {
   if (state?.read_only) return;
+  if (!deck.includes(id) && !cardMap.get(id)?.known) { notify("模型還不認識這張新卡，不能放進牌組。"); return; }
   const adding = !deck.includes(id);
   if (adding && deck.length >= 8) { notify("已選滿 8 張，先從上方移除一張。"); return; }
   const tile = [...$("card-grid").children].find(card => card.dataset.id === id);
@@ -417,8 +458,8 @@ function fly(id, from, slot) {
 function renderDeck() {
   if (!state) return;
   const q = $("search").value.trim().toLowerCase().replaceAll("_"," ");
-  const cost = $("cost-filter").value, type = $("type-filter").value;
-  const sig = JSON.stringify([deck,q,cost,type,state.read_only]);
+  const cost = $("cost-filter").value, type = $("type-filter").value, own = $("own-filter").value;
+  const sig = JSON.stringify([deck,q,cost,type,own,marking,state.cards_revision,state.read_only]);
   controls();
   if (sig === deckSignature) return;
   deckSignature = sig;
@@ -435,26 +476,31 @@ function renderDeck() {
     if (id) slot.onclick = () => toggleCard(id,"slot");
     return slot;
   }));
-  const cards = state.cards.filter(card => (!q || `${card.name} ${card.zh || ""}`.toLowerCase().includes(q))
-    && (!cost || Number(cost) === card.cost) && (!type || type === card.type));
-  $("card-count").textContent = `${cards.length} 張`;
+  const cards = state.cards.filter(card => (!card.removed || card.owned) && (!q || `${card.name} ${card.zh || ""}`.toLowerCase().includes(q))
+    && (!cost || Number(cost) === card.cost) && (!type || type === card.type)
+    && (!own || (own === "new" ? !card.known : card.owned === (own === "owned"))));
+  // 已擁有的排前面，其次是新卡。標記時順序固定，卡片不會在點下去時跳走。
+  if (!marking || !rank.size) rank = new Map(state.cards.map(card => [card.id, card.owned ? 0 : card.known ? 2 : 1]));
+  cards.sort((a,b) => (rank.get(a.id) ?? 2) - (rank.get(b.id) ?? 2));
+  $("card-count").textContent = `${cards.length} 張　已擁有 ${cards.filter(card => card.owned).length}`;
   $("card-empty").hidden = !!cards.length;
   $("card-grid").replaceChildren(...cards.map(card => {
-    const tile = element("button","tile");
+    const tile = element("button","tile" + (card.owned ? "" : " missing"));
     tile.type = "button";
     tile.dataset.id = card.id;
     tile.disabled = state.read_only;
     tile.title = card.zh ? `${card.zh} · ${card.name}` : card.name;
-    tile.setAttribute("aria-label",`${label(card.id)}，${card.cost} 聖水`);
-    tile.setAttribute("aria-pressed",String(deck.includes(card.id)));
+    tile.setAttribute("aria-label",`${label(card.id)}，${card.cost ?? "不定"} 聖水，${card.owned ? "已擁有" : "未擁有"}`);
+    tile.setAttribute("aria-pressed",String(marking ? card.owned : deck.includes(card.id)));
     const image = picture(card.id);
     if (image instanceof HTMLImageElement) image.loading = "lazy";
-    tile.append(image, element("span","cost",card.cost), element("span","label",label(card.id)));
-    tile.onclick = () => toggleCard(card.id,"grid");
+    tile.append(image, element("span","cost",card.cost ?? "?"), element("span","label",label(card.id)));
+    if (!card.known) tile.append(element("span","fresh","新"));
+    tile.onclick = () => marking ? markOwned(card) : toggleCard(card.id,"grid");
     return tile;
   }));
 }
-for (const filter of ["search","cost-filter","type-filter"]) $(filter).addEventListener("input", renderDeck);
+for (const filter of ["search","cost-filter","type-filter","own-filter"]) $(filter).addEventListener("input", renderDeck);
 
 function resultFor(outcome) {
   if (["victory","win"].includes(outcome)) return ["win","勝利"];

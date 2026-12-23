@@ -355,3 +355,93 @@ def test_desktop_startup_failure_falls_back_without_console_streams(monkeypatch)
         streams.setattr(ui.sys, "stderr", None)
         assert ui.main(["--desktop"]) == 1
     assert calls[0][1] is True and "模擬啟動失敗" in calls[0][0]
+
+
+def wiki(pages, image=b""):
+    """A stand-in for the card site: one category holds every page."""
+    def get(url, limit):
+        query = dict(ui.parse_qs(ui.urlsplit(url).query))
+        if "titles" in query:
+            names = query["titles"][0].split("|")
+            return json.dumps({"query": {"pages": [
+                {"title": n, "revisions": [{"slots": {"main": {"content": pages[n]["text"]}}}]} for n in names]}}).encode()
+        if not query:
+            return image
+        if query["gcmtitle"] != ["Category:Troop Cards"]:
+            return b'{"query": {"pages": []}}'
+        half = len(pages) // 2
+        part = list(pages.items())[half:] if "gcmcontinue" in query else list(pages.items())[:half]
+        body = {"query": {"pages": [dict(title=n, categories=[{"title": "Category:" + c} for c in p["tags"]],
+                                         original={"source": p["image"]}) for n, p in part]}}
+        if "gcmcontinue" not in query:
+            body["continue"] = {"gcmcontinue": "x"}
+        return json.dumps(body).encode()
+    return get
+
+
+def test_card_check_finds_released_cards_and_keeps_marks(tmp_path):
+    import cv2
+    import numpy as np
+
+    from scripts.launcher_cards import CardBook
+
+    good = "https://static.wikia.nocookie.net/clashroyale/images/a.png"
+    pages = {f"Known {n}": dict(tags=["3-Elixir Cards"], image=good, text="") for n in range(90)}
+    pages |= {
+        "New K.I.N.G.": dict(tags=["7-Elixir Cards"], image=good, text="|ReleaseDate=7 December 2020}}"),
+        "Later": dict(tags=["2-Elixir Cards"], image=good, text="|ReleaseDate=7 December 2999}}"),
+        "Gone": dict(tags=["1-Elixir Cards", "Removed Cards"], image=good, text=""),
+        "Elsewhere": dict(tags=[], image="https://example.com/a.png", text=""),
+        "Known 1/Evolution": dict(tags=["3-Elixir Cards"], image=good, text=""),
+    }
+    known = [f"known_{n}" for n in range(90)]
+    png = cv2.imencode(".png", np.full((500, 400, 3), 90, np.uint8))[1].tobytes()
+    book = CardBook(tmp_path, known, lambda key: key != "known_3", ["known_1"], wiki(pages, png))
+    assert book.due() and book.owned == {"known_1"}
+    book.update()
+    assert [(c["id"], c["cost"]) for c in book.new_cards()] == [("new_king", 7), ("elsewhere", None)]
+    assert book.removed() == {"gone"}
+    assert book.status()["found"] == ["new_king", "elsewhere"] and not book.due()
+    assert "1 張圖片" in book.status()["error"]
+    assert sorted(p.name for p in (tmp_path / "art").iterdir()) == ["known_3.png", "new_king.png"]
+    assert ui.card_image(book.picture("new_king"))
+    book.set_owned(["new_king"])
+    book.set_owned(["known_1"], False)
+    book.update()
+    assert book.status()["found"] == []
+    again = CardBook(tmp_path, known, lambda key: True, ["known_1"], wiki({}))
+    assert again.owned == {"new_king"} and len(again.new_cards()) == 2
+    again.update()  # an incomplete answer must not wipe the stored list
+    assert "查詢失敗" in again.status()["error"] and len(again.new_cards()) == 2 and not again.busy
+
+
+def test_ownership_marks_and_new_cards_in_state(root, serve):
+    folder = root / "runs/ui/cards"
+    folder.mkdir(parents=True)
+    (folder / "catalog.json").write_text(json.dumps({"checked": 1, "found": [], "cards": [
+        {"id": "barbarian_king", "name": "Barbarian King", "cost": 7, "type": "troop"},
+        {"id": "../bad", "name": "x", "cost": 1, "type": "troop"}]}), encoding="utf-8")
+    app, server = serve()
+    cookie = auth(app, server)
+
+    def cards():
+        state = json.loads(request(server, "/api/state", cookie=cookie)[2])
+        return state, {card["id"]: card for card in state["cards"]}
+
+    state, table = cards()
+    assert {k for k, c in table.items() if c["owned"]} == {p.stem for p in (ui.CODE_ROOT / "assets/live_cards").glob("*.png")}
+    assert table["barbarian_king"] == dict(id="barbarian_king", name="Barbarian King", cost=7, type="troop",
+                                           known=False, zh="野蠻人之王", image=False, owned=False,
+                                           removed=False)
+    assert "../bad" not in table and table["knight"]["known"]
+    assert request(server, "/api/owned", {"card": "barbarian_king", "owned": True}, cookie=cookie)[0] == 200
+    assert request(server, "/api/owned", {"card": "knight", "owned": False}, cookie=cookie)[0] == 200
+    after, table = cards()
+    assert table["barbarian_king"]["owned"] and not table["knight"]["owned"]
+    assert after["cards_revision"] != state["cards_revision"]
+    for body in ({"card": "nope", "owned": True}, {"card": "knight", "owned": 1}, {"card": ["knight"], "owned": True}):
+        assert request(server, "/api/owned", body, cookie=cookie)[0] == 400
+    deck = ["knight", "archers", "giant", "minions", "arrows", "fireball", "musketeer", "hog_rider"]
+    assert request(server, "/api/deck", {"deck": deck}, cookie=cookie)[0] == 200
+    assert cards()[1]["hog_rider"]["owned"] and cards()[1]["knight"]["owned"]
+    assert request(server, "/api/deck", {"deck": deck[:7] + ["barbarian_king"]}, cookie=cookie)[0] == 400
