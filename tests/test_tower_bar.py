@@ -166,18 +166,18 @@ def test_missing_frame_breaks_confirmation_streaks(tracker):
 
 
 def test_princess_holds_then_falls_and_requires_five_reads_to_revive(tracker):
-    frames = list(_track(tracker, [(0, 50), (1.49, None), (1.50, None), (2, None),
-                                   (3, 38), (4, 38), (5, None), (6, 38), (7, 38),
+    frames = list(_track(tracker, [(0, 50), (1.49, None), (2.99, None), (3, None),
+                                   (3.1, 38), (4, 38), (5, None), (6, 38), (7, 38),
                                    (8, 38), (9, 38), (10, 38), (10.5, None)]))
     saved, recovered = frames[0][1], frames[-2][1]
-    assert [value for value, _ in frames] == [saved] * 2 + [0.0] * 9 + [recovered] * 2
+    assert [value for value, _ in frames] == [saved] * 3 + [0.0] * 8 + [recovered] * 2
 
 
 def test_valid_read_restarts_princess_absence_timer(tracker):
-    frames = list(_track(tracker, [(0, 40), (1.4, None), (1.45, 39), (2.9, None),
-                                   (2.95, None)]))
+    frames = list(_track(tracker, [(0, 40), (2.9, None), (2.95, 39), (4, None),
+                                   (5.9, None), (5.95, None)]))
     before, after = frames[0][1], frames[2][1]
-    assert [value for value, _ in frames] == [before, before, after, after, 0.0]
+    assert [value for value, _ in frames] == [before, before, after, after, after, 0.0]
 
 
 @pytest.mark.parametrize("name", ["ally_king", "enemy_king"])
@@ -188,8 +188,8 @@ def test_king_retains_last_value_indefinitely(tracker, name):
 
 
 def test_time_reversal_and_explicit_reset_clear_state(tracker):
-    frames = list(_track(tracker, [(10, 60), (11.5, None), (1, None), (1, 30)]))
-    assert [value for value, _ in frames] == [frames[0][1], 0.0, None, frames[-1][1]]
+    frames = list(_track(tracker, [(10, 60), (11, None), (12, None), (13, None), (1, None), (1, 30)]))
+    assert [value for value, _ in frames] == [frames[0][1]] * 3 + [0.0, None, frames[-1][1]]
     tracker.reset()
     assert tracker.update(2, _blank()) == dict.fromkeys(_BARS)
 
@@ -201,7 +201,8 @@ def test_towers_are_tracked_independently(tracker):
     assert tracker.update(0, image)["ally_left"] == 1.0
     image = _blank()
     _bar(image, "enemy_right", 38)
-    values = tracker.update(1.5, image)
+    for elapsed in (1, 2, 3):
+        values = tracker.update(elapsed, image)
     assert values == dict.fromkeys(_BARS) | {"ally_left": 0.0, "enemy_right": 41 / 80}
 
 
@@ -220,3 +221,21 @@ def test_pale_pink_hit_frame_counts_as_fill(reader):
     x0, _, y0, y1 = _BARS["enemy_left"]
     image[y0:y1, x0:x0 + 17] = (250, 180, 205)
     assert reader(image, "enemy_left") == pytest.approx(20 / 80)
+
+
+def test_orange_placement_tint_on_bare_ground_is_not_a_bar(reader):
+    # Match 14: a fallen tower "revived" to full health whenever a card was held.
+    image = _blank()
+    image[:, :] = (220, 122, 73)
+    assert reader(image, "enemy_left") is None
+
+
+def test_card_label_over_a_healthy_tower_does_not_fell_it(tracker):
+    # Match 17: "Giant, level 3" covered the bar for almost two seconds.
+    samples = [(0, 32), *((t / 10, None) for t in range(1, 20)), (2.0, 26)]
+    assert all(value > 0 for value, _ in _track(tracker, samples))
+
+
+def test_nearly_dead_tower_falls_sooner_but_not_on_one_slow_frame(tracker):
+    frames = list(_track(tracker, [(0, 5), (2, None), (2.1, None), (2.2, None)]))
+    assert [value for value, _ in frames] == [frames[0][1]] * 3 + [0.0]
