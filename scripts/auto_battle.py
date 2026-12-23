@@ -1,13 +1,15 @@
 """自動連打：進場、打完、收結算、再開下一場。
 
 出牌仍由 run_live.py 負責，一場一個子程序；這支只負責對戰外的畫面。
-看不懂的畫面不會亂點，存圖後停下。F12 或把滑鼠移到左上角會停。
+看不懂的畫面不會亂點：存圖後重開遊戲再試，連續三次救不回來才停。
+F12 或把滑鼠移到左上角會停。
 """
 
 from __future__ import annotations
 
 import argparse
 import json
+import shutil
 import signal
 import subprocess
 import sys
@@ -20,7 +22,9 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
 sys.path.insert(0, str(ROOT / "scripts"))
 
+from cr_agent.loop.game_recovery import GameControl, RecoveryError  # noqa: E402
 from cr_agent.loop.match_nav import TAPS, Navigator, PageReader  # noqa: E402
+from cr_agent.mumu_ipc import MumuError  # noqa: E402
 
 # 強制結束用顯示卡的程序，曾讓同時在跑的訓練驗收一起當掉。
 # 所以子程序收到 Ctrl+Break 時走 KeyboardInterrupt，由 run_live 自己收尾。
@@ -32,13 +36,11 @@ CHILD_BOOT = (
 )
 
 
-def child_command(play_command: list[str], run_dir: Path, *, record: bool = False) -> list[str]:
+def child_command(play_command: list[str], run_dir: Path) -> list[str]:
     """把 start.py 組好的實戰命令改成只打一場，紀錄寫進 run_dir。"""
     args = list(play_command[play_command.index("scripts/run_live.py"):])
     args[args.index("--metrics-log") + 1] = str(run_dir / "metrics.jsonl")
     args += ["--max-matches", "1", "--decision-trace", str(run_dir / "decision.jsonl")]
-    if record:
-        args += ["--overlay-dir", str(run_dir / "overlay")]
     return [sys.executable, "-u", "-c", CHILD_BOOT, *args]
 
 
@@ -62,11 +64,24 @@ def summarize(outcomes: list[str | None]) -> str:
     return f"{len(outcomes)} 場：{wins} 勝 {losses} 敗" + (f" {other} 場平手或未讀到" if other else "") + rate
 
 
+MAX_FAILURES = 3
+MIN_FREE_GB = 20
+
+
+class StopRun(Exception):
+    """不該自動重試的停止原因。"""
+
+
+class Stuck(Exception):
+    """這一場沒打成，重開遊戲可能救得回來。"""
+
+
 class LiveChild:
     """一場 run_live。印出第一行 fps 狀態才算就緒。"""
 
     def __init__(self, command: list[str], log_path: Path) -> None:
         self.ready = threading.Event()
+        self.stopped_by_user = False
         self.process = subprocess.Popen(
             command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
             text=True, encoding="utf-8", errors="replace",
@@ -81,6 +96,8 @@ class LiveChild:
             for line in self.process.stdout:
                 self._log.write(line)
                 self._log.flush()
+                if line.startswith("緊急停止"):
+                    self.stopped_by_user = True
                 if line.startswith("fps=") and "capture_failed" not in line:
                     self.ready.set()
 
@@ -102,13 +119,18 @@ class LiveChild:
 class AutoBattle:
     def __init__(self, *, reader, navigator, grab, tap, screen_state, start_child, out: Path,
                  matches: int, deadline: float, match_timeout_s: float = 900.0,
-                 clock=time.monotonic, sleep=time.sleep, emergency=lambda: False, save=None) -> None:
+                 clock=time.monotonic, sleep=time.sleep, emergency=lambda: False, save=None,
+                 recover=None, record=None) -> None:
         self.reader, self.navigator = reader, navigator
         self.grab, self.tap, self.screen_state = grab, tap, screen_state
         self.start_child, self.out = start_child, Path(out)
         self.matches, self.deadline, self.match_timeout_s = matches, deadline, match_timeout_s
         self.clock, self.sleep, self.emergency = clock, sleep, emergency
         self.save = save or (lambda image, name: None)
+        self.recover = recover
+        self.record = record or (lambda image, run_dir, seconds: None)
+        self.attempts = 0
+        self.recoveries = 0
         self.outcomes: list[str | None] = []
         self._last_page = ""
 
@@ -122,61 +144,78 @@ class AutoBattle:
         return page
 
     def run(self) -> str:
-        reason = "已打完指定場數"
+        failures = 0
         while len(self.outcomes) < self.matches:
             if self.clock() >= self.deadline:
-                reason = "到了指定時間"
-                break
-            stopped = self.play_one()
-            if stopped:
-                reason = stopped
-                break
-        else:
-            self.collect_result()
-        return reason
+                self.collect_result()
+                return "到了指定時間"
+            try:
+                self.play_one()
+                failures = 0
+            except StopRun as exc:
+                return str(exc)
+            except (Stuck, MumuError) as exc:
+                failures += 1
+                print(f"沒打成（{failures}/{MAX_FAILURES}）：{exc}", flush=True)
+                if self.recover is None or failures >= MAX_FAILURES:
+                    return str(exc)
+                try:
+                    self.recover()
+                except RecoveryError as error:
+                    return f"{exc}；重開遊戲也失敗：{error}"
+                self.recoveries += 1
+                self.navigator.reset()
+        self.collect_result()
+        return "已打完指定場數"
 
-    def play_one(self) -> str | None:
+    def play_one(self) -> None:
         index = len(self.outcomes) + 1
-        run_dir = self.out / f"match{index:03d}"
+        self.attempts += 1
+        run_dir = self.out / f"match{self.attempts:03d}"
         run_dir.mkdir(parents=True, exist_ok=True)
         child = self.start_child(run_dir)
         started = self.clock()
         fought = False
+        clean = False
         try:
             while child.running():
                 if self.emergency():
-                    return "使用者按了緊急停止"
+                    raise StopRun("使用者按了緊急停止")
                 now = self.clock()
                 if now - started > self.match_timeout_s:
-                    return f"這一場超過 {self.match_timeout_s / 60:.0f} 分鐘沒有結束"
+                    raise Stuck(f"這一場超過 {self.match_timeout_s / 60:.0f} 分鐘沒有結束")
                 image = self.grab()
                 page = self.read_page(image)
                 fought = fought or page == "battle"
+                if fought:
+                    self.record(image, run_dir, now - started)
                 # 打過以後，結算頁要留給 run_live 讀勝負，等它結束才收。
                 if not fought:
                     if page == "lobby" and not self.reader.is_expected_account(image):
-                        return "目前登入的帳號不是設定的小號"
+                        raise StopRun("目前登入的帳號不是設定的小號")
                     name = self.navigator.step(page, now, ready=child.ready.is_set())
                     if self.navigator.stop_reason:
-                        return self.navigator.stop_reason
+                        raise Stuck(self.navigator.stop_reason)
                     if name:
                         self.tap(name)
                 self.sleep(0.5)
         finally:
             clean = child.stop()
             if not clean:
-                print("出牌程式沒有在時限內結束，沒有強制關閉。", flush=True)
+                # 兩個出牌程式不能同時在跑，也不能強制關掉用顯示卡的程序。
+                raise StopRun("出牌程式沒有在時限內結束，請手動確認")
+        if child.stopped_by_user:
+            raise StopRun("使用者按了緊急停止")
         row = read_match(run_dir)
         if row is None:
-            return "出牌程式結束了，但沒有打完一場（看該場的 console.log）"
+            raise Stuck(f"出牌程式結束了，但沒有打完一場（看 {run_dir / 'console.log'}）")
         self.outcomes.append(row.get("outcome"))
-        record = {"match": index, "ended_at": datetime.now().isoformat(timespec="seconds"),
+        record = {"match": index, "folder": run_dir.name, "ended_at": datetime.now().isoformat(timespec="seconds"),
                   "mode": self.navigator.mode, "outcome": row.get("outcome"),
                   "plays": row.get("plays"), "legal_plays": row.get("legal_plays")}
         with (self.out / "matches.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
         print(summarize(self.outcomes), flush=True)
-        return None
 
     def collect_result(self, timeout_s: float = 30.0) -> None:
         """最後一場打完，把結算頁收掉，停在大廳。"""
@@ -199,7 +238,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="battle 是配對真人的一般對戰，camp 是訓練營。")
     parser.add_argument("--matches", type=int, default=1, help="打幾場，預設 1。")
     parser.add_argument("--hours", type=float, default=2.0, help="最多跑幾小時，時間到就不再開新局。")
-    parser.add_argument("--record", action="store_true", help="另存對戰畫面，供檢查辨識用。")
+    parser.add_argument("--no-frames", action="store_true", help="不存對戰畫面（預設每秒存一張）。")
+    parser.add_argument("--no-recover", action="store_true", help="卡住時直接停，不重開遊戲。")
     parser.add_argument("--out", type=Path, default=None)
     return parser
 
@@ -213,7 +253,7 @@ def main(argv=None) -> int:
     import cv2
     import start
     from cr_agent.exec.input_driver import emergency_stop_requested
-    from cr_agent.mumu_ipc import MumuError, load_mumu
+    from cr_agent.mumu_ipc import MANAGER, load_mumu
     from cr_agent.perception.capture import MumuCaptureSource
     from cr_agent.perception.hud_reader import detect_screen_state
 
@@ -222,16 +262,40 @@ def main(argv=None) -> int:
     pages = out / "pages"
     pages.mkdir(parents=True, exist_ok=True)
 
-    def save(image, name):
-        ok, data = cv2.imencode(".jpg", cv2.cvtColor(image, cv2.COLOR_RGB2BGR))
+    def write_jpg(image, path):
+        ok, data = cv2.imencode(".jpg", cv2.cvtColor(image, cv2.COLOR_RGB2BGR),
+                                [cv2.IMWRITE_JPEG_QUALITY, 88])
         if ok:
-            (pages / f"{name}.jpg").write_bytes(data.tobytes())
+            path.write_bytes(data.tobytes())
+
+    def save(image, name):
+        write_jpg(image, pages / f"{name}.jpg")
+
+    last_frame = {"second": -1}
+
+    # 由這支程式存圖，不佔出牌程式的時間。
+    def record(image, run_dir, seconds):
+        second = int(seconds)
+        if second == last_frame["second"]:
+            return
+        last_frame["second"] = second
+        if shutil.disk_usage(out).free < MIN_FREE_GB * 2**30:
+            return
+        folder = run_dir / "frames"
+        folder.mkdir(exist_ok=True)
+        write_jpg(image, folder / f"{datetime.now():%H%M%S}.jpg")
 
     mumu = None
     try:
         mumu = load_mumu(None, start.WINDOW_TITLE)
         source = MumuCaptureSource(mumu)
         source.open()
+        control = GameControl(Path(mumu.root) / MANAGER, mumu.index)
+
+        def recover():
+            print("重開遊戲。", flush=True)
+            mumu.close()
+            control.restart_game()
 
         def tap(name):
             print(f"點 {name}", flush=True)
@@ -240,7 +304,7 @@ def main(argv=None) -> int:
             mumu.touch_up()
 
         def start_child(run_dir):
-            command = child_command(start.play_command("live"), run_dir, record=args.record)
+            command = child_command(start.play_command("live"), run_dir)
             return LiveChild(command, run_dir / "console.log")
 
         runner = AutoBattle(
@@ -249,9 +313,12 @@ def main(argv=None) -> int:
             start_child=start_child, out=out, matches=args.matches,
             deadline=time.monotonic() + args.hours * 3600,
             emergency=emergency_stop_requested, save=save,
+            recover=None if args.no_recover else recover,
+            record=None if args.no_frames else record,
         )
         reason = runner.run()
-        print(f"停止：{reason}。{summarize(runner.outcomes)}\n紀錄：{out}", flush=True)
+        print(f"停止：{reason}。{summarize(runner.outcomes)}，重開遊戲 {runner.recoveries} 次"
+              f"\n紀錄：{out}", flush=True)
         return 0 if len(runner.outcomes) >= args.matches else 1
     except MumuError as exc:
         print(f"MuMu 無法使用：{exc}", file=sys.stderr, flush=True)

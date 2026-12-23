@@ -1,6 +1,7 @@
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
@@ -9,6 +10,7 @@ ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "scripts"))
 
 import auto_battle  # noqa: E402
+from cr_agent.loop.game_recovery import PACKAGE, GameControl, RecoveryError  # noqa: E402
 from cr_agent.loop.match_nav import (  # noqa: E402
     ACCOUNT_PATCH, PAGE_PATCHES, TAPS, Navigator, PageReader,
 )
@@ -107,6 +109,7 @@ class _World:
 
         class Child:
             alive = True
+            stopped_by_user = False
 
             class ready:
                 is_set = staticmethod(lambda: True)
@@ -152,6 +155,89 @@ def test_wrong_account_stops_before_any_tap(tmp_path):
     runner = _runner(world, tmp_path, 1)
     assert "帳號" in runner.run()
     assert world.taps == [] and not world.child.running()
+
+
+def test_restarts_the_game_when_stuck_and_keeps_going(tmp_path):
+    world = _World(["victory"])
+    world.page_name = "popup"
+    runner = _runner(world, tmp_path, 1)
+
+    def recover():
+        world.page_name = "lobby"
+
+    runner.recover = recover
+    assert runner.run() == "已打完指定場數"
+    assert runner.outcomes == ["victory"] and runner.recoveries == 1
+    assert world.taps == ["battle_button", "result_ok"]
+
+
+def test_gives_up_after_three_failures_in_a_row(tmp_path):
+    world = _World([])
+    world.page_name = "popup"
+    runner = _runner(world, tmp_path, 1)
+    calls = []
+    runner.recover = lambda: calls.append(1)
+    assert "popup" in runner.run()
+    assert len(calls) == auto_battle.MAX_FAILURES - 1
+    assert world.taps == []
+
+
+def test_never_starts_a_second_player_program(tmp_path):
+    world = _World([])
+    world.page_name = "popup"
+    runner = _runner(world, tmp_path, 1)
+    runner.recover = lambda: pytest.fail("前一個出牌程式還在跑")
+    start_child = runner.start_child
+
+    def stubborn(run_dir):
+        child = start_child(run_dir)
+        child.stop = lambda: False
+        return child
+
+    runner.start_child = stubborn
+    assert "手動確認" in runner.run()
+
+
+def test_user_stop_is_not_retried(tmp_path):
+    world = _World([])
+    runner = _runner(world, tmp_path, 1)
+    runner.recover = lambda: pytest.fail("使用者要停")
+    runner.emergency = lambda: True
+    assert "緊急停止" in runner.run()
+
+
+def _control(replies):
+    calls = []
+
+    def run(command, **_):
+        calls.append(command[1:])
+        reply = replies(command[1:])
+        return SimpleNamespace(stdout=json.dumps(reply).encode())
+
+    clock = iter(range(0, 10_000, 5))
+    return GameControl(Path("m.exe"), 1, run=run, clock=lambda: next(clock), sleep=lambda s: None), calls
+
+
+def test_recovery_starts_the_emulator_only_when_it_is_down():
+    state = {"up": False}
+
+    def replies(args):
+        if args[-1] == "launch":
+            state["up"] = True
+        return {"is_android_started": state["up"], "active": PACKAGE}
+
+    control, calls = _control(replies)
+    control.restart_game()
+    assert ["control", "-v", "1", "launch"] in calls
+    control.restart_game()
+    assert calls.count(["control", "-v", "1", "launch"]) == 1
+    assert all("1" in call for call in calls)  # 不碰其他模擬器
+
+
+def test_recovery_reports_when_the_game_never_opens():
+    control, _ = _control(lambda args: {"is_android_started": True, "active": "app.lawnchair"})
+    with pytest.raises(RecoveryError, match="遊戲開啟"):
+        control.restart_game()
 
 
 def test_child_command_keeps_model_choice_and_limits_to_one_match(tmp_path):

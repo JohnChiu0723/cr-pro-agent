@@ -98,6 +98,10 @@ class Navigator:
         if self.mode not in ("battle", "camp"):
             raise ValueError(f"未知模式：{self.mode}")
 
+    def reset(self) -> None:
+        self._page, self._seen, self._tapped_at, self._taps = "", 0, None, 0
+        self.stop_reason = None
+
     def target(self, page: str, *, ready: bool) -> str | None:
         """ready 表示出牌程式已就緒；還沒就緒只收掉結算頁，不開新局。"""
         if page == "result":
