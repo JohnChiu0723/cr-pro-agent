@@ -198,10 +198,13 @@ def _play(args, opponent, games, results, stop, stack):
     todo, mask_stats = iter(games), MaskStats()
     sampler = LevelSampler(duel.TABLES) if args.conditions.live_levels else None
     shared = theirs is ours
+    decisions, began = 0, perf_counter()
 
     def infer(wrapper, rows, *, versions=None, styles=None):
+        nonlocal decisions
         if not rows:
             return
+        decisions += len(rows)
         if isinstance(wrapper.net.play_adapter, VersionRouter):
             wrapper.net.play_adapter.route(versions)
         step = _infer(wrapper.net, wrapper.device, rows, bf16=True)
@@ -278,6 +281,7 @@ def _play(args, opponent, games, results, stop, stack):
             match.done, valid = _terminal(view, 0, info)
             if match.done:
                 finish(match, info, valid)
+    return decisions / (perf_counter() - began)
 
 
 def _worker(args, opponent, games, seed, results, stop):
@@ -288,7 +292,7 @@ def _worker(args, opponent, games, seed, results, stop):
         torch.set_num_threads(1)
         torch.manual_seed(seed)
         with ExitStack() as stack, torch.inference_mode():
-            _play(args, opponent, games, results, stop, stack)
+            results.put(_play(args, opponent, games, results, stop, stack))
         results.put(None)
     except BaseException:
         results.put(traceback.format_exc())
@@ -321,7 +325,7 @@ def run(opponents, args, *, decide=None):
     rows = {opponent.name: [] for opponent in opponents}
     tasks = _tasks(opponents, args)
     waiting, running, active, failure, decision = list(enumerate(tasks)), [], 0, None, None
-    done, prefix, look = Counter(), 0, args.first_look
+    done, prefix, look, speed = Counter(), 0, args.first_look, 0.
     total = sum(len(games) for _, games in tasks)
 
     def launch():
@@ -349,6 +353,8 @@ def run(opponents, args, *, decide=None):
             elif isinstance(item, str):
                 active -= 1
                 failure = failure or item
+            elif isinstance(item, float):
+                speed += item
             elif item and decision is None:
                 rows[item["opponent"]].append(item)
                 if decide is not None:
@@ -372,6 +378,8 @@ def run(opponents, args, *, decide=None):
                 print(f"[arena] {count}/{total} games, {count / (now - start) * 3600:.0f}/hour", flush=True)
         if failure:
             raise RuntimeError(failure)
+        if len(tasks) <= args.workers:  # All ran side by side, so their speeds add up.
+            print(f"[arena] {speed:.0f} model decisions/s after loading", flush=True)
         if decide is not None and decision is None:
             name = opponents[0].name
             rows[name] = [r for r in rows[name] if r["pair"] <= prefix]
