@@ -117,6 +117,8 @@ DECISION_HEADS = {
 def _parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--base", type=Path, default=DEFAULTS["base"])
+    parser.add_argument("--anchor", type=Path,
+                        help="policy the KL weight holds the learner to, if not --base (server mode only)")
     parser.add_argument("--trainable", choices=("all", "heads"), default=DEFAULTS["trainable"])
     parser.add_argument("--replay-chunk", type=int, default=DEFAULTS["replay_chunk"],
                         help="sequences per backward pass")
@@ -174,6 +176,7 @@ def _parser() -> argparse.ArgumentParser:
 def _build_settings(args: argparse.Namespace) -> dict:
     settings = {
         "base": str(args.base.resolve()),
+        "anchor": str(args.anchor.resolve()) if args.anchor else None,
         "trainable": args.trainable,
         "replay_chunk": args.replay_chunk,
         "adam_beta1": args.adam_beta1,
@@ -291,10 +294,15 @@ def _policy_server(net, settings: dict, bundle, device: torch.device) -> PolicyS
         model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True)["model_state_dict"])
         return model
 
-    reference = load_firstlight_model(settings["base"], bundle=bundle, device=device)
-    with torch.no_grad(), autocast(device, settings["bf16"]):
-        reference.refresh_rollout_static_memory()
-    return PolicyServer(net, reference, settings, device, autocast, load_snapshot)
+    def fixed(path):
+        model = load_firstlight_model(path, bundle=bundle, device=device)
+        with torch.no_grad(), autocast(device, settings["bf16"]):
+            model.refresh_rollout_static_memory()
+        return model
+
+    anchor = settings.get("anchor")
+    return PolicyServer(net, fixed(settings["base"]), settings, device, autocast, load_snapshot,
+                        anchor=fixed(anchor) if anchor else None)
 
 
 def _wait_ready(actors: list[_Actor], timeout: float) -> None:
@@ -1015,6 +1023,8 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not args.base.is_file():
         parser.error(f"--base must be a local file: {args.base}")
+    if args.anchor and (not args.anchor.is_file() or args.actor_device != "server"):
+        parser.error("--anchor must be a local file and needs --actor-device server")
     if args.replay_chunk < 1:
         parser.error("--replay-chunk must be positive")
     if not 0 <= args.adam_beta1 < 1:

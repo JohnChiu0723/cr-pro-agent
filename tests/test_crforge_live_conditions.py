@@ -192,7 +192,7 @@ def test_account_levels_and_opponent_cards():
     assert sample_opponent_deck(rng, ACCOUNT_DECK, (0, 0, 1)) != ACCOUNT_DECK
 
 
-@pytest.mark.parametrize("where", ["cpu", "server"])
+@pytest.mark.parametrize("where", ["cpu", "server", "anchor"])
 def test_ppo_collection_with_the_account_deck(local_engine, tmp_path, monkeypatch, where):
     """Every stream gets its quota, and the rewards of delayed plays add up to the change in potential."""
     import torch
@@ -203,11 +203,12 @@ def test_ppo_collection_with_the_account_deck(local_engine, tmp_path, monkeypatc
     if not base.is_file():
         pytest.skip("local Everlight model is missing")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    anchored, where = where == "anchor", "cpu" if where == "cpu" else "server"
     args = train_ppo._parser().parse_args(
         ["--base", str(base), "--out", str(tmp_path), "--actors", "2", "--envs", "2", "--actor-device", where,
          "--no-bf16", "--decisions-per-actor", "320", "--no-vision-noise", "--league", "0.4", "0.3", "0.3", "0",
          "--gamma", "1", "--account-deck", "--live-delay", "--live-levels", "1",
-         "--critic", "units" if where == "server" else "plain"])
+         "--critic", "units" if where == "server" else "plain", *(["--anchor", str(base)] if anchored else [])])
     settings = train_ppo._build_settings(args)
     bundle, device = train_ppo.load_catalog_bundle(), torch.device("cpu")
     net = train_ppo.load_firstlight_model(base, bundle=bundle, device=device)
@@ -219,6 +220,10 @@ def test_ppo_collection_with_the_account_deck(local_engine, tmp_path, monkeypatc
         snapshot = tmp_path / "snapshot-1.pt"
         torch.save({"model_state_dict": torch.load(weights, weights_only=True)}, snapshot)
         server = train_ppo._policy_server(net, settings, bundle, device) if where == "server" else None
+        if anchored:  # Another opponent must not change what the learner is held to.
+            with torch.no_grad():
+                for weight in server.reference.parameters():
+                    weight.mul_(.9)
         if server:
             server.start_iteration(3, [str(snapshot)])
         for actor in actors:

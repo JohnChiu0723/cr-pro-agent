@@ -72,8 +72,9 @@ def ask(pipe, rows, *, envs, learners, fresh, want, reference) -> Reply:
 
 
 class PolicyServer:
-    def __init__(self, net, reference, settings, device, autocast, load_snapshot):
-        self.net, self.reference, self.device = net, reference, device
+    def __init__(self, net, reference, settings, device, autocast, load_snapshot, anchor=None):
+        """``reference`` plays the fixed opponent and, without an ``anchor``, is also what the learner is held to."""
+        self.net, self.reference, self.anchor, self.device = net, reference, anchor, device
         self.autocast = lambda: autocast(device, settings["bf16"])
         self.load_snapshot, self.snapshot, self.snapshot_path = load_snapshot, None, None
         self.envs = settings["envs"]
@@ -147,15 +148,18 @@ class PolicyServer:
         rows = rows_of(SNAPSHOT)
         if len(rows):
             record(rows, self._run(self.snapshot, obs.index_select(rows), slots[rows]))
-        # The fixed opponent and the reference are the same network: one mixed batch.
         rows = rows_of(EVERLIGHT)
         reference = requests[0][1].reference
+        if self.anchor is not None and len(rows):
+            record(rows, self._run(self.reference, obs.index_select(rows), slots[rows]))
+            rows = rows[:0]
+        # Without an anchor the fixed opponent and the reference are the same network: one mixed batch.
         if len(rows) or (reference and len(learners)):
             opponents = len(rows)
             joint = torch.cat((rows, learners)) if reference else rows
             where = torch.cat((slots[rows], refs[learners])) if reference else slots[rows]
             sample = torch.arange(len(joint), device=device) < opponents
-            step = self._run(self.reference, obs.index_select(joint), where, packed[joint, :3], sample)
+            step = self._run(self.anchor or self.reference, obs.index_select(joint), where, packed[joint, :3], sample)
             record(rows, step, opponents)
             if reference:
                 logits = torch.cat((step.gate, step.candidate, step.location), dim=1)[opponents:].float().cpu().numpy()
