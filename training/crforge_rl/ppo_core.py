@@ -266,11 +266,11 @@ def export_policy(net, target):
 
 
 def save_training(path, net, critic, policy_opt, critic_opt, iteration, settings, *, export=None,
-                  policy_step=0):
+                  policy_step=0, kl_coef=None):
     atomic_save({
         "version": 1, "model_state_dict": cpu_state(net), "critic": cpu_state(critic),
         "policy_optimizer": policy_opt.state_dict(), "critic_optimizer": critic_opt.state_dict(),
-        "iteration": iteration, "settings": settings, "policy_step": int(policy_step),
+        "iteration": iteration, "settings": settings, "policy_step": int(policy_step), "kl_coef": kl_coef,
         "torch_rng": torch.get_rng_state(),
     }, path)
     if export is not None:

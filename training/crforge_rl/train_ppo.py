@@ -72,6 +72,7 @@ DEFAULTS = {
     "kl_initial": 0.05,
     "kl_min": 0.0,
     "kl_anneal": 1000,
+    "kl_target": 0.0,
     "decisions_per_actor": 4000,
     "sequence_length": 32,
     "gamma": 0.999,
@@ -103,6 +104,7 @@ POST_KL_SEQUENCES = 32
 TRAINER_VRAM_FRACTION = 0.5  # actors need the rest; above it Windows silently spills to slow shared memory
 SERVER_VRAM_FRACTION = 0.7  # with --actor-device server the actors use none
 CRITIC_EPOCHS = 4
+KL_COEF_MAX = 10.0
 ADVANTAGE_CLIP = 5.0
 # Only parameters read by first_distribution after encoding and advance_core.
 DECISION_HEADS = {
@@ -141,6 +143,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--kl-initial", type=float, default=DEFAULTS["kl_initial"])
     parser.add_argument("--kl-min", type=float, default=DEFAULTS["kl_min"])
     parser.add_argument("--kl-anneal", type=int, default=DEFAULTS["kl_anneal"])
+    parser.add_argument("--kl-target", type=float, default=DEFAULTS["kl_target"],
+                        help="hold the divergence from --base near this value by adjusting the KL weight every "
+                             "iteration, from --kl-initial and never under --kl-min (0: follow the schedule)")
     parser.add_argument("--decisions-per-actor", type=int, default=DEFAULTS["decisions_per_actor"])
     parser.add_argument("--sequence-length", type=int, default=DEFAULTS["sequence_length"])
     parser.add_argument("--gamma", type=float, default=DEFAULTS["gamma"])
@@ -187,6 +192,7 @@ def _build_settings(args: argparse.Namespace) -> dict:
         "opponent_noise": args.opponent_noise,
         "kl_initial": args.kl_initial,
         "kl_min": args.kl_min,
+        "kl_target": args.kl_target,
         "kl_anneal": args.kl_anneal,
         "decisions_per_actor": args.decisions_per_actor,
         "sequence_length": args.sequence_length,
@@ -226,6 +232,16 @@ def kl_coef_at(iteration: int, settings: dict) -> float:
     # Absolute iteration so resumed runs continue the same annealing schedule.
     progress = min(1.0, max(0, iteration) / max(1, settings["kl_anneal"]))
     return settings["kl_initial"] + (settings["kl_min"] - settings["kl_initial"]) * progress
+
+
+def adapt_kl(coef: float, drift: float | None, settings: dict) -> float:
+    """The KL weight for the next iteration: up by half past 1.5 times the target, down by a third under half of it."""
+    if drift is not None:
+        if drift > 1.5 * settings["kl_target"]:
+            coef *= 1.5
+        elif drift < 0.5 * settings["kl_target"]:
+            coef /= 1.5
+    return min(max(coef, settings["kl_min"]), KL_COEF_MAX)
 
 
 def policy_lr_at(base_lr: float, step_index: int) -> float:
@@ -550,11 +566,13 @@ def _post_update_kl(net, segments: list[dict], settings: dict, device: torch.dev
 
 
 def _train_policy(net, policy_opt, segments: list[dict], settings: dict,
-                  device: torch.device, iteration: int, *, policy_step: int = 0) -> dict:
+                  device: torch.device, iteration: int, *, policy_step: int = 0,
+                  kl_coef: float | None = None) -> dict:
     groups = defaultdict(list)
     for seg in segments:
         groups[int(seg["action"].shape[0])].append(seg)
-    kl_coef = kl_coef_at(iteration, settings)
+    if kl_coef is None:
+        kl_coef = kl_coef_at(iteration, settings)
     rng = random.Random((settings["seed"] * 1_000_003 + iteration) % (2 ** 32))
     minibatches = []
     for length, segs in groups.items():
@@ -790,11 +808,14 @@ def run(settings: dict) -> int:
 
     start_iteration = settings["start_iteration"]
     policy_step = 0
+    kl_coef = settings["kl_initial"] if settings["kl_target"] > 0 else None
     if settings["resume"] and (out / "latest.pt").is_file():
         payload = load_training(out / "latest.pt", net, critic, policy_opt, critic_opt,
                                 expected_base=settings["base"], expected_trainable=settings["trainable"])
         start_iteration = payload["iteration"] + 1
         policy_step = int(payload.get("policy_step", 0))
+        if kl_coef is not None and payload.get("kl_coef") is not None:
+            kl_coef = payload["kl_coef"]
         for group in policy_opt.param_groups:
             group["eps"] = ADAM_EPS
             group["lr"] = policy_lr_at(settings["policy_lr"], policy_step)
@@ -870,8 +891,10 @@ def run(settings: dict) -> int:
             if record_policy:
                 started = time.monotonic()
                 policy = _train_policy(net, policy_opt, segments, settings, device, iteration,
-                                       policy_step=policy_step)
+                                       policy_step=policy_step, kl_coef=kl_coef)
                 policy_step = policy["policy_step"]
+                if kl_coef is not None:
+                    kl_coef = adapt_kl(kl_coef, policy["reference_kl"], settings)
                 if device.type == "cuda":
                     # The update's cached memory is idle during collection; actors need it.
                     torch.cuda.empty_cache()
@@ -884,7 +907,8 @@ def run(settings: dict) -> int:
 
             started = time.monotonic()
             save_training(out / "latest.pt", net, critic, policy_opt, critic_opt,
-                          iteration, settings, export=out / "policy.pt", policy_step=policy_step)
+                          iteration, settings, export=out / "policy.pt", policy_step=policy_step,
+                          kl_coef=kl_coef)
             stage["save"] = time.monotonic() - started
 
             started = time.monotonic()
@@ -971,7 +995,8 @@ def run(settings: dict) -> int:
         print("[train] interrupted; saving checkpoint before exit", file=sys.stderr, flush=True)
         try:
             save_training(out / "latest.pt", net, critic, policy_opt, critic_opt,
-                          iteration, settings, export=out / "policy.pt", policy_step=policy_step)
+                          iteration, settings, export=out / "policy.pt", policy_step=policy_step,
+                          kl_coef=kl_coef)
         except Exception as exc:  # noqa: BLE001
             print(f"[train] checkpoint on interrupt failed: {exc}", file=sys.stderr, flush=True)
     finally:

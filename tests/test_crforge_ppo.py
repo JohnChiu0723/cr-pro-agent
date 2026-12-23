@@ -324,6 +324,24 @@ def test_defaults_schedules_and_checkpoint_policy_step(tmp_path):
     assert policy_lr_at(base, 200) == pytest.approx(base)
 
 
+def test_reference_weight_follows_the_drift(tmp_path):
+    from training.crforge_rl.ppo_core import Critic, load_training, save_training
+    from training.crforge_rl.train_ppo import KL_COEF_MAX, adapt_kl
+
+    settings = {"kl_target": .02, "kl_min": .02}
+    assert adapt_kl(.05, .05, settings) == pytest.approx(.075)
+    assert adapt_kl(.05, .02, settings) == pytest.approx(.05)
+    assert adapt_kl(.05, .005, settings) == pytest.approx(.05 / 1.5)
+    assert adapt_kl(.05, None, settings) == pytest.approx(.05)
+    assert adapt_kl(.02, 0., settings) == pytest.approx(.02)
+    assert adapt_kl(9., 1., settings) == KL_COEF_MAX
+
+    net, critic = torch.nn.Linear(2, 1), Critic()
+    opts = [torch.optim.Adam(m.parameters()) for m in (net, critic)]
+    save_training(tmp_path / "latest.pt", net, critic, *opts, 3, {}, kl_coef=.075)
+    assert load_training(tmp_path / "latest.pt", net, critic, *opts)["kl_coef"] == pytest.approx(.075)
+
+
 def test_advantage_normalization_clips_only_valid_stats():
     from training.crforge_rl.ppo_core import Critic
     from training.crforge_rl.train_ppo import _compute_values_gae
