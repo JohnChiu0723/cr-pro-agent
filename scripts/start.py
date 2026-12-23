@@ -24,6 +24,8 @@ for _stream in (sys.stdout, sys.stderr):
 
 WINDOW_TITLE = "Android Device"
 DETECTOR_REL = Path("runs") / "detector_real" / "detector_v2.pt"
+# 只用來認上面那份沒學過的新卡，見 SupplementedDetector。
+EXTRA_DETECTOR_REL = Path("runs") / "detector_real" / "detector_v3_new_units.pt"
 DEFAULT_POLICY_WEIGHTS = "models/firstlight/everlight.pt"
 TRAIN_OUT = Path("runs") / "crforge" / "lookahead_v1"
 TRAIN_BASE = "runs/crforge/base/everlight_sharp.pt"
@@ -215,6 +217,8 @@ def build_run_live_command(
         command += ["--driver", "mumu"]
     if (root_path / DETECTOR_REL).is_file():
         command += ["--detector", DETECTOR_REL.as_posix()]
+        if (root_path / EXTRA_DETECTOR_REL).is_file():
+            command += ["--extra-detector", EXTRA_DETECTOR_REL.as_posix()]
     command += [
         "--firstlight-weights",
         policy_weights_arg(config),

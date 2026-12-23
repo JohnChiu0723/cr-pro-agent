@@ -463,7 +463,7 @@ def test_ownership_marks_and_new_cards_in_state(root, serve):
     folder = root / "runs/ui/cards"
     folder.mkdir(parents=True)
     (folder / "catalog.json").write_text(json.dumps({"checked": 1, "found": [], "cards": [
-        {"id": "barbarian_king", "name": "Barbarian King", "cost": 7, "type": "troop"},
+        {"id": "future_card", "name": "Future Card", "cost": 7, "type": "troop"},
         {"id": "../bad", "name": "x", "cost": 1, "type": "troop"}]}), encoding="utf-8")
     app, server = serve()
     cookie = auth(app, server)
@@ -474,18 +474,18 @@ def test_ownership_marks_and_new_cards_in_state(root, serve):
 
     state, table = cards()
     assert {k for k, c in table.items() if c["owned"]} == {p.stem for p in (ui.CODE_ROOT / "assets/live_cards").glob("*.png")}
-    assert table["barbarian_king"] == dict(id="barbarian_king", name="Barbarian King", cost=7, type="troop",
-                                           known=False, zh="野蠻人之王", image=False, owned=False,
+    assert table["future_card"] == dict(id="future_card", name="Future Card", cost=7, type="troop",
+                                           known=False, zh=None, image=False, owned=False,
                                            removed=False)
     assert "../bad" not in table and table["knight"]["known"]
-    assert request(server, "/api/owned", {"card": "barbarian_king", "owned": True}, cookie=cookie)[0] == 200
+    assert request(server, "/api/owned", {"card": "future_card", "owned": True}, cookie=cookie)[0] == 200
     assert request(server, "/api/owned", {"card": "knight", "owned": False}, cookie=cookie)[0] == 200
     after, table = cards()
-    assert table["barbarian_king"]["owned"] and not table["knight"]["owned"]
+    assert table["future_card"]["owned"] and not table["knight"]["owned"]
     assert after["cards_revision"] != state["cards_revision"]
     for body in ({"card": "nope", "owned": True}, {"card": "knight", "owned": 1}, {"card": ["knight"], "owned": True}):
         assert request(server, "/api/owned", body, cookie=cookie)[0] == 400
     deck = ["knight", "archers", "giant", "minions", "arrows", "fireball", "musketeer", "hog_rider"]
     assert request(server, "/api/deck", {"deck": deck}, cookie=cookie)[0] == 200
     assert cards()[1]["hog_rider"]["owned"] and cards()[1]["knight"]["owned"]
-    assert request(server, "/api/deck", {"deck": deck[:7] + ["barbarian_king"]}, cookie=cookie)[0] == 400
+    assert request(server, "/api/deck", {"deck": deck[:7] + ["future_card"]}, cookie=cookie)[0] == 400
