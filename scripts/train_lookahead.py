@@ -37,6 +37,9 @@ PAUSE_FILE = "pause"  # Create this file in --out to stop cleanly before the nex
 COLLECT_GRACE = 20  # Collector's timed stop plus watchdog polling/exit overhead.
 MIN_COLLECTION = 60
 MATCH_GRACE = 180  # Arena workers leaving by themselves after its time is up.
+# Evaluation plays its games in blocks and waits for each block's last game, so
+# play a whole shard at once: no stragglers in between, and larger GPU batches.
+EVAL_ENVS = 128
 ACCEPT_WIN_RATE = .52  # About one standard error above even at 400 games.
 
 
@@ -282,7 +285,7 @@ class Supervisor:
                                 "--weights", candidate, "--baseline", baseline, "--out", path,
                                 "--opponent", "random", "--pairs", pairs, "--seed", shard_seed,
                                 "--temperature", 1, "--condition", "clean",
-                                "--workers", 1, "--envs", args.envs, *conditions, cancel=cancel)
+                                "--workers", 1, "--envs", min(2 * pairs, EVAL_ENVS), *conditions, cancel=cancel)
 
         with ThreadPoolExecutor(EVAL_SHARDS) as pool:
             try:
