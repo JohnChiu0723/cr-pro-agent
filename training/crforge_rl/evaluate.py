@@ -14,6 +14,7 @@ from time import perf_counter
 
 from . import duel
 from .decks import EVAL_DECKS, USER_DECK, sample_deck
+from .live_conditions import Conditions, LevelSampler, busy
 from .vision_noise import NoiseConfig, VisionNoise
 
 
@@ -49,11 +50,12 @@ class _ActorView:
     reproduces from ``--seed`` regardless of worker count or batch composition.
     """
 
-    def __init__(self, policy, specs, side: int, noise: NoiseConfig | None):
+    def __init__(self, policy, specs, side: int, noise: NoiseConfig | None, busy=lambda key: False):
         self._policy = policy
         self._specs = specs
         self._side = side
         self._config = noise
+        self._busy = busy
         self._noise = {}
 
     def reset(self, key: int) -> None:
@@ -64,19 +66,28 @@ class _ActorView:
             self._noise[key] = VisionNoise(seed ^ (1 << 129), self._config)
 
     def act(self, requests, *, ticks):
+        """Seats still playing their last card do not look at the board; they wait."""
+        waits = {key: 0 for key in requests if self._busy(key)}
+        requests = {key: request for key, request in requests.items() if key not in waits}
         if self._noise:
             requests = {key: (self._noise[key](state), mask) for key, (state, mask) in requests.items()}
-        return self._policy.act(requests, ticks=ticks)
+        return self._policy.act(requests, ticks=ticks) | waits
 
 
 class _DuelVector:
-    """Add per-game decks and full-elixir opportunity counts to the duel vector."""
+    """Add per-game decks, live conditions and full-elixir opportunity counts to the duel vector.
 
-    def __init__(self, vector, specs, seat_decks):
+    A pair's two games share the seed, so they share the seats' levels and delays.
+    """
+
+    def __init__(self, vector, specs, seat_decks, conditions=Conditions(), sampler=None):
         self._vector = vector
         self._specs = specs
         # One (seat-0 rows, seat-1 rows) pair per environment/spec.
         self._seat_decks = seat_decks
+        self.levels = [conditions.levels(sampler, spec.seed, *decks)
+                       for spec, decks in zip(specs, seat_decks, strict=True)]
+        self._reactions = [conditions.reactions(spec.seed) for spec in specs]
         self._live = set()
         # [full decisions, waits at full, full decisions with a legal card play]
         self.full = [[[0, 0, 0] for _ in range(2)] for _ in specs]
@@ -87,19 +98,28 @@ class _DuelVector:
     def reset(self, seeds, _deck0, _deck1):
         decks = ([pair[0] for pair in self._seat_decks],
                  [pair[1] for pair in self._seat_decks])
-        self._vector.reset(seeds, *decks)
+        setups = {}
+        if any(self.levels):
+            setups = {f"setup{seat}": [pair and pair[seat].setup() for pair in self.levels] for seat in range(2)}
+        self._vector.reset(seeds, *decks, **setups)
         self._live = {env for env in range(len(seeds)) if not self.dones[env]}
+
+    def busy(self, key):
+        return busy(self._reactions[key // 2], key % 2)
 
     def step(self):
         s = self.schema
         maximum = self.max_elixir * s.scales["elixir_scale"]
         for env in self._live:
+            hands = self._reactions[env]
             for seat in range(2):
-                if s.field(self.observations[env, seat], "elixir") >= maximum:
+                if not busy(hands, seat) and s.field(self.observations[env, seat], "elixir") >= maximum:
                     stats = self.full[env][seat]
                     stats[0] += 1
                     stats[1] += int(self.actions[env, seat] == s.wait)
                     stats[2] += int(self.masks[env, seat, 1:s.first_ability].any())
+                if hands is not None:
+                    self.actions[env, seat] = hands[seat](int(self.actions[env, seat]), self.masks[env, seat])
         self._vector.step()
         self._live = {env for env in self._live if not self.dones[env]}
 
@@ -121,6 +141,7 @@ class _Options:
     envs: int
     noise_opponent: bool
     needs_baseline: bool
+    conditions: Conditions = Conditions()
 
 
 _POLICIES = None
@@ -251,6 +272,8 @@ def _run_cell(options: _Options, cell: _Cell) -> dict:
         if cell.opponent == "heldout" else [USER_DECK] * options.pairs
     )
 
+    sampler = LevelSampler(duel.TABLES) if options.conditions.live_levels else None
+
     rows = []
     timings = {"sim": 0.0, "encode": 0.0}
     start = perf_counter()
@@ -271,8 +294,9 @@ def _run_cell(options: _Options, cell: _Cell) -> dict:
                     for spec in batch
                 ]
                 batch_rows = [(deck_cache(pair[0]), deck_cache(pair[1])) for pair in batch_decks]
-                measured = _DuelVector(vector, batch, batch_rows)
-                policies = (_ActorView(a, batch, 0, noise_a), _ActorView(b, batch, 1, noise_b) if b else None)
+                measured = _DuelVector(vector, batch, batch_rows, options.conditions, sampler)
+                policies = (_ActorView(a, batch, 0, noise_a, measured.busy),
+                            _ActorView(b, batch, 1, noise_b, measured.busy) if b else None)
                 played = duel._play_batch(
                     measured, policies, bot, names, batch, (own, own), timings, len(specs), start,
                 )
@@ -286,6 +310,8 @@ def _run_cell(options: _Options, cell: _Cell) -> dict:
                     row["opponent_deck"] = tuple(opponent_deck)
                     row["decks"] = {"a": tuple(learner_deck), "b": tuple(opponent_deck)}
                     row["seat_decks"] = {"0": tuple(seat0), "1": tuple(seat1)}
+                    if measured.levels[env]:
+                        row["seat_levels"] = {str(i): side.plain for i, side in enumerate(measured.levels[env])}
                     for side, physical in (("a", seat), ("b", 1 - seat)):
                         full, waits, eligible = measured.full[env][physical]
                         row[side].update(
@@ -349,7 +375,9 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--temperature", choices=(0.0, 1.0), type=float, action="append", help="restrict temperatures")
     parser.add_argument("--condition", choices=("clean", "noisy"), action="append", help="restrict noise conditions")
     parser.add_argument("--noise-opponent", action="store_true", help="also perturb the baseline's view in noisy cells")
+    Conditions.add_arguments(parser)
     args = parser.parse_args(argv)
+    conditions = Conditions.from_args(parser, args)
     if min(args.pairs, args.envs, args.workers) < 1:
         parser.error("--pairs, --envs, and --workers must be positive")
     if not 0 <= args.seed < EVAL_SEED_STOP - EVAL_SEED_START or args.pairs > EVAL_SEED_STOP - EVAL_SEED_START:
@@ -380,7 +408,7 @@ def main(argv: list[str] | None = None) -> int:
     workers = min(args.workers, len(cells))
     options = _Options(
         args.weights.resolve(), baseline, args.device,
-        args.pairs, args.seed, args.envs, args.noise_opponent, needs_baseline,
+        args.pairs, args.seed, args.envs, args.noise_opponent, needs_baseline, conditions,
     )
     digest = _sha256(options.weights)
     baseline_digest = _sha256(options.baseline) if needs_baseline else None
@@ -410,6 +438,7 @@ def main(argv: list[str] | None = None) -> int:
         "holdout_pool": EVAL_DECKS,
         "level": 11,
         "tower_level": 11,
+        "conditions": asdict(conditions),
         "decision_ticks": duel.DECISION_TICKS,
         "pairs_per_cell": args.pairs,
         "workers": workers,

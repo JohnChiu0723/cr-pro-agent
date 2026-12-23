@@ -116,6 +116,25 @@ class CachedFirstLightAdapter(FirstLightAdapter):
     def __init__(self, *args, **kwargs) -> None:
         super().__init__(*args, **kwargs)
         self._placement_cache: dict[tuple, tuple[list[list[bool]], int]] = {}
+        # Keyed by id(): every row list handed out is kept alive by _placement_cache.
+        self._placement_tensors: dict[int, tuple[torch.Tensor, float]] = {}
+        # Constant records; nothing downstream writes to an encoded observation.
+        self._empties = super()._empty_effects(), super()._empty_events(), super()._empty_edges()
+
+    def _empty_effects(self):
+        return self._empties[0]
+
+    def _empty_events(self):
+        return self._empties[1]
+
+    def _empty_edges(self):
+        return self._empties[2]
+
+    def _placement(self, rows):
+        found = self._placement_tensors.get(id(rows))
+        if found is None:
+            found = self._placement_tensors[id(rows)] = super()._placement(rows)
+        return found
 
     def _candidates(self, state: GameState) -> list[dict]:
         elixir = min(10.0, max(0.0, float(state.own_elixir)))
@@ -163,6 +182,25 @@ class CachedFirstLightAdapter(FirstLightAdapter):
                 }
             )
         return plan
+
+    def _planes(self, state: GameState):
+        """Equivalent to FirstLightAdapter._planes, without a tensor operation per unit."""
+        config = self.config
+        height, width = int(config.board_height), int(config.board_width)
+        planes = np.zeros((1, int(config.explicit_spatial_channels), height, width), dtype=np.float32)
+        for unit in state.units:
+            if unit.side not in {"ally", "enemy"}:
+                continue
+            fx, fy = cr_tile_to_firstlight(unit.x, unit.y)
+            cell_x = min(width - 1, max(0, int(fx)))
+            cell_y = min(height - 1, max(0, int(fy)))
+            base = 0 if unit.side == "ally" else 7
+            if base + 6 >= planes.shape[1]:
+                continue
+            category = {"building": 2, "spell_projectile": 3}.get(unit.category, 1 if unit.air else 0)
+            planes[0, base + category, cell_y, cell_x] += np.float32(1.)
+            planes[0, base + 4, cell_y, cell_x] += np.float32(0. if unit.hp_ratio is None else unit.hp_ratio)
+        return torch.from_numpy(planes)
 
     def _groups(self, state: GameState):
         """Equivalent to FirstLightAdapter._groups, writing only active rows."""
@@ -241,21 +279,21 @@ class CachedFirstLightAdapter(FirstLightAdapter):
                 cpos.append((fx, fy))
                 cext.append((fx - half, fy - half, fx + half, fy + half))
                 cmask.append(True)
-            out["source_card_vocab_id"][0, :count] = torch.tensor(source, dtype=torch.long)
-            out["group_type"][0, :count] = torch.tensor(gtype, dtype=torch.long)
-            out["owner_type"][0, :count] = torch.tensor(owner, dtype=torch.long)
-            out["runtime_form"][0, :count] = torch.tensor(form, dtype=torch.long)
-            out["features"][0, :count] = torch.tensor(gfeat, dtype=torch.float32)
-            out["position"][0, :count] = torch.tensor(gpos, dtype=torch.float32)
-            out["extent"][0, :count] = torch.tensor(gext, dtype=torch.float32)
-            out["mask"][0, :count] = torch.tensor(gmask, dtype=torch.bool)
-            out["child_archetype_id"][0, :count] = torch.tensor(archetype, dtype=torch.long)
-            out["child_group_index"][0, :count] = torch.tensor(child_group, dtype=torch.long)
-            out["child_type"][0, :count] = torch.tensor(child_type, dtype=torch.long)
-            out["child_features"][0, :count] = torch.tensor(cfeat, dtype=torch.float32)
-            out["child_position"][0, :count] = torch.tensor(cpos, dtype=torch.float32)
-            out["child_extent"][0, :count] = torch.tensor(cext, dtype=torch.float32)
-            out["child_mask"][0, :count] = torch.tensor(cmask, dtype=torch.bool)
+            out["source_card_vocab_id"].numpy()[0, :count] = source
+            out["group_type"].numpy()[0, :count] = gtype
+            out["owner_type"].numpy()[0, :count] = owner
+            out["runtime_form"].numpy()[0, :count] = form
+            out["features"].numpy()[0, :count] = gfeat
+            out["position"].numpy()[0, :count] = gpos
+            out["extent"].numpy()[0, :count] = gext
+            out["mask"].numpy()[0, :count] = gmask
+            out["child_archetype_id"].numpy()[0, :count] = archetype
+            out["child_group_index"].numpy()[0, :count] = child_group
+            out["child_type"].numpy()[0, :count] = child_type
+            out["child_features"].numpy()[0, :count] = cfeat
+            out["child_position"].numpy()[0, :count] = cpos
+            out["child_extent"].numpy()[0, :count] = cext
+            out["child_mask"].numpy()[0, :count] = cmask
         return BattleGroupSetV4(**out)
 
 

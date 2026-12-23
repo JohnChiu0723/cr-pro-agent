@@ -9,6 +9,10 @@ cr-pro-agent 的連續座標本來就是己方左下為原點、y 朝向對手�
 
 from __future__ import annotations
 
+from functools import lru_cache
+
+import numpy as np
+
 from cr_agent.estimator.clock import GAMEPLAY_END_S
 from cr_agent.policy.firstlight_names import _adapter_names
 from cr_agent.policy.firstlight_v4.catalogs import UNKNOWN_CARD_VOCAB_ID
@@ -237,6 +241,7 @@ def opponent_elixir_point(state: GameState) -> float:
     return (float(elixir.low) + float(elixir.high)) / 2.0
 
 
+@lru_cache(maxsize=4096)
 def _candidate_uid(visible: int, effective: int, slot: int) -> int:
     """跟上游 candidate_uid_v4 同一組欄位與 blake2b，部署列的身份才對得上。"""
 
@@ -280,6 +285,14 @@ def prototype_for(name: str, catalog: Catalog | None) -> str:
     if attack is not None and attack >= 4.5:
         return "musketeer"
     return "knight"
+
+
+def _tensor(values, *, dtype):
+    """torch.tensor for nested Python lists, several times faster on tiny ones."""
+    import torch
+
+    kind = {torch.long: np.int64, torch.float32: np.float32, torch.bool: np.bool_}[dtype]
+    return torch.from_numpy(np.array(values, dtype=kind))
 
 
 class FirstLightAdapter:
@@ -497,10 +510,10 @@ class FirstLightAdapter:
             features.append(row)
             self._own_row[vocab] = row_index
         return CardSetV4(
-            card_vocab_id=torch.tensor([ids], dtype=torch.long),
-            runtime_form=torch.tensor([forms], dtype=torch.long),
-            role_bits=torch.tensor([roles], dtype=torch.bool),
-            runtime_features=torch.tensor([features], dtype=torch.float32),
+            card_vocab_id=_tensor([ids], dtype=torch.long),
+            runtime_form=_tensor([forms], dtype=torch.long),
+            role_bits=_tensor([roles], dtype=torch.bool),
+            runtime_features=_tensor([features], dtype=torch.float32),
             mask=torch.ones(1, 8, dtype=torch.bool),
         )
 
@@ -549,11 +562,11 @@ class FirstLightAdapter:
             )
             self._own_row[vocab] = row_index
         return CardSetV4(
-            card_vocab_id=torch.tensor([ids], dtype=torch.long),
-            runtime_form=torch.tensor([forms], dtype=torch.long),
-            role_bits=torch.tensor([roles], dtype=torch.bool),
-            runtime_features=torch.tensor([features], dtype=torch.float32),
-            mask=torch.tensor([mask], dtype=torch.bool),
+            card_vocab_id=_tensor([ids], dtype=torch.long),
+            runtime_form=_tensor([forms], dtype=torch.long),
+            role_bits=_tensor([roles], dtype=torch.bool),
+            runtime_features=_tensor([features], dtype=torch.float32),
+            mask=_tensor([mask], dtype=torch.bool),
         )
 
     def _write_runtime(self, row: list[float], *, in_hand: bool, is_next: bool, evo: bool, revealed: bool) -> None:
@@ -607,11 +620,11 @@ class FirstLightAdapter:
             if index < width:
                 features[8][index] = unknown_count / 8.0
         return CardSetV4(
-            card_vocab_id=torch.tensor([ids], dtype=torch.long),
+            card_vocab_id=_tensor([ids], dtype=torch.long),
             runtime_form=torch.zeros(1, 9, dtype=torch.long),
             role_bits=torch.zeros(1, 9, 2, dtype=torch.bool),
-            runtime_features=torch.tensor([features], dtype=torch.float32),
-            mask=torch.tensor([mask], dtype=torch.bool),
+            runtime_features=_tensor([features], dtype=torch.float32),
+            mask=_tensor([mask], dtype=torch.bool),
         )
 
     def _towers(self, state: GameState):
@@ -646,13 +659,13 @@ class FirstLightAdapter:
             extents.append((fx - half, fy - half, fx + half, fy + half))
             mask.append(True)
         return TowerSetV4(
-            tower_type=torch.tensor([types], dtype=torch.long),
-            tower_troop_type=torch.tensor([troops], dtype=torch.long),
-            owner_type=torch.tensor([owners], dtype=torch.long),
-            features=torch.tensor([features], dtype=torch.float32),
-            position=torch.tensor([positions], dtype=torch.float32),
-            extent=torch.tensor([extents], dtype=torch.float32),
-            mask=torch.tensor([mask], dtype=torch.bool),
+            tower_type=_tensor([types], dtype=torch.long),
+            tower_troop_type=_tensor([troops], dtype=torch.long),
+            owner_type=_tensor([owners], dtype=torch.long),
+            features=_tensor([features], dtype=torch.float32),
+            position=_tensor([positions], dtype=torch.float32),
+            extent=_tensor([extents], dtype=torch.float32),
+            mask=_tensor([mask], dtype=torch.bool),
         )
 
     def _groups(self, state: GameState):
@@ -739,22 +752,22 @@ class FirstLightAdapter:
             radius.append(0.0)
             cmask.append(False)
         return BattleGroupSetV4(
-            source_card_vocab_id=torch.tensor([source], dtype=torch.long),
-            group_type=torch.tensor([group_type], dtype=torch.long),
-            owner_type=torch.tensor([owner], dtype=torch.long),
-            runtime_form=torch.tensor([form], dtype=torch.long),
-            features=torch.tensor([gfeat], dtype=torch.float32),
-            position=torch.tensor([gpos], dtype=torch.float32),
-            extent=torch.tensor([gext], dtype=torch.float32),
-            mask=torch.tensor([gmask], dtype=torch.bool),
-            child_archetype_id=torch.tensor([archetype], dtype=torch.long),
-            child_group_index=torch.tensor([child_group], dtype=torch.long),
-            child_type=torch.tensor([child_type], dtype=torch.long),
-            child_features=torch.tensor([cfeat], dtype=torch.float32),
-            child_position=torch.tensor([cpos], dtype=torch.float32),
-            child_extent=torch.tensor([cext], dtype=torch.float32),
-            child_radius=torch.tensor([radius], dtype=torch.float32),
-            child_mask=torch.tensor([cmask], dtype=torch.bool),
+            source_card_vocab_id=_tensor([source], dtype=torch.long),
+            group_type=_tensor([group_type], dtype=torch.long),
+            owner_type=_tensor([owner], dtype=torch.long),
+            runtime_form=_tensor([form], dtype=torch.long),
+            features=_tensor([gfeat], dtype=torch.float32),
+            position=_tensor([gpos], dtype=torch.float32),
+            extent=_tensor([gext], dtype=torch.float32),
+            mask=_tensor([gmask], dtype=torch.bool),
+            child_archetype_id=_tensor([archetype], dtype=torch.long),
+            child_group_index=_tensor([child_group], dtype=torch.long),
+            child_type=_tensor([child_type], dtype=torch.long),
+            child_features=_tensor([cfeat], dtype=torch.float32),
+            child_position=_tensor([cpos], dtype=torch.float32),
+            child_extent=_tensor([cext], dtype=torch.float32),
+            child_radius=_tensor([radius], dtype=torch.float32),
+            child_mask=_tensor([cmask], dtype=torch.bool),
         )
 
     def _planes(self, state: GameState):
@@ -813,7 +826,7 @@ class FirstLightAdapter:
             index = MATCH_SCALAR_NAMES.index(name)
             if index < width:
                 row[index] = value
-        return torch.tensor([row], dtype=torch.float32)
+        return _tensor([row], dtype=torch.float32)
 
     def _candidate_vocab(self, slot) -> int:
         vocab = self.vocab_of(slot.name) if slot.name else 0
@@ -861,6 +874,13 @@ class FirstLightAdapter:
                 }
             )
         return plan
+
+    def _placement(self, rows):
+        """落點遮罩的張量，以及可放格子的比例。"""
+        import torch
+
+        tensor = _tensor(rows, dtype=torch.bool)
+        return tensor, float(tensor.float().mean().item())
 
     def _candidate_tensors(self, state: GameState, plan: list[dict]):
         import torch
@@ -929,38 +949,39 @@ class FirstLightAdapter:
             hand_slot.append(item["slot"])
             source_entity.append(-1)
             native_id.append(self.raw_of(item["vocab"]))
+            fraction = 0.0
             if item["placement_rows"] is not None:
-                placement[0, index] = torch.tensor(item["placement_rows"], dtype=torch.bool)
-            fraction = float(placement[0, index].float().mean().item())
+                rows, fraction = self._placement(item["placement_rows"])
+                placement[0, index] = rows
             runtime.append([item["cost"] / 10.0, fraction][:runtime_width] + [0.0] * max(0, runtime_width - 2))
         while len(mask) < capacity:
             pad()
         elixir = plan[0]["elixir"] if plan else 0.0
         return ActionCandidatesV4(
-            mask=torch.tensor([mask], dtype=torch.bool),
-            elixir=torch.tensor([elixir], dtype=torch.float32),
-            uid=torch.tensor([uid], dtype=torch.long),
-            variant=torch.tensor([variant], dtype=torch.long),
-            visible_card_vocab_id=torch.tensor([visible], dtype=torch.long),
-            effective_card_vocab_id=torch.tensor([effective], dtype=torch.long),
-            effective_form=torch.tensor([forms], dtype=torch.long),
-            own_card_row=torch.tensor([own_row], dtype=torch.long),
-            source_group_index=torch.tensor([group_row], dtype=torch.long),
-            source_child_index=torch.tensor([child_row], dtype=torch.long),
-            ability_vocab_id=torch.tensor([ability], dtype=torch.long),
-            cost=torch.tensor([cost], dtype=torch.float32),
-            runtime_features=torch.tensor([runtime], dtype=torch.float32),
-            target_mode=torch.tensor([target_mode], dtype=torch.long),
+            mask=_tensor([mask], dtype=torch.bool),
+            elixir=_tensor([elixir], dtype=torch.float32),
+            uid=_tensor([uid], dtype=torch.long),
+            variant=_tensor([variant], dtype=torch.long),
+            visible_card_vocab_id=_tensor([visible], dtype=torch.long),
+            effective_card_vocab_id=_tensor([effective], dtype=torch.long),
+            effective_form=_tensor([forms], dtype=torch.long),
+            own_card_row=_tensor([own_row], dtype=torch.long),
+            source_group_index=_tensor([group_row], dtype=torch.long),
+            source_child_index=_tensor([child_row], dtype=torch.long),
+            ability_vocab_id=_tensor([ability], dtype=torch.long),
+            cost=_tensor([cost], dtype=torch.float32),
+            runtime_features=_tensor([runtime], dtype=torch.float32),
+            target_mode=_tensor([target_mode], dtype=torch.long),
             placement=placement,
-            is_building=torch.tensor([building], dtype=torch.bool),
-            building_half_width=torch.tensor([half_w], dtype=torch.float32),
-            building_half_height=torch.tensor([half_h], dtype=torch.float32),
-            building_offset_x=torch.tensor([off_x], dtype=torch.float32),
-            building_offset_y=torch.tensor([off_y], dtype=torch.float32),
-            exclusion_group_id=torch.tensor([exclusion], dtype=torch.long),
-            native_hand_slot=torch.tensor([hand_slot], dtype=torch.long),
-            native_source_entity=torch.tensor([source_entity], dtype=torch.long),
-            native_visible_card_id=torch.tensor([native_id], dtype=torch.long),
+            is_building=_tensor([building], dtype=torch.bool),
+            building_half_width=_tensor([half_w], dtype=torch.float32),
+            building_half_height=_tensor([half_h], dtype=torch.float32),
+            building_offset_x=_tensor([off_x], dtype=torch.float32),
+            building_offset_y=_tensor([off_y], dtype=torch.float32),
+            exclusion_group_id=_tensor([exclusion], dtype=torch.long),
+            native_hand_slot=_tensor([hand_slot], dtype=torch.long),
+            native_source_entity=_tensor([source_entity], dtype=torch.long),
+            native_visible_card_id=_tensor([native_id], dtype=torch.long),
         )
 
     def _previous_action(self):
@@ -984,18 +1005,18 @@ class FirstLightAdapter:
             action_mask[0] = True
         zeros = [0] * steps
         return PreviousActionV4(
-            gate=torch.tensor([gate], dtype=torch.long),
-            micro_action_count=torch.tensor([count], dtype=torch.long),
-            variant=torch.tensor([zeros], dtype=torch.long),
-            visible_card_vocab_id=torch.tensor([vocab], dtype=torch.long),
-            effective_card_vocab_id=torch.tensor([vocab], dtype=torch.long),
-            effective_form=torch.tensor([form], dtype=torch.long),
-            ability_vocab_id=torch.tensor([zeros], dtype=torch.long),
-            target_cell=torch.tensor([cell], dtype=torch.long),
-            delay_offset_bin=torch.tensor([delay], dtype=torch.long),
+            gate=_tensor([gate], dtype=torch.long),
+            micro_action_count=_tensor([count], dtype=torch.long),
+            variant=_tensor([zeros], dtype=torch.long),
+            visible_card_vocab_id=_tensor([vocab], dtype=torch.long),
+            effective_card_vocab_id=_tensor([vocab], dtype=torch.long),
+            effective_form=_tensor([form], dtype=torch.long),
+            ability_vocab_id=_tensor([zeros], dtype=torch.long),
+            target_cell=_tensor([cell], dtype=torch.long),
+            delay_offset_bin=_tensor([delay], dtype=torch.long),
             source_position=torch.zeros(1, steps, 2, dtype=torch.float32),
             source_mask=torch.zeros(1, steps, dtype=torch.bool),
-            action_mask=torch.tensor([action_mask], dtype=torch.bool),
+            action_mask=_tensor([action_mask], dtype=torch.bool),
         )
 
     def _empty_effects(self):

@@ -39,7 +39,9 @@ def _classify(band: np.ndarray, ally: bool, king: bool) -> tuple[np.ndarray, np.
     else:
         diff = r - g
         # A hit fades the red through pale pink before it reaches white.
-        fill = (r > 190) & (b > 60) & ((diff > 90) | ((g > 100) & (b > 140)))
+        # The orange placement tint turns bare ground red enough to pass for a
+        # full bar, but there blue stays below green.
+        fill = (r > 190) & (b > 60) & (((diff > 90) & (b > g)) | ((g > 100) & (b > 140)))
 
     if king:
         slot = (70 <= r) & (r <= 115) & (50 <= g) & (g <= 100) & (40 <= b) & (b <= 90)
@@ -105,7 +107,13 @@ def _shifted_boundary(
     # otherwise yield k=0 and agree with two slot-colored outline rows.
     has_evidence = (row_fill | slot[rows, cols]).any(axis=-1).all(axis=-1)
     valid = np.flatnonzero(has_evidence & _consistent(row_fill, costs[good].argmin(axis=-1)))
-    return int(costs[good[valid[0]]].argmin()) if valid.size else None
+    if not valid.size:
+        return None
+    # The dark outline under a bar passes for an empty slot. Seasonal towers put
+    # the bar several rows higher, so believe "empty" only when no offset fills.
+    found = costs[good[valid]].argmin(axis=-1)
+    filled = np.flatnonzero(found)
+    return int(found[filled[0]]) if filled.size else 0
 
 
 def tower_bar_ratio(image_rgb: np.ndarray, name: str) -> float | None:
@@ -124,12 +132,18 @@ def tower_bar_ratio(image_rgb: np.ndarray, name: str) -> float | None:
         costs = _boundary_costs(voted)
         if 10 * costs.min() <= n and (fill | slot).any(axis=-1).all() and _consistent(fill, costs.argmin()):
             k = int(costs.argmin())
-    if k is None:
-        k = _shifted_boundary(image_rgb, x0, x1, y0, y1, ally, king)
+    if not k:
+        shifted = _shifted_boundary(image_rgb, x0, x1, y0, y1, ally, king)
+        k = k if shifted is None else shifted
     if k is None:
         return None
     # The crown covers up to three columns of possible fill.
     return 0.02 if k == 0 else (k + 3) / (n + 3)
+
+
+_FALL_S, _FALL_HEALTHY_S = 1.5, 3.0
+_LOW_RATIO = 0.15
+_MIN_MISSING = 3  # One slow frame must not count as a long absence.
 
 
 @dataclass(slots=True)
@@ -137,17 +151,24 @@ class _TowerState:
     value: float | None = None
     last_seen: float | None = None
     fallen: bool = False
+    missing: int = 0
     streak: int = 0  # Negative for drops, positive for increases or recovery.
 
     def update(self, elapsed_s: float, reading: float | None, *, king: bool) -> float | None:
         if reading is None:
             self.streak = 0
-            if not king and self.last_seen is not None and elapsed_s >= self.last_seen + 1.5:
-                self.fallen = True
+            self.missing += 1
+            if not king and self.last_seen is not None and self.missing >= _MIN_MISSING:
+                # Our own card label can cover a healthy tower's bar for almost two
+                # seconds. A tower that was nearly dead needs less doubt.
+                low = self.value is not None and self.value <= _LOW_RATIO
+                if elapsed_s >= self.last_seen + (_FALL_S if low else _FALL_HEALTHY_S):
+                    self.fallen = True
             return 0.0 if self.fallen else self.value
 
         # A visible bar ends the absence even if the value needs confirmation.
         self.last_seen = elapsed_s
+        self.missing = 0
         if self.fallen:
             self.streak += 1
             if self.streak < 5:

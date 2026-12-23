@@ -347,6 +347,11 @@ def is_settlement_screen(frame_720x1280) -> bool:
     return crowns >= SETTLEMENT_CROWN_ROW_MIN or score >= SETTLEMENT_CROWN_SCORE_MIN
 
 
+def _elixir_drop_pixel(red: int, green: int, blue: int) -> bool:
+    """聖水滴是洋紅色，藍一定比綠高。「搜尋對手」頁的磚紅底色也過得了 is_elixir_pink，藍卻比綠低。"""
+    return is_elixir_pink(red, green, blue) and blue > green
+
+
 def detect_screen_state(frame_720x1280) -> str:
     """底部同時有聖水滴圖示和聖水條槽，才是實際對戰。否則是結算、寶箱或大廳。
 
@@ -365,13 +370,14 @@ def detect_screen_state(frame_720x1280) -> str:
     if is_settlement_screen(image):
         return "non_battle"  # 結算/獎盃/動畫（非完整結算）→ 停手，不猜勝負
     bar = _fraction(crop(image, ELIXIR_BAR_ROI), _slot_pixel)
-    icon = _fraction(crop(image, ELIXIR_ICON_ROI), is_elixir_pink)
+    icon = _fraction(crop(image, ELIXIR_ICON_ROI), _elixir_drop_pixel)
     battle = bar >= 0.72 and icon >= 0.28
     return "battle" if battle else "non_battle"
 
 
 def elixir_from_image(image) -> float | None:
-    ratio = fill_ratio(column_flags(image, is_elixir_pink), max_gap=2)
+    # 選中手牌時，聖水條上會畫一個白框標出那張卡的費用；框線約 4 欄，要跨過去，否則讀到的是費用。
+    ratio = fill_ratio(column_flags(image, is_elixir_pink), max_gap=6)
     if ratio is None:
         return None
     # 量化到 0.1 費。色條本身是連續的，四捨五入只發生在最後。
@@ -424,8 +430,14 @@ class LiveCardClassifier(CardClassifier):
             path = root / f"{name}.png"
             bgr = cv2.imread(str(path)) if path.is_file() else None
             if bgr is not None:
-                gray = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), self.SIZE, interpolation=cv2.INTER_AREA)
-                self.templates[name] = gray[6:54, 5:49]
+                self.templates[name] = self.template(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+
+    @classmethod
+    def template(cls, rgb):
+        import cv2
+
+        gray = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), cls.SIZE, interpolation=cv2.INTER_AREA)
+        return gray[6:54, 5:49]
 
     def scores(self, image) -> dict[str, float]:
         import cv2
@@ -461,7 +473,9 @@ class HudReader:
     ) -> None:
         self.catalog = catalog
         self.classifier = classifier or CardClassifier()
-        self.evolution = EvolutionCounter(evo_cycles or (catalog.evo_map() if catalog else {}))
+        # 只有真的放進覺醒格的卡才會充能。卡表的 evo_map 是「有覺醒版的卡」，不能當成已裝備；
+        # 沒指定就當作沒裝備，避免把普通手牌標成覺醒送進模型。
+        self.evolution = EvolutionCounter(evo_cycles)
         self.ready_saturation = ready_saturation
 
     def read_elixir(self, image, roi: tuple[float, float, float, float]) -> float | None:
@@ -481,8 +495,8 @@ class HudReader:
             stats = self.catalog.get(name)
             if stats is not None:
                 cost = stats.cost
-                required = stats.evo_cycles
         if name:
+            required = self.evolution.cycles.get(name)
             charges = self.evolution.charges.get(name, 0)
             if required is not None:
                 evo_ready = charges >= required

@@ -38,6 +38,7 @@ def _repo_layout(tmp_path: Path, *, detector: bool = False) -> Path:
         target = tmp_path / "runs" / "detector_real" / "detector_v2.pt"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(b"dummy")
+        target.with_name("detector_v3_new_units.pt").write_bytes(b"dummy")
     return tmp_path
 
 
@@ -106,6 +107,7 @@ def test_run_live_command_composition_with_detector_deck_and_metrics(tmp_path):
     assert command[command.index("--capture") + 1] == "mumu"
     assert command[command.index("--driver") + 1] == "mumu"
     assert command[command.index("--detector") + 1] == "runs/detector_real/detector_v2.pt"
+    assert command[command.index("--extra-detector") + 1] == "runs/detector_real/detector_v3_new_units.pt"
     assert command[command.index("--firstlight-weights") + 1] == "runs/custom/policy.pt"
     assert command[command.index("--temperature") + 1] == "0.5"
     assert command[command.index("--deck") + 1] == ",".join(DECK)
@@ -123,6 +125,7 @@ def test_run_live_command_omits_detector_when_missing_and_uses_default_weights(t
     config = {"policy_weights": None, "temperature": 0.0, "deck": None}
     command = start.build_run_live_command(config, "live", root=tmp_path, timestamp="20261222_120002")
     assert "--detector" not in command
+    assert "--extra-detector" not in command
     assert command[command.index("--firstlight-weights") + 1] == "models/firstlight/everlight.pt"
     assert command[command.index("--temperature") + 1] == "0"
     assert "--deck" not in command
@@ -140,11 +143,12 @@ def test_best_weights_prefer_trained_then_base_then_official(tmp_path, capsys):
     base.write_bytes(b"base")
     command = start.build_run_live_command(config, "live", root=tmp_path)
     assert command[command.index("--firstlight-weights") + 1] == start.TRAIN_BASE
-    trained = tmp_path / start.TRAIN_OUT / "best.pt"
+    trained = tmp_path / start.TRAIN_OUT / "round-2" / "policy.pt"
     trained.parent.mkdir(parents=True)
     trained.write_bytes(b"best")
+    (tmp_path / start.TRAIN_OUT / "state.json").write_text('{"best_round": 2}', encoding="utf-8")
     command = start.build_run_live_command(config, "live", root=tmp_path)
-    assert command[command.index("--firstlight-weights") + 1] == (start.TRAIN_OUT / "best.pt").as_posix()
+    assert command[command.index("--firstlight-weights") + 1] == (start.TRAIN_OUT / "round-2/policy.pt").as_posix()
 
 
 def test_train_command_matches_lookahead_parser(tmp_path):

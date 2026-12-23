@@ -111,6 +111,13 @@ class ScreenStateTests(unittest.TestCase):
         self.assertEqual(result.state.screen, "non_battle")
         self.assertEqual(result.action.kind, "wait")
 
+    def test_matchmaking_page_is_not_a_battle(self):
+        # 搜尋對手頁：聖水條的位置是磚紅底色（實機量到的平均色）。
+        image = _battle_image()
+        for left, top, right, bottom in (ELIXIR_BAR_ROI, ELIXIR_ICON_ROI):
+            image[top:bottom, left:right] = (172, 75, 52)
+        self.assertEqual(detect_screen_state(image), "non_battle")
+
     def test_elixir_glare_inside_the_bar_still_counts_as_battle(self):
         self.assertEqual(BATTLE_EXIT_FRAMES, 20)
         self.assertEqual(detect_screen_state(_bar_image((255, 255, 255))), "battle")

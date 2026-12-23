@@ -1,0 +1,154 @@
+"""Optional live-like conditions for simulated battles: reaction delay and uneven levels.
+
+Both apply to both seats, because a human opponent has a reaction time and an
+account level too. Everything is off unless asked for.
+"""
+
+from __future__ import annotations
+
+from copy import copy
+from dataclasses import dataclass
+import json
+from pathlib import Path
+from random import Random
+
+WAIT = 0  # sim_policy's, without importing torch here
+
+# Decisions (0.25 s each) from choosing a card to handing it to the game, with
+# probabilities. Measured on 22 live matches of 2026-12-22: 0.30 s median, 0.39 s
+# at the 90th percentile, plus one 0.045 s frame. The live loop is blocked by the
+# gesture, so it neither looks nor thinks until the card is down.
+DELAYS = ((1, .70), (2, .25), (3, .05))
+MAX_LEVEL = 16
+
+
+class Reaction:
+    """One seat's hand. Call it once per decision; skip observing while ``busy``."""
+
+    def __init__(self, rng: Random):
+        self.rng = rng
+        self.action, self.left = WAIT, 0
+
+    @property
+    def busy(self) -> bool:
+        return self.left > 0
+
+    def __call__(self, action, mask) -> int:
+        """Turn the action chosen now into the one the engine gets now."""
+        if self.left:
+            self.left -= 1
+            # The board can close the tile meanwhile; the card then stays in hand.
+            return self.action if not self.left and mask[self.action] else WAIT
+        if action != WAIT:
+            self.action = int(action)
+            self.left = self.rng.choices(*zip(*DELAYS))[0]
+        return WAIT
+
+    def fork(self, seed) -> Reaction:
+        other = copy(self)
+        other.rng = Random(seed)
+        return other
+
+
+def reactions(seed) -> list[Reaction]:
+    return [Reaction(Random(f"reaction-{seed}-{side}")) for side in range(2)]
+
+
+def busy(pair, side) -> bool:
+    return pair is not None and pair[side].busy
+
+
+def give(vector, pair) -> None:
+    """Pass both seats' chosen actions through their hands, just before a step."""
+    for side, reaction in enumerate(pair or ()):
+        vector.actions[0, side] = reaction(int(vector.actions[0, side]), vector.masks[0, side])
+
+
+@dataclass(frozen=True)
+class Levels:
+    """One side's levels: its three towers and its eight cards in deck order."""
+
+    tower: int
+    cards: tuple[int, ...]
+
+    @property
+    def plain(self):
+        return self.tower, self.cards
+
+    def setup(self):
+        from .duel import _engine_module
+
+        return _engine_module().SideSetup(king_level=self.tower, tower_level=self.tower, card_levels=self.cards)
+
+
+def _clamp(level, low, high):
+    return max(low, min(high, level))
+
+
+class LevelSampler:
+    """Draw both sides' levels within what each card's rarity allows."""
+
+    def __init__(self, tables: Path):
+        def rows(name):
+            return json.loads((tables / f"{name}.json").read_text(encoding="utf-8"))["rows"]
+
+        lowest = {name: row["columns"]["RelativeLevel"] + 1 for name, row in rows("rarities").items()}
+        self.lowest = {name: lowest[row["columns"]["Rarity"]]
+                       for table in ("spells_characters", "spells_buildings", "spells_other")
+                       for name, row in rows(table).items() if row["columns"].get("Rarity") in lowest}
+
+    def sample(self, rng: Random, rows0, rows1) -> tuple[Levels, Levels]:
+        """``rows0`` and ``rows1`` are the engine's card names of the physical seats' decks."""
+        decks = [[self.lowest[card] for card in rows] for rows in (rows0, rows1)]
+        # A deck exists only where all its cards do: a legendary is never below 9.
+        floor = max(map(max, decks))
+        if rng.random() < .5:
+            # The account's current matches: towers 2, cards 2 to 4. Rarer decks keep
+            # that shape at the lowest level they can be played at.
+            towers = [max(2, floor - 2)] * 2
+            offsets, weights = (0, 1, 2), (1, 1, 1)
+        else:
+            towers = [rng.randint(floor, 15)] * 2
+            towers[rng.randrange(2)] += rng.choices((0, 1, 2), (.4, .4, .2))[0]
+            offsets, weights = (-1, 0, 1), (.2, .6, .2)
+        return tuple(
+            Levels(min(tower, MAX_LEVEL), tuple(_clamp(tower + rng.choices(offsets, weights)[0], low, MAX_LEVEL)
+                                                for low in deck))
+            for tower, deck in zip(towers, decks)
+        )
+
+
+@dataclass(frozen=True)
+class Conditions:
+    """What a collection or an evaluation was asked to simulate; stored with its output."""
+
+    live_delay: bool = False
+    live_levels: float = 0.
+
+    @staticmethod
+    def add_arguments(parser) -> None:
+        parser.add_argument("--live-delay", action="store_true",
+                            help="both seats play a card 0.25 to 0.75 s after choosing it, and look away meanwhile")
+        parser.add_argument("--live-levels", type=float, default=0., metavar="SHARE",
+                            help="share of games with uneven, sampled levels (default: 0, everything level 11)")
+
+    @classmethod
+    def from_args(cls, parser, args) -> Conditions:
+        if not 0 <= args.live_levels <= 1:
+            parser.error("--live-levels must be between 0 and 1")
+        return cls(args.live_delay, args.live_levels)
+
+    @property
+    def flags(self) -> list:
+        """The command line that asks for these conditions."""
+        return ["--live-delay"] * self.live_delay + ["--live-levels", self.live_levels] * bool(self.live_levels)
+
+    def reactions(self, seed) -> list[Reaction] | None:
+        return reactions(seed) if self.live_delay else None
+
+    def levels(self, sampler: LevelSampler, seed, rows0, rows1) -> tuple[Levels, Levels] | None:
+        """Levels of the physical seats for one battle seed, or None for level 11."""
+        rng = Random(f"levels-{seed}")
+        if not self.live_levels or rng.random() >= self.live_levels:
+            return None
+        return sampler.sample(rng, rows0, rows1)

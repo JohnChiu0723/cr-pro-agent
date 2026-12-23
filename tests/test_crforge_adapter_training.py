@@ -32,6 +32,7 @@ def test_cv_metrics_only_compare_supported_choices_but_keep_all_states():
         location_logp=torch.tensor([0., .25, 1., .009, .25, .001]).log(),
         q=torch.tensor([0., 1., 100., 100., 100., 100.]),
     )
+    data.candidate_support, data.location_support = data.candidate_logp, data.location_logp
     # Only the first two options qualify in state 0, at relative odds 3:1.
     # State 1 has one supported option; state 2 has none.
     pred = torch.tensor([0., torch.tensor(9.).log(), 100., 100., 100., 100.])

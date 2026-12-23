@@ -1,0 +1,55 @@
+from cr_agent.perception.own_units import SPAWNS, keep_possible
+from cr_agent.perception.unit_tracker import UnitTracker
+from cr_agent.state.schemas import UnitState
+
+DECK = ("archers", "arrows", "fireball", "giant", "knight", "mini_pekka", "goblin_barrel", "musketeer")
+
+
+def unit(name, side="ally", x=9.0, y=16.0, hp=1.0):
+    return UnitState(name=name, category="unit", side=side, x=x, y=y, hp_ratio=hp)
+
+
+def names(units):
+    return [(u.side, u.name) for u in units]
+
+
+def test_only_the_deck_and_what_it_spawns_can_be_ours():
+    seen = [unit("giant"), unit("goblins"), unit("electro_giant", y=31.0), unit("electro_giant", "enemy")]
+    assert names(keep_possible(seen, DECK)) == [("ally", "giant"), ("ally", "goblins"), ("enemy", "electro_giant")]
+
+
+def test_an_unknown_deck_filters_nothing():
+    seen = [unit("electro_giant")]
+    assert keep_possible(seen, ()) == seen
+    assert keep_possible(seen, DECK[:7]) == seen
+
+
+def test_an_enemy_misread_as_ours_stays_with_its_enemy_track():
+    tracker = UnitTracker()
+    tracker.update([unit("skeletons", "enemy")])
+    seen = keep_possible([unit("skeletons", x=9.3)], DECK, tracker.units)
+    assert names(tracker.update(seen)) == [("enemy", "skeletons")]
+    assert keep_possible([unit("skeletons", x=15.0)], DECK, tracker.units) == []
+
+
+def lifetime(first, **options):
+    tracker, frames = UnitTracker(), 0
+    for seen in first:
+        tracker.update(seen, **options)
+    while tracker.update([], **options):
+        frames += 1
+    return frames
+
+
+def test_a_single_flicker_is_not_held_as_long_as_a_confirmed_unit():
+    enemy = [unit("bats", "enemy")]
+    assert lifetime([enemy]) == 2
+    assert lifetime([enemy, enemy]) == 8
+    assert lifetime([[unit("giant")]], trust_ally=True) == 8
+
+
+def test_spawn_names_are_detector_classes():
+    from cr_agent.state.tables import load_catalog
+
+    catalog = load_catalog("configs/cards.yaml")
+    assert all(catalog.get(name) for name in set(SPAWNS).union(*SPAWNS.values()) - {"elixir_golemite"})

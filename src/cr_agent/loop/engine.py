@@ -24,6 +24,7 @@ from cr_agent.perception.hud_reader import HudReader, crop, detect_screen_state,
 from cr_agent.perception.side import PlayClaims
 from cr_agent.perception.tower_bar import TowerBarTracker
 from cr_agent.perception.tracks import DeploymentTracker
+from cr_agent.perception.own_units import allowed_names, keep_possible
 from cr_agent.perception.unit_tracker import UnitTracker
 from cr_agent.policy.base import Policy
 from cr_agent.policy.rule_policy import MIN_DEPLOY_Y
@@ -279,8 +280,13 @@ class Engine:
         else:
             detections = self.detector.detect(frame)
             units = self.unit_tracker.update(
-                [self._unit_from_detection(frame, det) for det in detections],
+                keep_possible(
+                    [self._unit_from_detection(frame, det) for det in detections],
+                    self.own_deck,
+                    self.unit_tracker.units,
+                ),
                 side_of_new=lambda unit: self._resolve_new(unit, elapsed_s, image),
+                trust_ally=allowed_names(self.own_deck) is not None,
             )
             units = self._with_side_flips(units, image)
             self.claims.observe(units, self.unit_tracker.held, elapsed_s)

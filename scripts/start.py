@@ -24,6 +24,8 @@ for _stream in (sys.stdout, sys.stderr):
 
 WINDOW_TITLE = "Android Device"
 DETECTOR_REL = Path("runs") / "detector_real" / "detector_v2.pt"
+# 只用來認上面那份沒學過的新卡，見 SupplementedDetector。
+EXTRA_DETECTOR_REL = Path("runs") / "detector_real" / "detector_v3_new_units.pt"
 DEFAULT_POLICY_WEIGHTS = "models/firstlight/everlight.pt"
 TRAIN_OUT = Path("runs") / "crforge" / "lookahead_v1"
 TRAIN_BASE = "runs/crforge/base/everlight_sharp.pt"
@@ -186,15 +188,18 @@ def build_run_live_command(
 ) -> list[str]:
     root_path = _root(root)
     config = dict(config)
+    follow = False
     if config.get("policy_weights") == "best":
-        selected = next(
-            (path for path in (
-                Path("runs/crforge/lookahead_v1/best.pt"),
-                Path(TRAIN_BASE),
-            ) if (root_path / path).is_file()),
-            None,
-        )
+        from cr_agent.policy.trained_model import read_adopted
+
+        # 不用 best.pt：對戰程式開著它時，訓練程式換檔會失敗而中止。
+        adopted = read_adopted(root_path / TRAIN_OUT)
+        if adopted is not None:
+            selected = adopted.path.relative_to(root_path)
+        else:
+            selected = Path(TRAIN_BASE) if (root_path / TRAIN_BASE).is_file() else None
         if selected:
+            follow = True
             config["policy_weights"] = selected.as_posix()
         else:
             config["policy_weights"] = DEFAULT_POLICY_WEIGHTS
@@ -215,12 +220,16 @@ def build_run_live_command(
         command += ["--driver", "mumu"]
     if (root_path / DETECTOR_REL).is_file():
         command += ["--detector", DETECTOR_REL.as_posix()]
+        if (root_path / EXTRA_DETECTOR_REL).is_file():
+            command += ["--extra-detector", EXTRA_DETECTOR_REL.as_posix()]
     command += [
         "--firstlight-weights",
         policy_weights_arg(config),
         "--temperature",
         f"{float(config.get('temperature', 0.0)):g}",
     ]
+    if follow:
+        command += ["--follow-training", TRAIN_OUT.as_posix()]
     deck = config.get("deck")
     if deck:
         command += ["--deck", ",".join(str(name) for name in deck)]
