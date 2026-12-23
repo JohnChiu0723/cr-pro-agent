@@ -424,8 +424,14 @@ class LiveCardClassifier(CardClassifier):
             path = root / f"{name}.png"
             bgr = cv2.imread(str(path)) if path.is_file() else None
             if bgr is not None:
-                gray = cv2.resize(cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY), self.SIZE, interpolation=cv2.INTER_AREA)
-                self.templates[name] = gray[6:54, 5:49]
+                self.templates[name] = self.template(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+
+    @classmethod
+    def template(cls, rgb):
+        import cv2
+
+        gray = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), cls.SIZE, interpolation=cv2.INTER_AREA)
+        return gray[6:54, 5:49]
 
     def scores(self, image) -> dict[str, float]:
         import cv2
