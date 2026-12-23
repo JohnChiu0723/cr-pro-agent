@@ -2,7 +2,7 @@
 
 from collections import Counter, defaultdict
 from contextlib import ExitStack, nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, fields, replace
 from itertools import count
 from pathlib import Path
 import random
@@ -141,6 +141,19 @@ def _segment(rows):
     return data
 
 
+def trim_padding(obs):
+    """Drop unused unit rows. The net masks them, and batches pad again to their own widest row.
+
+    Observations have room for 48 groups and 160 units but usually hold 3 or 4.
+    """
+    groups = obs.groups
+    used = max(1, int(groups.mask.sum(1).max()))
+    children = max(1, int(groups.child_mask.sum(1).max()))
+    return replace(obs, groups=replace(groups, **{
+        f.name: getattr(groups, f.name)[:, :children if f.name.startswith("child_") else used].clone()
+        for f in fields(groups)}))
+
+
 class Match:
     def __init__(self, vector, bot, wrapper, deck_cache=None):
         self.vector = vector
@@ -186,7 +199,7 @@ class Match:
             state = self.noise[side](state)
         adapter = self.memory[side].adapter
         adapter.note_time(state)
-        return adapter.encode(state)[0]
+        return trim_padding(adapter.encode(state)[0])
 
 
 def _infer(net, device, rows, *, bf16=False, forced=None):

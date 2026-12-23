@@ -224,6 +224,15 @@ def test_ppo_collection_with_the_account_deck(local_engine, tmp_path, monkeypatc
         segments = stream["segments"]
         assert [len(s["reward"]) for s in segments] == [32] * 5
         assert all(s["initial"] is not None and s["reference"].shape[0] == 32 for s in segments)
+        groups = [s["obs"].groups for s in segments]
+        assert all(g.mask.shape[1] < 48 and g.mask[:, -1].any() | (g.mask.shape[1] == 1) for g in groups)
+        # The trimmed batch replays to the probabilities it was collected with.
+        if stream is data["streams"][0]:
+            for segment in segments:
+                segment["adv"] = torch.zeros(32)
+            with torch.no_grad():
+                replayed = train_ppo._replay_minibatch(net, segments, settings, torch.device("cpu"))
+            assert (replayed["logp"] - replayed["old_logp"]).abs()[replayed["valid"]].max() < 1e-3
         played += sum(int((s["action"][:, 0] > 0).sum()) for s in segments)
         if any(bool(s["done"].any()) for s in segments):
             continue
