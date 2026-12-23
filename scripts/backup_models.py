@@ -19,7 +19,7 @@ ROOT = Path(__file__).resolve().parents[1]
 PATTERNS = (
     "models/*.pt", "models/*.json", "models/firstlight/*.pt", "models/firstlight/*.json",
     "runs/crforge/base/*.pt", "runs/detector_real/*.pt",
-    "runs/crforge/*/round-*/policy.pt", "runs/crforge/*/round-*/value.pt",
+    "runs/crforge/*/round-*/policy.pt", "runs/crforge/*/round-*/value.pt", "runs/crforge/*/keep-*.pt",
     "runs/crforge/*/round-*/*.metrics.json", "runs/crforge/*/eval-*.json",
 )
 DATA_PATTERNS = ("runs/crforge/*/round-*/data/*",)
