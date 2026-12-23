@@ -189,6 +189,9 @@ class AutoBattle:
             if self.clock() >= self.deadline:
                 self.collect_result()
                 return "到了指定時間"
+            if (self.out / "STOP").exists():
+                self.collect_result()
+                return "收到 STOP 檔"
             try:
                 self.play_one()
                 failures = 0
@@ -217,6 +220,8 @@ class AutoBattle:
                 return
             if self.emergency():
                 raise StopRun("使用者按了緊急停止")
+            if (self.out / "STOP").exists():
+                raise StopRun("收到 STOP 檔")
             if self.clock() >= end:
                 raise StopRun(f"記憶體不足（剩 {ram:.1f} GB，顯示卡 {vram:.1f} GB），等了 {timeout_s / 60:.0f} 分鐘")
             if not told:

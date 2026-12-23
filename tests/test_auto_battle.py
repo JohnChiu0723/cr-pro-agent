@@ -174,6 +174,20 @@ def _runner(world, tmp_path, matches):
     return world.runner
 
 
+def test_stop_file_ends_the_run_after_the_current_match(tmp_path):
+    world = _World(["victory", "defeat", None])
+    runner = _runner(world, tmp_path, 3)
+    play = runner.play_one
+
+    def play_then_ask_to_stop():
+        play()
+        (tmp_path / "STOP").touch()
+
+    runner.play_one = play_then_ask_to_stop
+    assert runner.run() == "收到 STOP 檔"
+    assert runner.outcomes == ["victory"]
+
+
 def test_plays_matches_back_to_back(tmp_path):
     world = _World(["victory", "defeat", None])
     runner = _runner(world, tmp_path, 3)
