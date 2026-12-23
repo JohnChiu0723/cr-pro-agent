@@ -461,7 +461,9 @@ class HudReader:
     ) -> None:
         self.catalog = catalog
         self.classifier = classifier or CardClassifier()
-        self.evolution = EvolutionCounter(evo_cycles or (catalog.evo_map() if catalog else {}))
+        # 只有真的放進覺醒格的卡才會充能。卡表的 evo_map 是「有覺醒版的卡」，不能當成已裝備；
+        # 沒指定就當作沒裝備，避免把普通手牌標成覺醒送進模型。
+        self.evolution = EvolutionCounter(evo_cycles)
         self.ready_saturation = ready_saturation
 
     def read_elixir(self, image, roi: tuple[float, float, float, float]) -> float | None:
@@ -481,8 +483,8 @@ class HudReader:
             stats = self.catalog.get(name)
             if stats is not None:
                 cost = stats.cost
-                required = stats.evo_cycles
         if name:
+            required = self.evolution.cycles.get(name)
             charges = self.evolution.charges.get(name, 0)
             if required is not None:
                 evo_ready = charges >= required
