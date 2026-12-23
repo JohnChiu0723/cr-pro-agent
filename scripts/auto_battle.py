@@ -36,22 +36,27 @@ CHILD_BOOT = (
 )
 
 
-def child_command(play_command: list[str], run_dir: Path) -> list[str]:
-    """把 start.py 組好的實戰命令改成只打一場，紀錄寫進 run_dir。"""
+def child_command(play_command: list[str], run_dir: Path, training: Path | None = None) -> list[str]:
+    """把 start.py 組好的實戰命令改成只打一場，紀錄寫進 run_dir。training 換掉跟隨的訓練目錄。"""
     args = list(play_command[play_command.index("scripts/run_live.py"):])
     args[args.index("--metrics-log") + 1] = str(run_dir / "metrics.jsonl")
+    if training is not None:
+        if "--follow-training" in args:
+            at = args.index("--follow-training")
+            del args[at:at + 2]
+        args += ["--follow-training", str(training)]
     args += ["--max-matches", "1", "--decision-trace", str(run_dir / "decision.jsonl")]
     return [sys.executable, "-u", "-c", CHILD_BOOT, *args]
 
 
-def read_match(run_dir: Path) -> dict | None:
-    """這一場的結算列；沒打完就沒有。"""
+def read_match(run_dir: Path, kind: str = "match") -> dict | None:
+    """這一場最後一筆結算列（或指定種類的列）；沒有就回 None。"""
     path = run_dir / "metrics.jsonl"
     if not path.is_file():
         return None
     for line in reversed(path.read_text(encoding="utf-8").splitlines()):
         row = json.loads(line)
-        if row.get("kind") == "match":
+        if row.get("kind") == kind:
             return row
     return None
 
@@ -210,9 +215,12 @@ class AutoBattle:
         if row is None:
             raise Stuck(f"出牌程式結束了，但沒有打完一場（看 {run_dir / 'console.log'}）")
         self.outcomes.append(row.get("outcome"))
+        model = read_match(run_dir, "model") or {}
         record = {"match": index, "folder": run_dir.name, "ended_at": datetime.now().isoformat(timespec="seconds"),
                   "mode": self.navigator.mode, "outcome": row.get("outcome"),
-                  "plays": row.get("plays"), "legal_plays": row.get("legal_plays")}
+                  "plays": row.get("plays"), "legal_plays": row.get("legal_plays"),
+                  "round": model.get("round"), "model_sha": model.get("sha256"),
+                  "react_ms_p50": row.get("react_ms_p50")}
         with (self.out / "matches.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
         print(summarize(self.outcomes), flush=True)
@@ -238,6 +246,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="battle 是配對真人的一般對戰，camp 是訓練營。")
     parser.add_argument("--matches", type=int, default=1, help="打幾場，預設 1。")
     parser.add_argument("--hours", type=float, default=2.0, help="最多跑幾小時，時間到就不再開新局。")
+    parser.add_argument("--training", type=Path, default=None, metavar="DIR",
+                        help="訓練輸出目錄，每場用它目前採用的模型；預設同 start.py。")
     parser.add_argument("--no-frames", action="store_true", help="不存對戰畫面（預設每秒存一張）。")
     parser.add_argument("--no-recover", action="store_true", help="卡住時直接停，不重開遊戲。")
     parser.add_argument("--out", type=Path, default=None)
@@ -249,6 +259,13 @@ def main(argv=None) -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
     args = build_parser().parse_args(argv)
+    if args.training is not None:
+        from cr_agent.policy.trained_model import read_adopted
+
+        # 找不到就停，免得默默用基礎模型打完才發現。
+        if read_adopted(args.training) is None:
+            print(f"{args.training} 沒有採用中的模型。", file=sys.stderr, flush=True)
+            return 1
 
     import cv2
     import start
@@ -304,7 +321,7 @@ def main(argv=None) -> int:
             mumu.touch_up()
 
         def start_child(run_dir):
-            command = child_command(start.play_command("live"), run_dir)
+            command = child_command(start.play_command("live"), run_dir, args.training)
             return LiveChild(command, run_dir / "console.log")
 
         runner = AutoBattle(
