@@ -141,12 +141,14 @@ def load_play_config(
     *,
     root: Path | str | None = None,
     cards_path: Path | str | None = None,
+    create: bool = True,
 ) -> dict:
     """不存在就用預設值並建立；存在就驗證欄位與牌組。"""
     target = play_config_path(path, root=root)
     if not target.is_file():
         config = default_play_config()
-        write_play_config(config, target, root=root)
+        if create:
+            write_play_config(config, target, root=root)
         return config
     try:
         raw = json.loads(target.read_text(encoding="utf-8"))
@@ -305,6 +307,7 @@ def list_process_commands() -> list[tuple[int, str]]:
             timeout=20,
             encoding="utf-8",
             errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
         )
     except Exception:
         return []
@@ -349,9 +352,9 @@ def find_running_trainer(
     return None
 
 
-def read_eval_summary(path: Path | str) -> dict:
+def read_eval_summary(path: Path | str, *, read_text=None) -> dict:
     """讀 evaluation JSON；不載入任何模型。"""
-    data = json.loads(Path(path).read_text(encoding="utf-8"))
+    data = json.loads(read_text(Path(path)) if read_text else Path(path).read_text(encoding="utf-8"))
     cells = data.get("results") if isinstance(data, dict) else None
     if not isinstance(cells, list) or not cells:
         cells = [data] if isinstance(data, dict) else []
@@ -399,17 +402,20 @@ def _eval_sort_key(path: Path):
     return (1, 0, path.name)
 
 
-def training_status(out: Path | str | None = None, *, root: Path | str | None = None) -> dict:
+def training_status(out: Path | str | None = None, *, root: Path | str | None = None, read_text=None) -> dict:
+    read = read_text or (lambda path: path.read_text(encoding="utf-8"))
     root_path = _root(root)
     base = Path(out) if out is not None else root_path / TRAIN_OUT
     resolved_base = base.resolve()
     try:
-        display = resolved_base.relative_to(root_path.resolve()).as_posix()
+        display = str(base) if out is not None and root is None else resolved_base.relative_to(root_path.resolve()).as_posix()
     except ValueError:
         display = str(base)
     state = {}
     try:
-        state = json.loads((base / "state.json").read_text(encoding="utf-8"))
+        state = json.loads(read(base / "state.json"))
+        if not isinstance(state, dict):
+            state = {}
     except (OSError, ValueError):
         pass
     iteration, updated = state.get("round"), None
@@ -418,20 +424,20 @@ def training_status(out: Path | str | None = None, *, root: Path | str | None = 
     if log.is_file():
         try:
             updated = datetime.fromtimestamp(log.stat().st_mtime).strftime("%Y-%m-%d %H:%M:%S")
-            log_last = next((line.strip() for line in reversed(log.read_text(encoding="utf-8").splitlines())
+            log_last = next((line.strip() for line in reversed(read(log).splitlines())
                              if line.strip()), None)
         except OSError:
             pass
     evals: list[dict] = []
     if base.is_dir():
-        paths = [*base.glob("eval-best-*.json"), *base.glob("eval-base-*.json")]
+        paths = [path for path in base.glob("eval-*.json") if EVAL_FILE_RE.fullmatch(path.name)]
         for path in sorted(paths, key=_eval_sort_key):
             try:
-                item = read_eval_summary(path)
+                item = read_eval_summary(path, read_text=read_text)
                 item["kind"] = "目前最佳" if path.name.startswith("eval-best-") else "起始模型"
                 item["accepted"] = None
                 if item["kind"] == "目前最佳":
-                    data = json.loads(path.read_text(encoding="utf-8"))
+                    data = json.loads(read(path))
                     cells = data.get("results", [])
                     item["accepted"] = next((cell.get("accepted") for cell in cells if isinstance(cell, dict)), None)
                 evals.append(item)
@@ -448,12 +454,12 @@ def training_status(out: Path | str | None = None, *, root: Path | str | None = 
         for path in sorted(base.glob("round-*/policy.metrics.json")):
             try:
                 rounds.append({"round": int(path.parent.name.removeprefix("round-")),
-                               "metrics": json.loads(path.read_text(encoding="utf-8"))})
+                               "metrics": json.loads(read(path))})
             except (OSError, ValueError):
                 continue
     return {"out": display, "iteration": iteration, "updated": updated, "evals": evals,
-            "stage": state.get("stage"), "best_round": state.get("best_round"), "rounds": rounds,
-            "log_last": log_last}
+             "stage": state.get("stage"), "best_round": state.get("best_round"), "rounds": rounds,
+             "log_last": log_last, "seconds_per_state": state.get("seconds_per_state")}
 
 
 def _format_percent(value: float | None) -> str:
@@ -656,10 +662,20 @@ def build_parser() -> argparse.ArgumentParser:
     train = subparsers.add_parser("train")
     train.add_argument("--hours", type=float, default=None, help="訓練時數，預設 8。")
     train.add_argument("--print-command", action="store_true", help="只印出將執行的命令。")
+    subparsers.add_parser("ui", help="開啟桌面啟動器。")
     return parser
 
 
 def main(argv: list[str] | None = None) -> int:
+    arguments = sys.argv[1:] if argv is None else argv
+    if arguments[:1] == ["ui"]:
+        if "--read-only" in arguments:
+            sys.dont_write_bytecode = True
+        if __package__:
+            from . import launcher_ui
+        else:
+            import launcher_ui
+        return launcher_ui.main(arguments[1:])
     parser = build_parser()
     args = parser.parse_args(argv)
     if not args.command:
