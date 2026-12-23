@@ -15,6 +15,7 @@ from cr_agent.policy.firstlight_v4.catalogs import (
     MechanicProfileCatalogV1,
 )
 from cr_agent.policy.firstlight_v4.config import ModelConfigV4
+from cr_agent.policy.firstlight_v4.extra_cards import extend_bundle, extend_state_dict
 from cr_agent.policy.firstlight_v4.model import UniversalCardPolicyV4
 
 
@@ -79,7 +80,7 @@ def load_catalog_bundle(path: str | Path | None = None) -> dict:
         bundle = torch.load(target, map_location="cpu")
     if not isinstance(bundle, dict) or "card_static" not in bundle:
         raise ValueError(f"{target} 不是 V4 catalog bundle")
-    return bundle
+    return extend_bundle(bundle)
 
 
 def load_checkpoint(path: str | Path) -> dict:
@@ -108,7 +109,7 @@ def build_model(payload: dict, bundle: dict) -> UniversalCardPolicyV4:
         from cr_agent.policy.firstlight_v4.play_adapter import PlayAdapter
 
         model.play_adapter = PlayAdapter(**contract["play_adapter"])
-    model.load_state_dict(payload["model_state_dict"], strict=True)
+    model.load_state_dict(extend_state_dict(payload["model_state_dict"], bundle), strict=True)
     if payload.get("ppo_gate_temperature") is not None:
         model.set_ppo_gate_temperature(float(payload["ppo_gate_temperature"]))
     if payload.get("ppo_action_temperature") is not None:
