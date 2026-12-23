@@ -55,6 +55,9 @@ def _rows(games):
             raise ValueError(f"expected nonempty base game features [2, T, {FEATURE_DIM}]")
         if y.shape != (2,) or not torch.isin(y, y.new_tensor([-1., 0., 1.])).all():
             raise ValueError("expected two seat results in {-1, 0, 1}")
+        if game.get("opponent_style", "self") != "self":
+            # The styled seat shows how the style scores, not how our policy does.
+            x, y = x[game["seat"]:game["seat"] + 1], y[game["seat"]:game["seat"] + 1]
         features.append(x.reshape(-1, FEATURE_DIM))
         targets.append(y.repeat_interleave(x.shape[1]))
     x, y = torch.cat(features), torch.cat(targets)
