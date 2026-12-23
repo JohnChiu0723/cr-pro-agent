@@ -1,5 +1,7 @@
 import copy
+from dataclasses import replace
 import json
+from pathlib import Path
 from queue import Queue
 from random import Random
 from threading import Event, Thread
@@ -12,9 +14,9 @@ from training.crforge_rl import arena
 from training.crforge_rl.live_conditions import Conditions
 
 
-def _row(pair, leg, result, opponent="versus"):
+def _row(pair, leg, result, opponent="versus", group=""):
     side = {"plays": 2, "elixir_at_play": 10.}
-    return {"opponent": opponent, "pair": pair, "leg": leg, "result": result, "tick": 2400,
+    return {"opponent": opponent, "group": group, "pair": pair, "leg": leg, "result": result, "tick": 2400,
             "a": side, "b": side}
 
 
@@ -47,16 +49,52 @@ def test_sequential_match_rarely_accepts_an_equal_and_usually_accepts_a_better_v
 @pytest.mark.parametrize("style", ["self", "rush"])
 def test_schedule_mirrors_pairs_and_grows_without_changing(style):
     decks = arena.STYLE_DECKS.get(style, ())
-    opponent = arena.Opponent("x", None, style, decks)
-    games = arena.schedule(opponent, 12, 3)
+    opponent, me = arena.Opponent("x", None, style, decks), Path("me.pt")
+    games = arena.schedule(me, opponent, 12, 3)
     for first, second in zip(games[::2], games[1::2], strict=True):
         assert (first.pair, first.seed) == (second.pair, second.seed) and (first.leg, second.leg) == (0, 1)
+        assert (first.seat, second.seat) == (0, 1) and first.a == second.a == me and first.style == style
         if decks:
             assert first.other in decks and (first.deck, first.other) == (second.deck, second.other)
         else:
             assert (first.deck, first.other) == (second.other, second.deck)
-    assert arena.schedule(opponent, 5, 3) == games[:10]
-    assert arena.schedule(opponent, 5, 4) != games[:10]
+    assert arena.schedule(me, opponent, 5, 3) == games[:10]
+    assert arena.schedule(me, opponent, 5, 4) != games[:10]
+
+
+def test_account_battles_differ_only_in_who_plays(monkeypatch):
+    from training.crforge_rl import decks
+
+    account = ("minions", "skeletons", "goblin_cage", "arrows", "fireball", "giant", "musketeer", "valkyrie")
+    monkeypatch.setattr(decks, "ACCOUNT_DECK", account, raising=False)
+    monkeypatch.setattr(decks, "ACCOUNT_LEVELS", (3, 6, 5, 5, 5, 4, 5, 6), raising=False)
+    monkeypatch.setattr(decks, "ACCOUNT_TOWER", 4, raising=False)
+    monkeypatch.setattr(decks, "sample_account_opponent", lambda rng: (rng.choice(decks.TRAIN_DECKS), 4, (5,) * 8),
+                        raising=False)
+    new, old, models = Path("new.pt"), Path("old.pt"), (Path("old.pt"), Path("base/sharp.pt"))
+    games = arena.account_schedule(new, old, models, 16, 7)
+    kinds = set()
+    for mine, rival in zip(games[::2], games[1::2], strict=True):
+        assert (mine.a, mine.leg, rival.a, rival.leg) == (new, 0, old, 1)
+        assert replace(mine, a=old, leg=1) == rival
+        assert mine.deck == account and mine.b in models
+        assert (mine.levels is None) == mine.group.endswith("wide")
+        if mine.levels:
+            assert mine.levels[0].plain == (4, (3, 6, 5, 5, 5, 4, 5, 6)) and mine.levels[1].tower == 4
+        kinds.add((mine.b, mine.group, mine.seat))
+    assert len(kinds) == 8  # Two models x two kinds of deck x two seats, all in every block of eight.
+    assert arena.account_schedule(new, old, models, 5, 7) == games[:10]
+
+
+def test_gains_compare_the_two_versions_battle_by_battle():
+    rows = [_row(1, 0, "win", group="x"), _row(1, 1, "loss", group="x"), _row(2, 0, "loss", group="y"),
+            _row(2, 1, "loss", group="y"), _row(3, 0, "win", group="y"), _row(3, 1, "fault", group="y")]
+    assert arena.pair_gains(rows) == [1., 0.]
+    found = arena.gains(rows)
+    assert (found["all"]["pairs"], found["all"]["mean"], found["x"]["mean"], found["y"]["mean"]) == (2, .5, 1., 0.)
+    better = [1., 0., 0., 0., 0., 0., 0., -1., 1., 0.] * 50  # Ten points more than the rival.
+    assert arena.verdict(better, arena.SAME_BATTLES) is True
+    assert arena.verdict([1., 0., -1., 0.] * 400, arena.SAME_BATTLES) is False
 
 
 def test_every_gauntlet_deck_can_be_played():
@@ -85,21 +123,22 @@ class _Child(Thread):
 @pytest.fixture
 def play(monkeypatch):
     """Run the arena's bookkeeping with scripted results instead of battles."""
-    def start(result, *, pairs, workers=3, minutes=None, decide=arena.verdict, before=lambda game: None):
-        def worker(args, opponent, games, seed, results, stop):
+    def start(result, *, pairs, workers=3, minutes=None, before=lambda game: None):
+        def worker(args, name, games, seed, results, stop):
             for game in games:
                 if stop.is_set():
                     break
                 before(game)
-                results.put(_row(game.pair, game.leg, result(game), opponent.name))
+                results.put(_row(game.pair, game.leg, result(game), name))
             results.put(None)
 
         monkeypatch.setattr(arena, "_worker", worker)
         monkeypatch.setattr(arena.mp, "get_context", lambda kind: SimpleNamespace(
             Queue=Queue, Event=Event, Process=_Child))
         args = SimpleNamespace(pairs=pairs, seed=0, workers=workers, minutes=minutes, first_look=20, look_every=10)
-        opponent = arena.Opponent("versus", None)
-        rows, decision = arena.run((opponent,), args, decide=decide)
+        games = arena.schedule(Path("me.pt"), arena.Opponent("versus", None), pairs, 0)
+        rows, decision = arena.run({"versus": games}, args, decide=lambda rows, final=False: arena.verdict(
+            arena.pair_scores(rows), final=final))
         return rows["versus"], decision
     return start
 
@@ -136,7 +175,7 @@ def test_a_failing_worker_ends_the_match(monkeypatch):
         Queue=Queue, Event=Event, Process=_Child))
     args = SimpleNamespace(pairs=4, seed=0, workers=2, minutes=None, first_look=2, look_every=2)
     with pytest.raises(RuntimeError, match="boom"):
-        arena.run((arena.Opponent("versus", None),), args)
+        arena.run({"versus": arena.schedule(Path("me.pt"), arena.Opponent("versus", None), 4, 0)}, args)
 
 
 def _report(shift=0, fingerprint="same"):
@@ -169,7 +208,7 @@ def test_a_gauntlet_cut_short_keeps_its_games_but_fails(monkeypatch, tmp_path):
     weights.write_bytes(b"x")
     rows = {"one": [_row(1, 0, "win"), _row(1, 1, "loss")], "two": [_row(1, 0, "win")]}
     monkeypatch.setattr(arena, "gauntlet", lambda base: tuple(arena.Opponent(name, None) for name in rows))
-    monkeypatch.setattr(arena, "run", lambda opponents, args, decide: (rows, None))
+    monkeypatch.setattr(arena, "run", lambda schedules, args, decide: (rows, None))
     monkeypatch.setattr(arena, "_fingerprint", lambda opponents, args: "same")
     monkeypatch.setattr(arena.duel, "engine_unavailable_reason", lambda: None)
     command = ["--gauntlet", str(weights), "--weights", str(weights), "--out", str(out), "--pairs", "1"]
