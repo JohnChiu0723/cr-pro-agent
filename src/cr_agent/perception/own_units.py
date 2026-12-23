@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
+from dataclasses import replace
 
 from cr_agent.state.schemas import UnitState
 
@@ -20,7 +21,7 @@ SPAWNS: dict[str, tuple[str, ...]] = {
     "furnace": ("fire_spirit",),
     "giant_skeleton": ("skeletons",),
     "goblin_barrel": ("goblins",),
-    "goblin_cage": ("goblins",),
+    "goblin_cage": ("goblin_brawler",),
     "goblin_curse": ("goblins",),
     "goblin_demolisher": ("goblins",),
     "goblin_drill": ("goblins",),
@@ -44,6 +45,8 @@ SPAWNS: dict[str, tuple[str, ...]] = {
     "witch": ("skeletons",),
 }
 SAME_UNIT_TILES = 1.75
+# 偵測器沒有硬漢哥布林這一類，實機上多半把它認成火箭。
+BRAWLER_READ_AS = "rocket"
 
 
 def allowed_names(deck: Iterable[str]) -> frozenset[str] | None:
@@ -59,6 +62,9 @@ def keep_possible(units: list[UnitState], deck: Iterable[str], tracked: Iterable
     allowed = allowed_names(deck)
     if allowed is None:
         return units
+    if "goblin_brawler" in allowed and BRAWLER_READ_AS not in allowed:
+        units = [replace(unit, name="goblin_brawler", category="unit") if unit.side == "ally" and unit.name == BRAWLER_READ_AS else unit
+                 for unit in units]
     enemies = [unit for unit in tracked if unit.side == "enemy"]
 
     def possible(unit: UnitState) -> bool:

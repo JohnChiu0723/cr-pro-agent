@@ -52,4 +52,13 @@ def test_spawn_names_are_detector_classes():
     from cr_agent.state.tables import load_catalog
 
     catalog = load_catalog("configs/cards.yaml")
-    assert all(catalog.get(name) for name in set(SPAWNS).union(*SPAWNS.values()) - {"elixir_golemite"})
+    assert all(catalog.get(name) for name in set(SPAWNS).union(*SPAWNS.values()) - {"elixir_golemite", "goblin_brawler"})
+
+
+def test_the_brawler_from_our_cage_is_not_dropped_as_a_rocket():
+    cage = DECK[:6] + ("goblin_cage", "musketeer")
+    seen = [unit("rocket"), unit("rocket", "enemy")]
+    assert names(keep_possible(seen, cage)) == [("ally", "goblin_brawler"), ("enemy", "rocket")]
+    assert names(keep_possible(seen, DECK)) == [("enemy", "rocket")]
+    with_rocket = DECK[:5] + ("rocket", "goblin_cage", "musketeer")
+    assert names(keep_possible(seen, with_rocket)) == [("ally", "rocket"), ("enemy", "rocket")]

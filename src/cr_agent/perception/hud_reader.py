@@ -52,13 +52,15 @@ def is_ready(image, *, threshold: float = 0.25) -> bool:
     hue, saturation, value = hsv_channels(rgb)
     gray_limit = max(0.05, float(threshold))
     gray = (saturation < gray_limit) & (value > 0.12) & (value < 0.82)
-    if float(gray.mean()) >= 0.55:
+    # 灰掉的牌整張褪成灰階（實機 96% 以上像素無彩度）。骷髏兵這種本來就灰白的卡面，亮著時只有兩成。
+    faded = float((saturation < 0.08).mean()) >= 0.5
+    if faded and float(gray.mean()) >= 0.55:
         return False
     height, width = int(rgb.shape[0]), int(rgb.shape[1])
     y1, y2 = int(height * 0.20), max(int(height * 0.20) + 1, int(height * 0.82))
     x1, x2 = int(width * 0.16), max(int(width * 0.16) + 1, int(width * 0.84))
     clock = (saturation < gray_limit) & (value > 0.68)
-    if float(gray.mean()) >= 0.40 and float(clock[y1:y2, x1:x2].mean()) >= 0.12:
+    if faded and float(gray.mean()) >= 0.40 and float(clock[y1:y2, x1:x2].mean()) >= 0.12:
         return False
     green = (hue >= 75.0) & (hue <= 165.0) & (saturation >= 0.25) & (value >= 0.20)
     if float(green.mean()) >= 0.40:
