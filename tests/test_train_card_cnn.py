@@ -75,3 +75,26 @@ def test_event_cards_and_tower_troops_are_not_classes(tmp_path):
     folder = _folder(tmp_path / "cards", ["prince", "raging_prince", "cannoneer", "archers", "archers_ev1"])
     assert set(tc.load_art([folder], tc.playable_names(pool))) == {"prince", "archers", "archers_ev1"}
     assert tc.playable_names(tmp_path / "none.json") is None
+
+
+def test_warm_start_moves_old_card_rows_by_name(tmp_path):
+    import importlib.util
+    import json
+    from pathlib import Path
+
+    import torch
+
+    from cr_agent.perception.card_cnn import CardSlotCNN
+
+    path = Path(__file__).resolve().parents[1] / "scripts" / "train_card_cnn.py"
+    spec = importlib.util.spec_from_file_location("train_card_cnn_warm", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    old, new = CardSlotCNN(3).eval(), CardSlotCNN(4).eval()
+    weights = tmp_path / "card_cnn.pt"
+    torch.save({"state_dict": old.state_dict()}, weights)
+    (tmp_path / "card_cnn_meta.json").write_text(json.dumps({"classes": ["a", "c", "d"]}), encoding="utf-8")
+    module.warm_start(new, ["a", "b", "c", "d"], weights)
+    image = torch.rand(2, 3, 64, 64)
+    with torch.inference_mode():
+        torch.testing.assert_close(new(image)[:, [0, 2, 3]], old(image))
