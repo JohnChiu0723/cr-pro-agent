@@ -10,8 +10,13 @@ class Fake:
     def __init__(self, names, found):
         self._model, self.found = SimpleNamespace(names=dict(enumerate(names))), found
 
+    device = "cuda:0"
+
     def load(self):
         pass
+
+    def inference_settings(self):
+        return self.device, False
 
     def detect(self, frame):
         return self.found
@@ -46,3 +51,11 @@ def test_weights_without_new_cards_are_refused():
 
     with pytest.raises(ValueError):
         SupplementedDetector(Fake(OLD, []), Fake(OLD, [])).load()
+
+
+def test_on_the_processor_both_models_run_at_once_with_the_same_result():
+    base, extra = Fake(OLD, [box("knight", .9, (.1, .1, .1, .1))]), Fake(NEW, [box("ronin", .8, (.7, .7, .1, .1))])
+    base.device = "cpu"
+    detector = SupplementedDetector(base, extra)
+    assert sorted(d.name for d in detector.detect(None)) == ["knight", "ronin"]
+    assert detector._pool is not None

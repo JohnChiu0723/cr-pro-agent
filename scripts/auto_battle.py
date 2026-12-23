@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import os
 import argparse
 import json
 import shutil
@@ -78,6 +79,8 @@ MIN_FREE_GB = 20
 MIN_RAM_GB, MIN_COMMIT_GB = 6.0, 15.0
 # 顯示卡記憶體滿的時候，偵測模型載入會卡住好幾分鐘。
 MIN_VRAM_GB = 1.5
+# 讓出牌程式看不到顯示卡，偵測和決策都改用處理器。
+CPU_ENV = {**os.environ, "CUDA_VISIBLE_DEVICES": "-1", "OMP_NUM_THREADS": "4"}
 
 
 def free_vram_gb() -> float:
@@ -115,11 +118,11 @@ class Stuck(Exception):
 class LiveChild:
     """一場 run_live。印出第一行 fps 狀態才算就緒。"""
 
-    def __init__(self, command: list[str], log_path: Path) -> None:
+    def __init__(self, command: list[str], log_path: Path, env: dict | None = None) -> None:
         self.ready = threading.Event()
         self.stopped_by_user = False
         self.process = subprocess.Popen(
-            command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+            command, cwd=ROOT, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, env=env,
             text=True, encoding="utf-8", errors="replace",
             creationflags=getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0),
         )
@@ -299,6 +302,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="訓練輸出目錄，每場用它目前採用的模型；預設同 start.py。")
     parser.add_argument("--policy-device", choices=("cpu", "cuda"), default=None,
                         help="訓練同時在跑時用 cpu，免得搶顯示卡而變慢。")
+    parser.add_argument("--cpu", action="store_true",
+                        help="出牌程式完全不用顯示卡，給訓練占滿顯存時用。反應約慢 0.1 秒。")
     parser.add_argument("--no-frames", action="store_true", help="不存對戰畫面（預設每秒存一張）。")
     parser.add_argument("--no-recover", action="store_true", help="卡住時直接停，不重開遊戲。")
     parser.add_argument("--out", type=Path, default=None)
@@ -373,7 +378,7 @@ def main(argv=None) -> int:
 
         def start_child(run_dir):
             command = child_command(start.play_command("live"), run_dir, args.training, args.policy_device)
-            return LiveChild(command, run_dir / "console.log")
+            return LiveChild(command, run_dir / "console.log", CPU_ENV if args.cpu else None)
 
         runner = AutoBattle(
             reader=PageReader(), navigator=Navigator(args.mode),
@@ -383,7 +388,7 @@ def main(argv=None) -> int:
             emergency=emergency_stop_requested, save=save,
             recover=None if args.no_recover else recover,
             record=None if args.no_frames else record,
-            memory=free_memory_gb,
+            memory=(lambda: (*free_memory_gb()[:2], float("inf"))) if args.cpu else free_memory_gb,
         )
         reason = runner.run()
         print(f"停止：{reason}。{summarize(runner.outcomes)}，重開遊戲 {runner.recoveries} 次"

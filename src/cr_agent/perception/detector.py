@@ -576,6 +576,7 @@ class SupplementedDetector(Detector):
     def __init__(self, base: YOLODetector, extra: YOLODetector) -> None:
         self.base, self.extra = base, extra
         self.new_names: frozenset[str] = frozenset()
+        self._pool = None
 
     @property
     def imgsz(self) -> int:
@@ -589,12 +590,22 @@ class SupplementedDetector(Detector):
         self.new_names = frozenset(wider - known)
         if not self.new_names:
             raise ValueError(f"補充權重沒有新的卡：{self.extra.weights_path}")
+        if self.base.inference_settings()[0] == "cpu":
+            # 用處理器時兩個模型各約 120 ms，同時跑才不會把反應拖慢一倍。
+            from concurrent.futures import ThreadPoolExecutor
+
+            self._pool = ThreadPoolExecutor(1, thread_name_prefix="extra-detector")
 
     def detect(self, frame) -> list[Detection]:
         if not self.new_names:
             self.load()
-        added = [d for d in self.extra.detect(frame) if d.name in self.new_names]
-        found = self.base.detect(frame)
+        if self._pool is None:
+            extra, found = self.extra.detect(frame), self.base.detect(frame)
+        else:
+            pending = self._pool.submit(self.extra.detect, frame)
+            found = self.base.detect(frame)
+            extra = pending.result()
+        added = [d for d in extra if d.name in self.new_names]
         added = [new for new in added
                  if all(d.confidence < new.confidence for d in found if _covered(d.bbox, new.bbox))]
         return added + [d for d in found if not any(_covered(d.bbox, new.bbox) for new in added)]
