@@ -7,6 +7,7 @@ from pathlib import Path
 
 import torch
 from torch import nn
+from torch.distributions import Categorical
 
 from cr_agent.policy.firstlight_v4.decoding import ShadowCandidateLegality, elixir_multiplier_from_match_scalars
 from cr_agent.policy.firstlight_v4.model import _distribution
@@ -28,14 +29,22 @@ class FirstStep:
     state: object
 
 
-def first_distribution(net, batch, context, *, action=None, sample_rows=None):
+def _open_up(distribution, heat):
+    """Flatten a choice by ``heat`` (a number or [B, 1]); above 1, less likely options are tried more often."""
+    logits = distribution.logits
+    blocked = logits <= torch.finfo(logits.dtype).min / 2
+    return Categorical(logits=torch.where(blocked, logits, logits / heat), validate_args=False)
+
+
+def first_distribution(net, batch, context, *, action=None, sample_rows=None, heat=None):
     """Marginal of V4's native sampler up to and including the first target.
 
     Draw a candidate even on a wait for the conditional location KL estimator.
     Its draw and the target draw contribute zero to the executed wait's logp.
     ``sample_rows`` (bool [B]) allows mixing sampled and forced rows in one
     batch: True rows sample (as if ``action`` were None), False rows use
-    ``action``. It requires ``action``.
+    ``action``. It requires ``action``. ``heat`` is a pair for the card and
+    the tile, see ``_open_up``; when to play is never changed.
     """
     if action is not None and sample_rows is not None:
         sample_rows = sample_rows.to(device=action.device, dtype=torch.bool)
@@ -54,6 +63,8 @@ def first_distribution(net, batch, context, *, action=None, sample_rows=None):
     dec = net._decoder_context(net.decoder_initial(context.policy_context), context.encoded)
     memory = context.encoded.candidate_memory
     candidate = net._candidate_distribution(dec, memory, candidates, temperature=1., validate=False)
+    if heat is not None:
+        candidate = _open_up(candidate, heat[0])
     if action is None:
         g, c = gate.sample(), candidate.sample()
     elif sample_rows is None:
@@ -66,6 +77,8 @@ def first_distribution(net, batch, context, *, action=None, sample_rows=None):
         dec, net._selected_candidate_memory(memory, c), context.encoded.spatial_memory,
         shadow.selected_placement(c), grid, temperature=1., validate=False,
     )
+    if heat is not None:
+        location = _open_up(location, heat[1])
     if action is None:
         xy = location.sample()
     elif sample_rows is None:
@@ -92,7 +105,7 @@ def replay_sequence(net, rows, initial, starts, actions):
         yield step
 
 
-def replay_packed(net, observations, initial, starts, actions, *, encode_block=32, freeze_core=False):
+def replay_packed(net, observations, initial, starts, actions, *, encode_block=32, freeze_core=False, heat=None):
     """Encode in bounded chunks, then unroll time-major observations via the V4 core."""
     length, width = starts.shape
     states = initial
@@ -109,7 +122,7 @@ def replay_packed(net, observations, initial, starts, actions, *, encode_block=3
                 contexts.append(ctx)
             ctx = concatenate_tensor_records(tuple(contexts))
         blocks.append(first_distribution(net, batch, ctx,
-                                         action=actions[t:t + rows].flatten(0, 1)))
+                                         action=actions[t:t + rows].flatten(0, 1), heat=heat))
     return blocks
 
 

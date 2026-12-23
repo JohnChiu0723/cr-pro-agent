@@ -52,6 +52,7 @@ from .ppo_core import (
     save_training,
 )
 from .rollout import EVERLIGHT, actor_main, autocast, full_speed, process_rss, training_seed  # noqa: F401
+from .styles import parse_mix
 
 DEFAULTS = {
     "base": EVERLIGHT,
@@ -119,6 +120,11 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--base", type=Path, default=DEFAULTS["base"])
     parser.add_argument("--anchor", type=Path,
                         help="policy the KL weight holds the learner to, if not --base (server mode only)")
+    parser.add_argument("--explore", nargs=2, type=float, metavar=("CARD", "TILE"),
+                        help="flatten the learner's choice of card and tile while training; "
+                             "the saved policy is not flattened (server mode only)")
+    parser.add_argument("--opponent-styles", nargs="*", default=[], metavar="STYLE=WEIGHT",
+                        help="how opponents play, e.g. self=7 rush=1 turtle=1 saver=1 (server mode only)")
     parser.add_argument("--trainable", choices=("all", "heads"), default=DEFAULTS["trainable"])
     parser.add_argument("--replay-chunk", type=int, default=DEFAULTS["replay_chunk"],
                         help="sequences per backward pass")
@@ -177,6 +183,8 @@ def _build_settings(args: argparse.Namespace) -> dict:
     settings = {
         "base": str(args.base.resolve()),
         "anchor": str(args.anchor.resolve()) if args.anchor else None,
+        "explore": args.explore,
+        "opponent_styles": parse_mix(args.opponent_styles),
         "trainable": args.trainable,
         "replay_chunk": args.replay_chunk,
         "adam_beta1": args.adam_beta1,
@@ -493,7 +501,8 @@ def _replay_minibatch(net, mb: list[dict], settings: dict, device: torch.device)
     valid = torch.stack([s["valid"] for s in mb], dim=1).reshape(-1).to(device)
     old_logp = torch.stack([s["logp"] for s in mb], dim=1).reshape(-1).to(device)
     with autocast(device, settings["bf16"]):
-        blocks = replay_packed(net, obs, initial, starts, actions, freeze_core=settings["trainable"] == "heads")
+        blocks = replay_packed(net, obs, initial, starts, actions, freeze_core=settings["trainable"] == "heads",
+                               heat=settings.get("explore"))
     logp = torch.cat([b.log_prob for b in blocks]).float()
     gate_logits = torch.cat([b.gate for b in blocks]).float()
     cand_logits = torch.cat([b.candidate for b in blocks]).float()
@@ -1025,6 +1034,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"--base must be a local file: {args.base}")
     if args.anchor and (not args.anchor.is_file() or args.actor_device != "server"):
         parser.error("--anchor must be a local file and needs --actor-device server")
+    if (args.explore or args.opponent_styles) and args.actor_device != "server":
+        parser.error("--explore and --opponent-styles need --actor-device server")
+    if "scripted" in parse_mix(args.opponent_styles):
+        parser.error("the scripted opponent has its own weight in --league")
+    if args.explore and min(args.explore) < 1:
+        parser.error("--explore values must be at least 1")
     if args.replay_chunk < 1:
         parser.error("--replay-chunk must be positive")
     if not 0 <= args.adam_beta1 < 1:

@@ -1,3 +1,4 @@
+import math
 from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
 
@@ -340,6 +341,17 @@ def test_reference_weight_follows_the_drift(tmp_path):
     opts = [torch.optim.Adam(m.parameters()) for m in (net, critic)]
     save_training(tmp_path / "latest.pt", net, critic, *opts, 3, {}, kl_coef=.075)
     assert load_training(tmp_path / "latest.pt", net, critic, *opts)["kl_coef"] == pytest.approx(.075)
+
+
+def test_opened_choices_keep_their_order_and_stay_legal():
+    from training.crforge_rl.ppo_core import _open_up
+    lowest = torch.finfo(torch.float32).min
+    base = torch.distributions.Categorical(logits=torch.tensor([[3., 0., lowest], [3., 0., lowest]]))
+    assert torch.allclose(_open_up(base, 1.).probs, base.probs)
+    wide = _open_up(base, torch.tensor([[1.], [3.]]))
+    assert torch.allclose(wide.probs[0], base.probs[0])
+    assert wide.probs[1, 0] < base.probs[1, 0] and wide.probs[1, 0] == pytest.approx(1 / (1 + math.exp(-1)))
+    assert wide.probs[:, 2].eq(0).all() and torch.isfinite(wide.logits).all()
 
 
 def test_advantage_normalization_clips_only_valid_stats():

@@ -38,6 +38,7 @@ from .inference_server import ask
 from .live_conditions import DELAYS, Conditions, LevelSampler, busy, give
 from .ppo_core import MAX_TOKENS, TOKEN_DIM, atomic_save, first_distribution, first_step, shaped_reward
 from .sim_policy import BatchedFirstLight, MaskStats, WAIT, encode_play, project_play
+from .styles import SELF, draw
 from .sim_state import NameMap, SeatState, convert_observation
 from .vision_noise import VisionNoise
 
@@ -229,6 +230,7 @@ class Match:
         self.deck_cache = deck_cache if deck_cache is not None else DeckRowCache(vector)
         self.game_index = 0
         self.snapshot = None
+        self.style = SELF  # how the opponent plays, see styles.py
         self.own_deck = None
         self.other_deck = None
         self.done = True
@@ -379,6 +381,7 @@ def _new_game(match, kind, snapshot, seed, rng, settings, deck_counts, extras):
         else:
             levels = conditions.levels(extras["levels"], seed, *rows)
     match.reset(kind, snapshot, seat, seed, own, other, settings, levels=levels, reactions=reactions)
+    match.style = SELF if kind == "scripted" else draw(rng, settings.get("opponent_styles"))
 
 
 def collect(matches, names, pools, settings, models, paths, rng, actor, iteration, pipe, record_policy,
@@ -599,7 +602,7 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                 won = winner == side
                 draw = winner == vector.schema.winner_draw
                 terminal = 1. if won else settings["draw_reward"] if draw else -1.
-                games.append((m.kind, "win" if won else "draw" if draw else "loss", plays, m.full, m.full_wait))
+                games.append((m.kind if m.style == SELF else m.style, "win" if won else "draw" if draw else "loss", plays, m.full, m.full_wait))
                 after = 0.
             else:
                 _, after = resolver(vector, side, info, settings)

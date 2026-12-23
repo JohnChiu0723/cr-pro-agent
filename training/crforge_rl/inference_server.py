@@ -22,7 +22,8 @@ from cr_agent.policy.firstlight_v4.tensors import (
     _map_tensors,
     concatenate_padded_tensor_records,
 )
-from .ppo_core import first_distribution, first_step
+from .ppo_core import first_distribution
+from .styles import SELF, restyle
 
 LEARNER, CURRENT, EVERLIGHT, SNAPSHOT = range(4)
 KINDS = {"current": CURRENT, "everlight": EVERLIGHT, "snapshot": SNAPSHOT}
@@ -36,6 +37,7 @@ class Request(NamedTuple):
     kind: np.ndarray
     fresh: np.ndarray  # first decision of a battle: start from an empty memory
     want: np.ndarray  # return the memory before this decision
+    style: list  # how each row's side plays, see styles.py
     reference: bool
 
 
@@ -63,7 +65,8 @@ def ask(pipe, rows, *, envs, learners, fresh, want, reference) -> Reply:
         _map_tensors(obs, lambda x: x.numpy()),
         np.array([envs[id(m)] for m, *_ in rows]), np.array([row[1] for row in rows]),
         np.array([LEARNER if key in learners else KINDS[row[3]] for key, row in zip(ids, rows, strict=True)]),
-        np.array([key in fresh for key in ids]), np.array([key in want for key in ids]), reference,
+        np.array([key in fresh for key in ids]), np.array([key in want for key in ids]),
+        [SELF if side == m.seat else m.style for m, side, _, _ in rows], reference,
     )))
     reply = pipe.recv()
     if reply == "stop":
@@ -78,6 +81,7 @@ class PolicyServer:
         self.autocast = lambda: autocast(device, settings["bf16"])
         self.load_snapshot, self.snapshot, self.snapshot_path = load_snapshot, None, None
         self.envs = settings["envs"]
+        self.explore = settings.get("explore") or (1., 1.)
         empty = net.initial_state(settings["actors"] * self.envs * 3, device=device)
         self.hidden, self.cell = empty.hidden, empty.cell
         self.rows = self.batches = 0
@@ -98,14 +102,17 @@ class PolicyServer:
         self.rows = self.batches = 0
         self.busy = 0.
 
-    def _run(self, net, obs, slots, action=None, sample_rows=None):
+    def _heat(self, explores):
+        """The learner's choices are opened up; opponents play their networks as they are."""
+        if self.explore[0] == self.explore[1] == 1.:
+            return None
+        return [torch.where(explores, heat, 1.)[:, None] for heat in self.explore]
+
+    def _run(self, net, obs, slots, action=None, sample_rows=None, heat=None):
         state = RecurrentPolicyStateV4(hidden=self.hidden[slots], cell=self.cell[slots])
         with self.autocast():
-            if action is None:
-                step = first_step(net, obs, state)
-            else:
-                step = first_distribution(net, obs, net(obs, state, validate=False), action=action,
-                                          sample_rows=sample_rows)
+            step = first_distribution(net, obs, net(obs, state, validate=False), action=action,
+                                      sample_rows=sample_rows, heat=heat)
         self.hidden[slots], self.cell[slots] = step.state.hidden.float(), step.state.cell.float()
         return step
 
@@ -134,17 +141,24 @@ class PolicyServer:
 
         packed = torch.zeros((len(kind), 5), dtype=torch.long, device=device)
 
+        styles = [name for _, r in requests for name in r.style]
+        styled = any(name != SELF for name in styles)
+
         def record(rows, step, count=None):
+            if styled:
+                names = [styles[i] for i in rows.tolist()]
+                step = restyle(step, obs.match_scalars.index_select(0, rows), names)
             packed[rows] = torch.cat((step.action, step.grid[:, None], step.legal[:, None]), 1)[:count]
 
         numbers = logits = None
         current, learners = rows_of(LEARNER, CURRENT), rows_of(LEARNER)
         if len(current):
-            step = self._run(self.net, obs.index_select(current), slots[current])
+            learns = (kind == LEARNER).to(device)[current]
+            step = self._run(self.net, obs.index_select(current), slots[current], heat=self._heat(learns))
             record(current, step)
             value = torch.stack((step.log_prob, step.gate[:, 1].exp(), step.entropy,
                                  step.candidate.gather(1, step.action[:, 1:2]).squeeze(1)), dim=1)
-            numbers = value[(kind == LEARNER).to(device)[current]].float().cpu().numpy()
+            numbers = value[learns].float().cpu().numpy()
         rows = rows_of(SNAPSHOT)
         if len(rows):
             record(rows, self._run(self.snapshot, obs.index_select(rows), slots[rows]))
@@ -159,7 +173,8 @@ class PolicyServer:
             joint = torch.cat((rows, learners)) if reference else rows
             where = torch.cat((slots[rows], refs[learners])) if reference else slots[rows]
             sample = torch.arange(len(joint), device=device) < opponents
-            step = self._run(self.anchor or self.reference, obs.index_select(joint), where, packed[joint, :3], sample)
+            step = self._run(self.anchor or self.reference, obs.index_select(joint), where, packed[joint, :3], sample,
+                             heat=self._heat(~sample))
             record(rows, step, opponents)
             if reference:
                 logits = torch.cat((step.gate, step.candidate, step.location), dim=1)[opponents:].float().cpu().numpy()

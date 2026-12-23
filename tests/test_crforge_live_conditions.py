@@ -208,7 +208,7 @@ def test_ppo_collection_with_the_account_deck(local_engine, tmp_path, monkeypatc
         ["--base", str(base), "--out", str(tmp_path), "--actors", "2", "--envs", "2", "--actor-device", where,
          "--no-bf16", "--decisions-per-actor", "320", "--no-vision-noise", "--league", "0.4", "0.3", "0.3", "0",
          "--gamma", "1", "--account-deck", "--live-delay", "--live-levels", "1",
-         "--critic", "units" if where == "server" else "plain", *(["--anchor", str(base)] if anchored else [])])
+         "--critic", "units" if where == "server" else "plain", *(["--anchor", str(base), "--explore", "2", "3", "--opponent-styles", "rush=1"] if anchored else [])])
     settings = train_ppo._build_settings(args)
     bundle, device = train_ppo.load_catalog_bundle(), torch.device("cpu")
     net = train_ppo.load_firstlight_model(base, bundle=bundle, device=device)
@@ -259,7 +259,7 @@ def test_ppo_collection_with_the_account_deck(local_engine, tmp_path, monkeypatc
             # Unit tokens agree with the plain counts, and towers are not among them.
             count = sum(torch.expm1(features[:, i]) for i in (4, 6, 8))
             torch.testing.assert_close((used & (zone == 0) & (own == 1)).sum(1).float(), count, atol=.01, rtol=0)
-            assert tokens[:, :, 3:5].min() >= 0 and tokens[:, :, 3:5].max() <= 1
+            assert tokens[:, :, 3:5].min() >= -.05 and tokens[:, :, 3:5].max() <= 1.05  # effects may overlap the edge
             # A decision ends when the card leaves the hand queue or is on its way to the board.
             plays = [i for i, a in enumerate(torch.cat([s["action"] for s in segments])[:-1, 0]) if a > 0]
             shown = [bool((used[i + 1] & (zone[i + 1] != 2) & (own[i + 1] == 1)).any()) for i in plays]
