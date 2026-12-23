@@ -192,7 +192,8 @@ def test_account_levels_and_opponent_cards():
     assert sample_opponent_deck(rng, ACCOUNT_DECK, (0, 0, 1)) != ACCOUNT_DECK
 
 
-def test_ppo_collection_with_the_account_deck(local_engine, tmp_path, monkeypatch):
+@pytest.mark.parametrize("where", ["cpu", "server"])
+def test_ppo_collection_with_the_account_deck(local_engine, tmp_path, monkeypatch, where):
     """Every stream gets its quota, and the rewards of delayed plays add up to the change in potential."""
     import torch
 
@@ -203,18 +204,25 @@ def test_ppo_collection_with_the_account_deck(local_engine, tmp_path, monkeypatc
         pytest.skip("local Everlight model is missing")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
     args = train_ppo._parser().parse_args(
-        ["--base", str(base), "--out", str(tmp_path), "--actors", "1", "--envs", "2", "--actor-device", "cpu",
-         "--no-bf16", "--decisions-per-actor", "320", "--no-vision-noise", "--league", "0.5", "0.5", "0", "0",
+        ["--base", str(base), "--out", str(tmp_path), "--actors", "2", "--envs", "2", "--actor-device", where,
+         "--no-bf16", "--decisions-per-actor", "320", "--no-vision-noise", "--league", "0.4", "0.3", "0.3", "0",
          "--gamma", "1", "--account-deck", "--live-delay", "--live-levels", "1"])
     settings = train_ppo._build_settings(args)
-    net = train_ppo.load_firstlight_model(base, bundle=train_ppo.load_catalog_bundle(), device=torch.device("cpu"))
+    bundle, device = train_ppo.load_catalog_bundle(), torch.device("cpu")
+    net = train_ppo.load_firstlight_model(base, bundle=bundle, device=device)
     weights = tmp_path / "current.pt"
     torch.save({name: value.clone() for name, value in net.state_dict().items()}, weights)
     actors = train_ppo._spawn_actors(settings, tmp_path)
     try:
         train_ppo._wait_ready(actors, 120)
-        actors[0].conn.send((3, str(weights), [], True))
-        artifact = train_ppo._recv_results(actors, 200)[0][0]
+        snapshot = tmp_path / "snapshot-1.pt"
+        torch.save({"model_state_dict": torch.load(weights, weights_only=True)}, snapshot)
+        server = train_ppo._policy_server(net, settings, bundle, device) if where == "server" else None
+        if server:
+            server.start_iteration(3, [str(snapshot)])
+        for actor in actors:
+            actor.conn.send((3, str(weights), [str(snapshot)], True))
+        artifact = (server.serve(actors, 200) if server else train_ppo._recv_results(actors, 200))[1][0]
     finally:
         train_ppo._shutdown(actors)
     data = torch.load(artifact, map_location="cpu", weights_only=False)
@@ -233,10 +241,14 @@ def test_ppo_collection_with_the_account_deck(local_engine, tmp_path, monkeypatc
             with torch.no_grad():
                 replayed = train_ppo._replay_minibatch(net, segments, settings, torch.device("cpu"))
             assert (replayed["logp"] - replayed["old_logp"]).abs()[replayed["valid"]].max() < 1e-3
+            # The reference is the same network here, so its memory must match too.
+            assert train_ppo._reference_kl_tensor(segments, replayed, torch.device("cpu")).abs().max() < 1e-3
         played += sum(int((s["action"][:, 0] > 0).sum()) for s in segments)
         if any(bool(s["done"].any()) for s in segments):
             continue
         end = stream["bootstrap"]
-        potential = settings["hp_shaping"] * float(end[1:4].mean() - end[12:15].mean())
+        own, other = end[1:4], end[12:15]
+        crowns = int((other == 0).sum()) - int((own == 0).sum())
+        potential = settings["hp_shaping"] * float(own.mean() - other.mean()) + settings["crown_shaping"] * crowns / 3
         assert sum(float(s["reward"].sum()) for s in segments) == pytest.approx(potential, abs=1e-4)
     assert played

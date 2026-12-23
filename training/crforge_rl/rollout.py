@@ -32,6 +32,7 @@ from .decks import (
     sample_opponent_deck,
 )
 from .duel import DECISION_TICKS, INSTALL, ROOT, TABLES, DeckRowCache, _engine_module
+from .inference_server import ask
 from .live_conditions import DELAYS, Conditions, LevelSampler, busy, give
 from .ppo_core import atomic_save, first_distribution, first_step, shaped_reward
 from .sim_policy import BatchedFirstLight, MaskStats, WAIT, encode_play, project_play
@@ -256,7 +257,9 @@ def _prefix_step(step, count: int):
 
 
 def _commands(rows, step, stats):
-    packed = torch.cat((step.action, step.grid[:, None], step.legal[:, None]), 1).cpu().tolist()
+    """Hand each row's sampled action to its battle. ``step`` may be the packed rows themselves."""
+    packed = step if isinstance(step, list) else torch.cat(
+        (step.action, step.grid[:, None], step.legal[:, None]), 1).cpu().tolist()
     valid, has_legal = [], []
     for (m, side, batch), (gate, c, cell, grid, legal) in zip(rows, packed, strict=True):
         v, adapter = m.vector, m.memory[side].adapter
@@ -313,13 +316,15 @@ def _new_game(match, kind, snapshot, seed, rng, settings, deck_counts, extras):
 
 
 def collect(matches, names, pools, settings, models, paths, rng, actor, iteration, pipe, record_policy,
-            deck_counts=None, extras=None):
+            deck_counts=None, extras=None, served=False):
     """Collect each match's quota of learner decisions.
 
     With reaction delays a chosen card is played 1 to 3 ticks later and the seat neither
     looks nor thinks meanwhile, so a decision lasts until the seat is free again and
-    carries the reward of all its ticks.
+    carries the reward of all its ticks. With ``served`` the trainer runs the networks and
+    keeps the recurrent states; see inference_server.
     """
+    env_of = {id(m): i for i, m in enumerate(matches)}
     device = next(models["current"].parameters()).device
     bf16 = settings["bf16"]
     snapshot_path, snapshots = paths
@@ -353,13 +358,13 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
         tick_start = perf_counter()
         active = [(i, m) for i, m in enumerate(matches) if completed[i] < limits[i]]
         groups = defaultdict(list)
-        learned, first_rows = [], []
+        learned, first_rows, new_games = [], [], set()
         for i, m in active:
             if m.done:
                 kind = rng.choices(OPPONENTS, weights=settings["league"], k=1)[0]
                 if kind == "snapshot" and not snapshots:
                     kind = "everlight"
-                if kind == "snapshot" and not any(other.snapshot and not other.done for other in matches):
+                if kind == "snapshot" and not served and not any(other.snapshot and not other.done for other in matches):
                     picked = rng.choice(snapshots)
                     if picked != active_snapshot:
                         net = models.get("snapshot")
@@ -381,6 +386,7 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                                      + actor * len(matches) + i)
                 _new_game(m, kind, active_snapshot if kind == "snapshot" else None, seed, rng, settings,
                           deck_counts, extras)
+                new_games.update((id(m), side) for side in range(2))
             m.vector.actions.fill(WAIT)
             other = 1 - m.seat
             if not busy(m.reactions, m.seat):
@@ -398,7 +404,29 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
         timing["encode_and_reset"] += perf_counter() - tick_start
         tick_start = perf_counter()
         initial = {}
-        if record_policy and first_rows:
+        if served:
+            rows = [(*row, kind) for kind, group in groups.items() for row in group]
+            learner_keys = {(id(m), side) for m, side, _ in learned}
+            wanted = {(id(m), m.seat) for m in first_rows} if record_policy else set()
+            if rows:
+                reply = ask(pipe, rows, envs=env_of, learners=learner_keys, fresh=new_games, want=wanted,
+                            reference=need_ref)
+                valid, has_legal = _commands([row[:3] for row in rows], reply.packed.tolist(), mask_stats)
+                keys = [(id(m), side) for m, side, _, _ in rows]
+                order = [j for j, key in enumerate(keys) if key in learner_keys]
+                learned = [rows[j][:3] for j in order]
+                if learned:
+                    action = torch.from_numpy(reply.packed[order, :3].copy())
+                    numbers = torch.from_numpy(reply.numbers.copy())
+                    ref_cpu = None if reply.reference is None else torch.from_numpy(reply.reference.copy())
+                    learner_valid = [valid[j] for j in order]
+                    learner_legal = [has_legal[j] for j in order]
+                wanted_ids = [key[0] for key in keys if key in wanted]
+                initial = {key: RecurrentPolicyStateV4(hidden=torch.from_numpy(reply.hidden[j:j + 1].copy()),
+                                                       cell=torch.from_numpy(reply.cell[j:j + 1].copy()))
+                           for j, key in enumerate(wanted_ids)}
+            groups = {}
+        if record_policy and first_rows and not served:
             states = [m.memory[m.seat].recurrent for m in first_rows]
             hidden_cpu = torch.cat([s.hidden for s in states], dim=0).to("cpu")
             cell_cpu = torch.cat([s.cell for s in states], dim=0).to("cpu")
@@ -408,10 +436,11 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
 
         # Learner and any "current"-opponent rows share one forward.
         current_group = groups.pop("current", [])
+        local = learned and not served
         if current_group:
             step = _infer(models["current"], device, current_group, bf16=bf16)
             valid, has_legal = _commands(current_group, step, mask_stats)
-        if learned:
+        if local:
             ix = torch.tensor([j for j, (m, side, _) in enumerate(current_group) if side == m.seat],
                               device=device)
             action_gpu = step.action.index_select(0, ix)
@@ -428,8 +457,9 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
             step_o = _infer(models[kind], device, group, bf16=bf16)
             _commands(group, step_o, mask_stats)
 
-        ref_cpu = None
-        if need_ref and learned:
+        if not served:
+            ref_cpu = None
+        if need_ref and local:
             # The fixed Everlight opponent and the Everlight reference share
             # weights: run them as one mixed sample/forced batch.
             n_opp = len(everlight_rows)
@@ -445,7 +475,7 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
         elif everlight_rows:
             step_e = _infer(models["everlight"], device, everlight_rows, bf16=bf16)
             _commands(everlight_rows, step_e, mask_stats)
-        if learned:
+        if local:
             action = action_gpu.cpu()
         timing["inference"] += perf_counter() - tick_start
         tick_start = perf_counter()
@@ -532,7 +562,8 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
 def actor_main(pipe, actor, settings, scratch):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
     torch.set_num_threads(settings["actor_threads"])
-    device = torch.device(settings["actor_device"])
+    served = settings["actor_device"] == "server"
+    device = torch.device("cpu" if served else settings["actor_device"])
     seed = settings["seed"] + 1_000_003 * actor
     torch.manual_seed(seed)
     rng = random.Random(seed)
@@ -542,7 +573,9 @@ def actor_main(pipe, actor, settings, scratch):
         bundle = load_catalog_bundle()
         model = load_firstlight_model(settings["base"], bundle=bundle, device=device)
         models = {"current": model}
-        if settings["league"][1] or settings["league"][2] or settings["kl_initial"] or settings["kl_min"]:
+        if served:
+            pass  # The trainer holds every network; this copy only describes the inputs.
+        elif settings["league"][1] or settings["league"][2] or settings["kl_initial"] or settings["kl_min"]:
             models["everlight"] = load_firstlight_model(settings["base"], bundle=bundle, device=device)
             with autocast(device, settings["bf16"]):
                 models["everlight"].refresh_rollout_static_memory()
@@ -578,14 +611,15 @@ def actor_main(pipe, actor, settings, scratch):
                 torch.manual_seed(iter_seed)
                 rng = random.Random(iter_seed)
                 started = perf_counter()
-                weights = torch.load(weightfile, map_location="cpu", weights_only=True)
-                model.load_state_dict(weights)
-                del weights
-                with autocast(device, settings["bf16"]):
-                    model.refresh_rollout_static_memory()
+                if not served:
+                    weights = torch.load(weightfile, map_location="cpu", weights_only=True)
+                    model.load_state_dict(weights)
+                    del weights
+                    with autocast(device, settings["bf16"]):
+                        model.refresh_rollout_static_memory()
                 load_seconds = perf_counter() - started
                 result, snapshot = collect(matches, names, pools, settings, models, (snapshot, snapshots),
-                                           rng, actor, iteration, pipe, record_policy, deck_counts, extras)
+                                           rng, actor, iteration, pipe, record_policy, deck_counts, extras, served)
                 if result is None:
                     return
                 artifact = Path(scratch) / f"actor-{actor}.pt"

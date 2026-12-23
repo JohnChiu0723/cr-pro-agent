@@ -36,6 +36,7 @@ from cr_agent.policy.firstlight_v4.tensors import (
 )
 
 from .duel import ROOT, engine_unavailable_reason
+from .inference_server import PolicyServer
 from .live_conditions import Conditions
 from .ppo_core import (
     Critic,
@@ -120,7 +121,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--actors", type=int, default=DEFAULTS["actors"])
     parser.add_argument("--envs", type=int, default=DEFAULTS["envs"])
     parser.add_argument("--actor-threads", type=int, default=DEFAULTS["actor_threads"])
-    parser.add_argument("--actor-device", default=DEFAULTS["actor_device"])
+    parser.add_argument("--actor-device", default=DEFAULTS["actor_device"],
+                        help="cuda or cpu: every actor runs its own networks; server: the trainer runs them all")
     parser.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=DEFAULTS["bf16"])
     parser.add_argument("--league", type=float, nargs=4, default=DEFAULTS["league"],
                         help="opponent mix weights: current / everlight / snapshot / scripted")
@@ -259,6 +261,18 @@ def _spawn_actors(settings: dict, scratch: Path) -> list[_Actor]:
         child.close()
         actors.append(_Actor(idx, parent, proc))
     return actors
+
+
+def _policy_server(net, settings: dict, bundle, device: torch.device) -> PolicyServer:
+    def load_snapshot(path, model):
+        model = model or load_firstlight_model(settings["base"], bundle=bundle, device=device)
+        model.load_state_dict(torch.load(path, map_location="cpu", weights_only=True)["model_state_dict"])
+        return model
+
+    reference = load_firstlight_model(settings["base"], bundle=bundle, device=device)
+    with torch.no_grad(), autocast(device, settings["bf16"]):
+        reference.refresh_rollout_static_memory()
+    return PolicyServer(net, reference, settings, device, autocast, load_snapshot)
 
 
 def _wait_ready(actors: list[_Actor], timeout: float) -> None:
@@ -791,6 +805,7 @@ def run(settings: dict) -> int:
     metrics_path = out / "metrics.jsonl"
     metrics_fh = metrics_path.open("a", encoding="utf-8")
 
+    server = _policy_server(net, settings, bundle, device) if settings["actor_device"] == "server" else None
     actors = _spawn_actors(settings, scratch)
     current_path = out / "current.pt"
     interrupted = False
@@ -806,10 +821,16 @@ def run(settings: dict) -> int:
             record_policy = iteration >= settings["critic_warmup"]
             atomic_save(cpu_state(net), current_path)
             collect_start = time.monotonic()
+            if server is not None:
+                net.eval()
+                server.start_iteration(settings["seed"] + 7_000_013 * iteration, [str(p) for p in snapshots])
             for a in actors:
                 a.conn.send((iteration, str(current_path),
                              [str(p) for p in snapshots], record_policy))
-            received = _recv_results(actors, COLLECT_TIMEOUT)
+            received = (_recv_results(actors, COLLECT_TIMEOUT) if server is None
+                        else server.serve(actors, COLLECT_TIMEOUT))
+            if server is not None and device.type == "cuda":
+                torch.cuda.empty_cache()
             wall_seconds = time.monotonic() - collect_start
             stage["collect"] = wall_seconds
 
@@ -920,6 +941,8 @@ def run(settings: dict) -> int:
                 "mask_corrections": agg["mask_corrections"],
                 "mask_stats": agg["mask_stats"],
                 "timing": agg["timing"],
+                "server": None if server is None else
+                {"rows": server.rows, "batches": server.batches, "busy_seconds": server.busy},
                 "stage_seconds": stage,
                 "actor_load_seconds_max": agg["actor_load_seconds_max"],
                 "actor_save_seconds_max": agg["actor_save_seconds_max"],
@@ -971,7 +994,7 @@ def main(argv: list[str] | None = None) -> int:
     conditions = Conditions.from_args(parser, args)
     if args.account_deck and not conditions.live_levels:
         parser.error("--account-deck needs --live-levels")
-    if args.actor_device != "cpu" and not torch.cuda.is_available():
+    if args.actor_device not in ("cpu", "server") and not torch.cuda.is_available():
         print("[train] warning: --actor-device cuda but no CUDA device; actors will fail",
               file=sys.stderr, flush=True)
     if args.out is None:

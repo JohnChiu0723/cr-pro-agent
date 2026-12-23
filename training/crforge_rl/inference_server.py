@@ -1,0 +1,207 @@
+"""One network process for all collection actors.
+
+Actors simulate and encode on the CPU and send every row of a decision tick in one
+request. The trainer answers with whatever requests are waiting as one batch: the
+graphics card is several times faster on a few large batches than on many small ones
+from competing processes. The recurrent states stay here, one slot per seat.
+"""
+
+from __future__ import annotations
+
+import random
+import time
+from dataclasses import fields, is_dataclass
+from multiprocessing import connection
+from typing import NamedTuple
+
+import numpy as np
+import torch
+
+from cr_agent.policy.firstlight_v4.tensors import (
+    RecurrentPolicyStateV4,
+    _map_tensors,
+    concatenate_padded_tensor_records,
+)
+from .ppo_core import first_distribution, first_step
+
+LEARNER, CURRENT, EVERLIGHT, SNAPSHOT = range(4)
+KINDS = {"current": CURRENT, "everlight": EVERLIGHT, "snapshot": SNAPSHOT}
+REF_SIDE = 2
+
+
+class Request(NamedTuple):
+    obs: object  # one record with NumPy leaves, all rows
+    env: np.ndarray
+    side: np.ndarray
+    kind: np.ndarray
+    fresh: np.ndarray  # first decision of a battle: start from an empty memory
+    want: np.ndarray  # return the memory before this decision
+    reference: bool
+
+
+class Reply(NamedTuple):
+    packed: np.ndarray  # [rows, 5]: gate, candidate, cell, grid, legal
+    numbers: np.ndarray  # [learners, 4]: log prob, play prob, entropy, candidate log prob
+    reference: np.ndarray | None  # [learners, logits]
+    hidden: np.ndarray
+    cell: np.ndarray
+
+
+def _from_numpy(value):
+    if isinstance(value, np.ndarray):
+        return torch.from_numpy(value)
+    if is_dataclass(value):
+        return type(value)(**{f.name: _from_numpy(getattr(value, f.name)) for f in fields(value)})
+    return value
+
+
+def ask(pipe, rows, *, envs, learners, fresh, want, reference) -> Reply:
+    """Actor side: ``rows`` are ``(match, side, observation, kind)``."""
+    obs = concatenate_padded_tensor_records(tuple(row[2] for row in rows))
+    ids = [(id(m), side) for m, side, _, _ in rows]
+    pipe.send(("infer", Request(
+        _map_tensors(obs, lambda x: x.numpy()),
+        np.array([envs[id(m)] for m, *_ in rows]), np.array([row[1] for row in rows]),
+        np.array([LEARNER if key in learners else KINDS[row[3]] for key, row in zip(ids, rows, strict=True)]),
+        np.array([key in fresh for key in ids]), np.array([key in want for key in ids]), reference,
+    )))
+    reply = pipe.recv()
+    if reply == "stop":
+        raise EOFError("trainer stopped during collection")
+    return reply
+
+
+class PolicyServer:
+    def __init__(self, net, reference, settings, device, autocast, load_snapshot):
+        self.net, self.reference, self.device = net, reference, device
+        self.autocast = lambda: autocast(device, settings["bf16"])
+        self.load_snapshot, self.snapshot, self.snapshot_path = load_snapshot, None, None
+        self.envs = settings["envs"]
+        empty = net.initial_state(settings["actors"] * self.envs * 3, device=device)
+        self.hidden, self.cell = empty.hidden, empty.cell
+        self.rows = self.batches = 0
+        self.busy = 0.
+
+    @torch.no_grad()
+    def start_iteration(self, seed, snapshots) -> None:
+        torch.manual_seed(seed)
+        with self.autocast():
+            self.net.refresh_rollout_static_memory()
+        if snapshots:
+            picked = random.Random(seed).choice(snapshots)
+            if picked != self.snapshot_path:
+                self.snapshot = self.load_snapshot(picked, self.snapshot)
+                with self.autocast():
+                    self.snapshot.refresh_rollout_static_memory()
+                self.snapshot_path = picked
+        self.rows = self.batches = 0
+        self.busy = 0.
+
+    def _run(self, net, obs, slots, action=None, sample_rows=None):
+        state = RecurrentPolicyStateV4(hidden=self.hidden[slots], cell=self.cell[slots])
+        with self.autocast():
+            if action is None:
+                step = first_step(net, obs, state)
+            else:
+                step = first_distribution(net, obs, net(obs, state, validate=False), action=action,
+                                          sample_rows=sample_rows)
+        self.hidden[slots], self.cell[slots] = step.state.hidden.float(), step.state.cell.float()
+        return step
+
+    @torch.no_grad()
+    def answer(self, requests: list[tuple[int, Request]]) -> list[Reply]:
+        """Reply to several actors' requests, run as one batch."""
+        started = time.perf_counter()
+        device = self.device
+        obs = concatenate_padded_tensor_records(tuple(
+            _from_numpy(r.obs) for _, r in requests)).to(device)
+
+        def joined(name):
+            return torch.from_numpy(np.concatenate([getattr(r, name) for _, r in requests]))
+
+        kind = joined("kind")
+        base = torch.from_numpy(np.concatenate([actor * self.envs + r.env for actor, r in requests])) * 3
+        slots, refs = (base + joined("side")).to(device), (base + REF_SIDE).to(device)
+        fresh, want = joined("fresh").to(device), joined("want").to(device)
+        for table in (self.hidden, self.cell):
+            table[slots[fresh]] = 0.
+            table[refs[fresh & (kind == LEARNER).to(device)]] = 0.
+        before = torch.stack((self.hidden[slots[want]], self.cell[slots[want]])).cpu().numpy()
+
+        def rows_of(*kinds):
+            return torch.nonzero(sum(kind == k for k in kinds)).flatten().to(device)
+
+        packed = torch.zeros((len(kind), 5), dtype=torch.long, device=device)
+
+        def record(rows, step, count=None):
+            packed[rows] = torch.cat((step.action, step.grid[:, None], step.legal[:, None]), 1)[:count]
+
+        numbers = logits = None
+        current, learners = rows_of(LEARNER, CURRENT), rows_of(LEARNER)
+        if len(current):
+            step = self._run(self.net, obs.index_select(current), slots[current])
+            record(current, step)
+            value = torch.stack((step.log_prob, step.gate[:, 1].exp(), step.entropy,
+                                 step.candidate.gather(1, step.action[:, 1:2]).squeeze(1)), dim=1)
+            numbers = value[(kind == LEARNER).to(device)[current]].float().cpu().numpy()
+        rows = rows_of(SNAPSHOT)
+        if len(rows):
+            record(rows, self._run(self.snapshot, obs.index_select(rows), slots[rows]))
+        # The fixed opponent and the reference are the same network: one mixed batch.
+        rows = rows_of(EVERLIGHT)
+        reference = requests[0][1].reference
+        if len(rows) or (reference and len(learners)):
+            opponents = len(rows)
+            joint = torch.cat((rows, learners)) if reference else rows
+            where = torch.cat((slots[rows], refs[learners])) if reference else slots[rows]
+            sample = torch.arange(len(joint), device=device) < opponents
+            step = self._run(self.reference, obs.index_select(joint), where, packed[joint, :3], sample)
+            record(rows, step, opponents)
+            if reference:
+                logits = torch.cat((step.gate, step.candidate, step.location), dim=1)[opponents:].float().cpu().numpy()
+        packed = packed.cpu().numpy()
+        replies, at, learner_at, want_at = [], 0, 0, 0
+        for _, r in requests:
+            n, k, w = len(r.kind), int((r.kind == LEARNER).sum()), int(r.want.sum())
+            replies.append(Reply(
+                packed[at:at + n], None if numbers is None else numbers[learner_at:learner_at + k],
+                None if logits is None else logits[learner_at:learner_at + k],
+                before[0, want_at:want_at + w], before[1, want_at:want_at + w]))
+            at, learner_at, want_at = at + n, learner_at + k, want_at + w
+        self.rows += len(kind)
+        self.batches += 1
+        self.busy += time.perf_counter() - started
+        return replies
+
+    def serve(self, actors, timeout: float) -> dict[int, tuple]:
+        """Answer requests until every actor has sent its result; same return as ``_recv_results``."""
+        deadline = time.monotonic() + timeout
+        received = {}
+        by_conn = {a.conn: a for a in actors}
+        while len(received) < len(actors):
+            if time.monotonic() > deadline:
+                raise TimeoutError("actor collection timed out")
+            waiting = []
+            for conn in connection.wait([a.conn for a in actors if a.idx not in received], timeout=1.):
+                actor = by_conn[conn]
+                try:
+                    name, value = conn.recv()
+                except EOFError:
+                    raise RuntimeError(f"actor {actor.idx} exited during collection") from None
+                if name == "infer":
+                    waiting.append((actor, value))
+                elif name == "result":
+                    received[actor.idx] = value
+                elif name == "error":
+                    raise RuntimeError(f"actor {actor.idx} failed during collection:\n{value}")
+                else:
+                    raise RuntimeError(f"actor {actor.idx} sent unexpected message {name!r}")
+            if waiting:
+                replies = self.answer([(actor.idx, request) for actor, request in waiting])
+                for (actor, _), reply in zip(waiting, replies, strict=True):
+                    actor.conn.send(reply)
+            else:
+                for a in actors:
+                    if a.idx not in received and a.proc.exitcode is not None and not a.conn.poll():
+                        raise RuntimeError(f"actor {a.idx} process exited with code {a.proc.exitcode}")
+        return received
