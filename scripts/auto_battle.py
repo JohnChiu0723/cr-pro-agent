@@ -43,9 +43,10 @@ def child_command(play_command: list[str], run_dir: Path, training: Path | None 
     args = list(play_command[play_command.index("scripts/run_live.py"):])
     args[args.index("--metrics-log") + 1] = str(run_dir / "metrics.jsonl")
     if training is not None:
-        if "--follow-training" in args:
-            at = args.index("--follow-training")
-            del args[at:at + 2]
+        for name in ("--follow-training", "--deck-training"):
+            if name in args:
+                at = args.index(name)
+                del args[at:at + 2]
         args += ["--follow-training", str(training)]
     if policy_device is not None:
         args += ["--policy-device", policy_device]

@@ -43,6 +43,24 @@ def read_adopted(out: str | Path) -> TrainedModel | None:
     return TrainedModel(number, path, win_rate)
 
 
+def training_for(deck, general: str | Path, special: str | Path | None) -> Path:
+    """這副牌有專練的版本就用專練的目錄，否則用通用的。專練目錄的 state.json 用 deck 寫明是哪 8 張。"""
+    if special is not None and deck and read_adopted(special) is not None:
+        trained_deck = json.loads((Path(special) / "state.json").read_text(encoding="utf-8")).get("deck") or ()
+        if set(trained_deck) == set(deck):
+            return Path(special)
+    return Path(general)
+
+
+def read_last_deck(path: str | Path) -> tuple[str, ...]:
+    """上次認出的 8 張牌；沒有紀錄或讀不懂就回空的。"""
+    try:
+        deck = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return ()
+    return tuple(deck) if isinstance(deck, list) and len(deck) == 8 else ()
+
+
 def describe_model(policy, path: str | Path, trained: TrainedModel | None = None) -> dict:
     """實際載入的模型：讀的是記憶體裡的網路，不是設定檔寫的值。"""
     adapter = getattr(getattr(policy, "net", None), "play_adapter", None)
@@ -80,6 +98,11 @@ class ModelFollower:
         self._next_poll = 0.0
         self._stamp: int | None = None
 
+    def follow(self, out: str | Path) -> None:
+        """改跟另一個訓練目錄，下次檢查時載入它採用的版本。"""
+        if Path(out) != self.out:
+            self.out, self._job, self._stamp, self._next_poll = Path(out), None, None, 0.0
+
     def poll(self, now: float) -> tuple[TrainedModel, object] | None:
         """有新模型可換時回傳 (版本, policy)。載入失敗就留在原版，等下次 state.json 變動再試。"""
         if self._job is not None:
@@ -106,8 +129,8 @@ class ModelFollower:
         if trained is None:
             return None
         self._stamp = stamp
-        if self.current is None or trained.round != self.current.round:
-            print(f"發現新採用的第 {trained.round} 輪模型，背景載入中。", flush=True)
+        if self.current is None or trained.path != self.current.path:
+            print(f"改用 {self.out.name} 第 {trained.round} 輪模型，背景載入中。", flush=True)
             self._job = (trained, self._pool.submit(self._load, trained.path))
         return None
 

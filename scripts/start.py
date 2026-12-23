@@ -28,6 +28,8 @@ DETECTOR_REL = Path("runs") / "detector_real" / "detector_v2.pt"
 EXTRA_DETECTOR_REL = Path("runs") / "detector_real" / "detector_v3_new_units.pt"
 DEFAULT_POLICY_WEIGHTS = "models/firstlight/everlight.pt"
 TRAIN_OUT = Path("runs") / "crforge" / "lookahead_v1"
+# 專練一副牌的成果；實戰認出是那副牌時改用這裡的版本。
+DECK_TRAIN_OUT = Path("runs") / "crforge" / "account"
 TRAIN_BASE = "runs/crforge/base/everlight_sharp.pt"
 STAGE_NAMES = {
     "bootstrap": "建立起始資料", "collect": "收集局面", "distill": "蒐集後比較並學習出法",
@@ -229,7 +231,7 @@ def build_run_live_command(
         f"{float(config.get('temperature', 0.0)):g}",
     ]
     if follow:
-        command += ["--follow-training", TRAIN_OUT.as_posix()]
+        command += ["--follow-training", TRAIN_OUT.as_posix(), "--deck-training", DECK_TRAIN_OUT.as_posix()]
     deck = config.get("deck")
     if deck:
         command += ["--deck", ",".join(str(name) for name in deck)]

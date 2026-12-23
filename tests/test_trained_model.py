@@ -19,7 +19,13 @@ sys.path.insert(0, str(ROOT / "src"))
 
 from cr_agent.perception.auto_deck import RELEARN_VOTES, VOTES, AutoDeckClassifier  # noqa: E402
 from cr_agent.perception.hud_reader import CardClassifier  # noqa: E402
-from cr_agent.policy.trained_model import ModelFollower, TrainedModel, read_adopted  # noqa: E402
+from cr_agent.policy.trained_model import (  # noqa: E402
+    ModelFollower,
+    TrainedModel,
+    read_adopted,
+    read_last_deck,
+    training_for,
+)
 
 DECK = ("archers", "arrows", "fireball", "giant", "knight", "mini_pekka", "minions", "musketeer")
 
@@ -93,6 +99,35 @@ def test_follower_loads_each_new_round_once_and_survives_a_bad_file(tmp_path):
         follower.close()
 
 
+def test_the_deck_decides_which_training_is_used(tmp_path):
+    general, special = tmp_path / "general", tmp_path / "account"
+    _adopt(general, 2)
+    assert training_for(DECK, general, special) == general  # 專練目錄還不存在
+    _adopt(special, 2)
+    assert training_for(DECK, general, special) == general  # 沒寫是哪副牌
+    (special / "state.json").write_text(json.dumps({"best_round": 2, "deck": sorted(DECK, reverse=True)}))
+    assert training_for(DECK, general, special) == special
+    assert training_for(DECK[:7] + ("zap",), general, special) == training_for((), general, special) == general
+    assert training_for(DECK, general, None) == general
+
+    last = tmp_path / "last_deck.json"
+    assert read_last_deck(last) == ()
+    last.write_text(json.dumps(DECK))
+    assert read_last_deck(last) == DECK
+
+    follower = ModelFollower(general, lambda path: path.parent.parent.name, read_adopted(general))
+    try:
+        assert follower.poll(0.0) is None
+        follower.follow(general)
+        assert follower.poll(1.0) is None
+        follower.follow(special)  # 輪次同樣是 2，也要換
+        assert _wait(follower, 2.0)[1] == "account" and follower.current.path.parts[-3] == "account"
+        follower.follow(general)
+        assert _wait(follower, 3.0)[1] == "general"
+    finally:
+        follower.close()
+
+
 def test_best_command_points_at_the_immutable_round_and_follows(tmp_path):
     start = _script("start")
     out = tmp_path / start.TRAIN_OUT
@@ -102,6 +137,7 @@ def test_best_command_points_at_the_immutable_round_and_follows(tmp_path):
     command = start.build_run_live_command(config, "live", root=tmp_path)
     assert command[command.index("--firstlight-weights") + 1] == "runs/crforge/lookahead_v1/round-2/policy.pt"
     assert command[command.index("--follow-training") + 1] == "runs/crforge/lookahead_v1"
+    assert command[command.index("--deck-training") + 1] == "runs/crforge/account"
     assert not any("best.pt" in part for part in command)
     pinned = start.build_run_live_command(config | {"policy_weights": "runs/x.pt"}, "live", root=tmp_path)
     assert "--follow-training" not in pinned

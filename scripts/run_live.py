@@ -34,7 +34,14 @@ from cr_agent.policy.bc_policy import BCPolicy
 from cr_agent.policy.firstlight_policy import FirstLightPolicy, available_firstlight, firstlight_weights
 from cr_agent.policy.rule_policy import RulePolicy
 from cr_agent.policy.tactical_guard import TacticalGuard
-from cr_agent.policy.trained_model import ModelFollower, describe_model, format_model, read_adopted
+from cr_agent.policy.trained_model import (
+    ModelFollower,
+    describe_model,
+    format_model,
+    read_adopted,
+    read_last_deck,
+    training_for,
+)
 from cr_agent.state.tables import load_arena, load_catalog
 
 
@@ -929,7 +936,10 @@ def _run(args, mumu) -> int:
         MumuCaptureSource(mumu) if args.capture == "mumu"
         else WindowCaptureSource(args.window_title, viewport_crop=arena.viewport_crop)
     )
-    follow = getattr(args, "follow_training", None)
+    general, special = getattr(args, "follow_training", None), getattr(args, "deck_training", None)
+    deck = parse_deck(args.deck, catalog)
+    last_deck = root / "runs" / "last_deck.json"
+    follow = training_for(deck or read_last_deck(last_deck), general, special) if general else None
     trained = read_adopted(follow) if follow else None
     if trained is not None:
         args.firstlight_weights = str(trained.path)
@@ -941,7 +951,6 @@ def _run(args, mumu) -> int:
     if trace_policy is not None:
         trace_policy.trace_enabled = True
     belief = BeliefEngine(catalog.costs(), catalog.evo_map(), catalog.crown_table())
-    deck = parse_deck(args.deck, catalog)
     classifier = build_card_classifier(root / "assets" / "cards")
     hand_reader = LiveCardClassifier(deck, classifier) if deck else AutoDeckClassifier(classifier)
     hud = HudReader(catalog, hand_reader)
@@ -1058,6 +1067,11 @@ def _run(args, mumu) -> int:
                 if not deck and hand_reader.deck != engine.own_deck:
                     engine.own_deck = hand_reader.deck
                     print("認出牌組：" + (", ".join(engine.own_deck) or "手牌和原本不同，重新辨識中"), flush=True)
+                    if len(engine.own_deck) == 8:
+                        last_deck.parent.mkdir(parents=True, exist_ok=True)
+                        last_deck.write_text(json.dumps(engine.own_deck), encoding="utf-8")
+                        if follower is not None:
+                            follower.follow(training_for(engine.own_deck, general, special))
                 if not deck:
                     hand_reader.learning = engine.in_battle
                 result = tick_match(engine, match_clock, frame, time.perf_counter())
@@ -1234,6 +1248,12 @@ def build_parser() -> argparse.ArgumentParser:
         metavar="DIR",
         help="訓練輸出目錄。載入目前採用的 round-N/policy.pt，並在兩局之間換上新採用的版本；"
         "還沒有採用版本時用 --firstlight-weights。",
+    )
+    parser.add_argument(
+        "--deck-training",
+        default=None,
+        metavar="DIR",
+        help="專練一副牌的目錄。這局（或上次認出）的牌組就是那副牌時，改跟這個目錄。",
     )
     parser.add_argument(
         "--pure-model",

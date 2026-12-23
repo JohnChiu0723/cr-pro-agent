@@ -33,6 +33,8 @@ else:
     from launcher_cards import CardBook
     from launcher_data import open_shared, read_matches, read_shared, rows, stage_progress
 
+from cr_agent.policy.trained_model import read_adopted, read_last_deck, training_for  # noqa: E402  (start sets the path)
+
 CODE_ROOT = Path(__file__).resolve().parents[1]
 UI = CODE_ROOT / "scripts/launcher_ui"
 NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
@@ -251,6 +253,10 @@ class Launcher:
     def play_config(self, config, best_round):
         if config["policy_weights"] != "best":
             return config
+        deck = config["deck"] or read_last_deck(self.root / "runs/last_deck.json")
+        out = training_for(deck, self.base, self.root / start.DECK_TRAIN_OUT)
+        if out != self.base:
+            return {**config, "policy_weights": read_adopted(out).path.relative_to(self.root).as_posix()}
         if type(best_round) is int and best_round >= 0:
             weight = self.base / f"round-{best_round}/policy.pt"
             if weight.is_file():
