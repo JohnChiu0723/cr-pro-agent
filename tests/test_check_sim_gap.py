@@ -14,7 +14,7 @@ FRAME = .05
 
 def _row(t, *, hand="giant", play=False, units=()):
     return {
-        "screen": "battle", "elapsed_s_exact": t, "own_elixir": min(9., 1 + .357 * t), "phase": 1,
+        "screen": "battle", "elapsed_s_exact": t, "own_elixir": .7 + .9 * min(9, int(t / 2.8 + 1e-9)), "phase": 1,
         "hand": [{"name": hand}], "own_deck": [], "driver_called": play, "units": list(units),
         "engine": {"action": "play" if play else "wait", "slot": 0 if play else None,
                    "target": [3.5, 8.] if play else None},
@@ -44,7 +44,8 @@ def test_known_match_is_recovered(tmp_path):
     assert live["matches"] == ["a"]
     assert live["reaction_s"]["p50"] == pytest.approx(.3)
     assert live["deploy_s"]["p50"] == pytest.approx(1.4)
-    assert live["elixir_per_s"]["1"]["p50"] == pytest.approx(.357, abs=1e-3)
+    assert live["elixir_per_s"]["1"]["p50"] == pytest.approx(1 / 2.8, abs=.01)
+    assert live["elixir_reading_step"]["p50"] == pytest.approx(.9)
     assert live["position_jitter_tiles"]["p50"] == pytest.approx(0, abs=1e-6)
     assert live["unit_dropout"]["share"] == pytest.approx(1 / live["unit_dropout"]["n"])
     walks = live["walk_tiles_per_s"].get("giant")

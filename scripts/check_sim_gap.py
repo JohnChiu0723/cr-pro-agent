@@ -76,22 +76,22 @@ def play_times(rows, out) -> None:
             out["deploy"].append(seen["elapsed_s_exact"] - now)
 
 
-def elixir_slopes(rows, out) -> None:
-    def close(part):
-        if len(part) > 5 and part[-1][0] - part[0][0] >= 3:
-            t, e = np.array(part).T
-            out[phase].append(float(np.polyfit(t, e, 1)[0]))
-
-    part, phase = [], None
+def elixir_steps(rows, out, sizes) -> None:
+    """實戰只讀得到整格，所以量相鄰兩格隔多久；格距另外記，刻度沒對準時不會是 1。"""
+    before, since = None, None
     for row in rows:
         value = row["own_elixir"]
-        if _played(row) or value is None or value >= FULL or row["phase"] != phase or (
-                part and value < part[-1][1] - .5):
-            close(part)
-            part, phase = [], row["phase"]
-        if value is not None and value < FULL and not _played(row):
-            part.append((row["elapsed_s_exact"], value))
-    close(part)
+        if value is None:
+            continue
+        step = 0. if before is None else value - before
+        if abs(step) > .4:
+            now, up = row["elapsed_s_exact"], .7 < step < 1.3
+            if up:
+                sizes.append(step)
+                if since is not None:
+                    out[row["phase"]].append(1 / (now - since))
+            since = now if up else None
+        before = value
 
 
 def track_motion(rows, out) -> None:
@@ -125,7 +125,7 @@ def track_motion(rows, out) -> None:
 
 
 def measure_live(folders) -> dict:
-    plays, slopes = defaultdict(list), defaultdict(list)
+    plays, regen, sizes = defaultdict(list), defaultdict(list), []
     motion = {"missing": 0, "present": 0, "jitter": [], "walk": defaultdict(list)}
     decks, used = set(), []
     for folder in folders:
@@ -138,7 +138,7 @@ def measure_live(folders) -> dict:
             continue
         used.append(folder.name)
         play_times(rows, plays)
-        elixir_slopes(rows, slopes)
+        elixir_steps(rows, regen, sizes)
         track_motion(rows, motion)
         decks.update(tuple(r["own_deck"]) for r in rows[-1:] if len(r.get("own_deck") or ()) == 8)
     total = motion["missing"] + motion["present"]
@@ -146,7 +146,8 @@ def measure_live(folders) -> dict:
         "matches": used, "decks": sorted(decks),
         "frame_interval_s": spread(plays["frame"]), "reaction_s": spread(plays["reaction"]),
         "deploy_s": spread(plays["deploy"]),
-        "elixir_per_s": {str(k): spread(v) for k, v in sorted(slopes.items(), key=str)},
+        "elixir_per_s": {str(k): spread(v) for k, v in sorted(regen.items(), key=str)},
+        "elixir_reading_step": spread(sizes),
         # 走路途中會被擋或停下打人，取第 75 百分位接近沒受阻的速度
         "walk_tiles_per_s": {name: {"n": len(v), "p75": float(np.percentile(v, 75))}
                              for name, v in sorted(motion["walk"].items()) if len(v) >= MIN_WALKS},
@@ -208,15 +209,15 @@ def measure_sim(decks) -> dict:
             rows, last = cache(decks[0]), None
             vector.reset([0], rows, rows)
             memory = SeatState()
-            # 聖水接近滿就出一張，讓三種倍率都量得到
+            # 開頭量 1 倍，然後都不出牌，免得比賽在 2 倍開始前就分出勝負
             while not vector.dones[0]:
                 state = look(memory)
                 if last is not None and last[0] == state.phase and last[1] < state.own_elixir < FULL:
                     slopes[str(state.phase)].append((state.own_elixir - last[1]) / step_s)
                 last = state.phase, state.own_elixir
                 plays = [wait, wait]
-                if state.own_elixir >= 8:
-                    for side in range(2):  # 雙方都出，比賽才撐得到後面的倍率
+                if state.own_elixir >= 8 and (state.elapsed_s < 20 or state.phase > 1):
+                    for side in range(2):
                         legal = np.flatnonzero(vector.masks[0, side, 1:vector.schema.first_ability]) + 1
                         plays[side] = int(legal[0]) if len(legal) else wait
                 advance(*plays)
@@ -242,6 +243,7 @@ def table(live, sim) -> list[tuple]:
              row("決定到看見單位（秒）", live["deploy_s"], "p50", seen)]
     lines += [row(f"聖水回復 {phase} 倍（每秒）", cell, "p50", (sim.get("elixir_per_s") or {}).get(phase))
               for phase, cell in live["elixir_per_s"].items()]
+    lines.append(row("聖水多 1 點時讀數增加", live["elixir_reading_step"], "p50", 1.))
     lines += [row(f"走速 {name}（格／秒）", cell, "p75", (sim.get("walk_tiles_per_s") or {}).get(name))
               for name, cell in live["walk_tiles_per_s"].items()]
     lines += [row("位置抖動（格）", live["position_jitter_tiles"], "p50", sim.get("position_jitter_tiles")),
