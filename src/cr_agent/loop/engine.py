@@ -25,6 +25,7 @@ from cr_agent.perception.side import PlayClaims
 from cr_agent.perception.tower_bar import TowerBarTracker
 from cr_agent.perception.tracks import DeploymentTracker
 from cr_agent.perception.own_units import allowed_names, keep_possible
+from cr_agent.perception.own_valkyrie import add_own_valkyries
 from cr_agent.perception.unit_tracker import UnitTracker
 from cr_agent.policy.base import Policy
 from cr_agent.policy.rule_policy import MIN_DEPLOY_Y
@@ -278,7 +279,7 @@ class Engine:
             self.claims.observe(units, self.unit_tracker.held, elapsed_s)
             tracked, fresh = self.tracker.update(units)
         else:
-            detections = self.detector.detect(frame)
+            detections = add_own_valkyries(self.detector.detect(frame), image, self.own_deck)
             units = self.unit_tracker.update(
                 keep_possible(
                     [self._unit_from_detection(frame, det) for det in detections],
