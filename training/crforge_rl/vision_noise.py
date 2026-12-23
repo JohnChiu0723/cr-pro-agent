@@ -36,6 +36,7 @@ class NoiseConfig:
     unit_hp_missing_prob: float = 0.12
     enemy_elixir_drift_std_per_sqrt_second: float = 0.11
     enemy_elixir_max_bias: float = 1.8
+    enemy_elixir_min_bias: float | None = None  # None: as far below as above
     hand_slot_missing_prob: float = 0.015
     tower_hp_std_ratio: float = 0.009
 
@@ -46,10 +47,12 @@ class NoiseConfig:
         A recognized unit drops out of 0.6% of frames, far less than the defaults assume, but
         about one played unit in eight was never recognized as itself near where it was put
         (minions 7 of 60, giant 6 of 48, knight 6 of 51, musketeer 0 of 45; archers and
-        mini P.E.K.K.A. were worse).
+        mini P.E.K.K.A. were worse). The opponent's elixir, checked by hand in three matches,
+        was 0.9 to 1.7 off on average and mostly too high, because a missed play is never charged.
         """
         return cls(unit_miss_prob=.004, burst_start_prob=.001, unit_label_error_prob=.002,
-                   unit_lost_prob=.06, unit_mistaken_prob=.08, unit_hp_missing_prob=.02)
+                   unit_lost_prob=.06, unit_mistaken_prob=.08, unit_hp_missing_prob=.02,
+                   enemy_elixir_drift_std_per_sqrt_second=.25, enemy_elixir_min_bias=-1., enemy_elixir_max_bias=3.)
 
     @classmethod
     def disabled(cls) -> NoiseConfig:
@@ -73,6 +76,8 @@ class NoiseConfig:
             raise ValueError("noise probabilities must be in [0, 1]")
         if not all(isfinite(value) and value >= 0 for value in scales):
             raise ValueError("noise scales must be finite and nonnegative")
+        if self.enemy_elixir_min_bias is not None and not -10 <= self.enemy_elixir_min_bias <= 0:
+            raise ValueError("the lowest elixir bias must be between -10 and 0")
         if (
             not isinstance(self.burst_min_frames, int) or not isinstance(self.burst_max_frames, int)
             or not 2 <= self.burst_min_frames <= self.burst_max_frames
@@ -173,7 +178,8 @@ class VisionNoise:
             if dt and config.enemy_elixir_drift_std_per_sqrt_second:
                 self._elixir_bias = _clamp(
                     self._elixir_bias + rng.gauss(0, config.enemy_elixir_drift_std_per_sqrt_second * sqrt(dt)),
-                    -config.enemy_elixir_max_bias, config.enemy_elixir_max_bias,
+                    -config.enemy_elixir_max_bias if config.enemy_elixir_min_bias is None
+                    else config.enemy_elixir_min_bias, config.enemy_elixir_max_bias,
                 )
         self._last_elapsed = elapsed
         interval = state.opponent_elixir
