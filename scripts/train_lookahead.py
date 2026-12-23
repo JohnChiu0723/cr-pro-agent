@@ -4,8 +4,8 @@ Rerun with the same --out, --base, --mark, --pairs and --eval-seed to resume com
 stages. --hours is the budget for this invocation. --proposal-temperature can change
 on resume and applies to new collections. So can --live-delay and --live-levels: they
 apply to new collections and to eval-best, which decides; eval-base then stays at level 11
-without delay, so it continues the earlier rounds' series. --match-pairs and
---gauntlet-pairs can change on resume too. Use one supervisor per OUT; incomplete
+without delay, so it continues the earlier rounds' series. --match-pairs,
+--gauntlet-pairs and --opponent-mix can change on resume too. Use one supervisor per OUT; incomplete
 attempts are kept under each round for diagnostics, not for training.
 """
 from __future__ import annotations
@@ -164,6 +164,8 @@ class Supervisor:
                       "--horizon", args.horizon, "--marks", args.mark,
                       "--proposal-temperature", args.proposal_temperature,
                       "--branch-batch", args.branch_batch]
+            if args.opponent_mix:
+                flags += ["--opponent-mix", *args.opponent_mix, "--past-weights", *self.earlier_versions()]
 
         attempt = self.attempt(round_dir, stage)
         staging = attempt / "data"
@@ -185,6 +187,11 @@ class Supervisor:
         atomic_json(staging / "supervisor-collection.json", result)
         os.replace(staging, target)
         return result, False
+
+    def earlier_versions(self):
+        """The base and every accepted round before the current best."""
+        best = self.state["best_round"]
+        return [self.round_path(k) / "policy.pt" for k in range(best or 1) if k == 0 or self.accepted(k)]
 
     def train(self, round_dir, stage, module, filename, *flags):
         target = round_dir / filename
@@ -428,6 +435,9 @@ def main(argv=None):
                         help="in place of eval-base, play this many pairs against each fixed opponent, e.g. 60")
     parser.add_argument("--match-minutes", type=float, default=60,
                         help="time limit of a sequential match or a gauntlet (default: 60)")
+    parser.add_argument("--opponent-mix", nargs="*", default=[], metavar="STYLE=WEIGHT",
+                        help="opponents in new collections, e.g. self=5 past=2 rush=1 turtle=1 saver=1 "
+                             "(default: self-play only); past means earlier accepted rounds")
     Conditions.add_arguments(parser)
     args = parser.parse_args(argv)
     args.conditions = Conditions.from_args(parser, args)
@@ -443,6 +453,13 @@ def main(argv=None):
         parser.error("--mark must be in [1, horizon]")
     if args.pairs < EVAL_SHARDS or not 0 <= args.eval_seed <= 2**30 - 2 * EVAL_SHARDS:
         parser.error(f"require at least {EVAL_SHARDS} pairs and seed offsets within [0, 2**30)")
+    if args.opponent_mix:
+        from training.crforge_rl.styles import parse_mix  # Imports torch.
+
+        try:
+            parse_mix(args.opponent_mix)
+        except ValueError as exc:
+            parser.error(str(exc))
     if not all(0 <= v <= 10_000 for v in (args.match_pairs, args.gauntlet_pairs)):
         parser.error("--match-pairs and --gauntlet-pairs must be between 0 and 10000")
     if not (math.isfinite(args.match_minutes) and args.match_minutes > 0):

@@ -446,3 +446,20 @@ def test_match_cut_short_by_the_end_of_the_run_is_replayed(fake):
     fake.unfinished, fake.stop_at = False, 2
     assert fake.main(*NEW_CHECKS) == 0
     assert read_json(fake.out / "state.json")["best_round"] == 1
+
+
+def test_opponent_mix_uses_earlier_accepted_versions(fake, capsys):
+    fake.stop_at = 3
+    assert fake.main() == 0  # Round 1 is accepted, round 2 is not.
+    assert not any("--opponent-mix" in flags for _, _, flags in fake.calls)
+    state_path = fake.out / "state.json"
+    state = read_json(state_path)
+    state_path.write_text(json.dumps(state | {"best_round": 2}), encoding="utf-8")
+    fake.calls.clear()
+    assert fake.main("--opponent-mix", "self=5", "past=2") == 0
+    flags = fake.calls[0][2]
+    assert flags["--opponent-mix"] == ["self=5", "past=2"]
+    assert [Path(p).parent.name for p in flags["--past-weights"]] == ["round-0", "round-1"]
+    with pytest.raises(SystemExit):
+        fake.main("--opponent-mix", "nobody=1")
+    assert "unknown or repeated opponent style" in capsys.readouterr().err

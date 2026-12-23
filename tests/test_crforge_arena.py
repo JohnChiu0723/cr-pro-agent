@@ -190,6 +190,7 @@ def test_router_gives_every_row_its_own_version():
         router.card(dec[:2], memory[:2])
 
     a, b = PlayAdapter(2, support=.01), PlayAdapter(2, support=.3)
+    b.support_power.fill_(.5)  # Each version keeps its own settings.
     router = VersionRouter([a, copy.deepcopy(b)])
     logp = torch.tensor([[.6, .3, .1]] * 3).log()
     delta = torch.tensor([[0., 1., 2.]] * 3)
