@@ -40,7 +40,7 @@ STYLES = {
     "rush": Style(gate_bias=1.5, row_bias=0.35),
     # Plays rarely and deep in its own half.
     "turtle": Style(gate_bias=-0.7, row_bias=-0.35),
-    # Saves up, then sends everything as one push.
+    # Holds back until the bar is nearly full, so it always has an answer ready.
     "saver": Style(gate_bias=1.0, save_until=8.0),
 }
 NAMES = (SELF, PAST, *STYLES, SCRIPTED)
