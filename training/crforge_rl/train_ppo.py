@@ -837,6 +837,9 @@ def run(settings: dict) -> int:
                 policy = _train_policy(net, policy_opt, segments, settings, device, iteration,
                                        policy_step=policy_step)
                 policy_step = policy["policy_step"]
+                if device.type == "cuda":
+                    # The update's cached memory is idle during collection; actors need it.
+                    torch.cuda.empty_cache()
                 stage["policy"] = time.monotonic() - started
                 if policy["ratio_mean"] is not None and policy["ratio_mean"] > 0.02:
                     ratio_warning = True
