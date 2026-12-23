@@ -142,7 +142,10 @@
         <h2>全部卡牌<span id="card-count"></span></h2>
         <div class="filters"><input type="search" id="search" placeholder="搜尋卡名" aria-label="搜尋卡名">
           <select id="cost-filter" aria-label="聖水費用"><option value="">全部費用</option></select>
-          <select id="type-filter" aria-label="卡牌類型"><option value="">全部類型</option><option value="troop">部隊</option><option value="spell">法術</option><option value="building">建築</option><option value="tower_troop">塔部隊</option></select></div>
+          <select id="type-filter" aria-label="卡牌類型"><option value="">全部類型</option><option value="troop">部隊</option><option value="spell">法術</option><option value="building">建築</option></select>
+          <select id="own-filter" aria-label="擁有狀態"><option value="">全部狀態</option><option value="owned">已擁有</option><option value="missing">未擁有</option><option value="new">新卡</option></select>
+          <span class="spring"></span><span id="card-check" class="dim" role="status"></span>
+          <button class="mutates" id="check-cards" disabled>檢查新卡</button><button class="mutates" id="mark-owned" aria-pressed="false" disabled>標記已擁有</button></div>
         <div class="library-scroll"><div id="card-grid" class="card-grid"></div><p id="card-empty" class="dim" hidden>沒有符合的卡牌。</p></div>
       </section>
     </section>
