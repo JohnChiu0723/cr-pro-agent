@@ -861,16 +861,52 @@ def _release_pressed_inputs() -> None:
         user32.keybd_event(vk, 0, 0x0002, 0)
 
 
-def emergency_stop_requested() -> bool:
-    """F12，或游標在主螢幕左上角 (0, 0)。"""
+STOP_HOLD_S = 0.8
+
+
+class EmergencyStop:
+    """F12 或游標停在主螢幕左上角，要持續 STOP_HOLD_S 才算。
+
+    只看一瞬間會誤判：滑鼠滑進左邊的螢幕、別的程式用 F12，都曾可能中斷對戰。
+    """
+
+    def __init__(self, signal, clock=time.monotonic) -> None:
+        self._signal, self._clock = signal, clock
+        self._since: float | None = None
+
+    def __call__(self) -> bool:
+        reason = self._signal()
+        if reason is None:
+            self._since = None
+            return False
+        now = self._clock()
+        if self._since is None:
+            self._since = now
+        if now - self._since < STOP_HOLD_S:
+            return False
+        print(f"緊急停止原因：{reason}", flush=True)
+        return True
+
+
+def _stop_signal() -> str | None:
     if sys.platform != "win32":
-        return False
+        return None
     user32 = ctypes.windll.user32
     if user32.GetAsyncKeyState(0x7B) & 0x8000:
-        return True
+        return "F12"
     point = wintypes.POINT()
-    user32.GetCursorPos(ctypes.byref(point))
-    return point.x <= 0 and point.y <= 0
+    # 桌面鎖定或切換時會失敗，座標留在 (0, 0)，不能當成使用者移到角落。
+    if user32.GetCursorPos(ctypes.byref(point)) and point.x == 0 and point.y == 0:
+        return "游標停在主螢幕左上角"
+    return None
+
+
+_emergency_stop = EmergencyStop(_stop_signal)
+
+
+def emergency_stop_requested() -> bool:
+    """使用者按住 F12，或把游標停在主螢幕左上角 (0, 0) 約 1 秒。"""
+    return _emergency_stop()
 
 
 def _send_mouse(user32, dx: int, dy: int, flags: int) -> None:
