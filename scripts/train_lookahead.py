@@ -4,8 +4,9 @@ Rerun with the same --out, --base, --mark, --pairs and --eval-seed to resume com
 stages. --hours is the budget for this invocation. --proposal-temperature can change
 on resume and applies to new collections. So can --live-delay and --live-levels: they
 apply to new collections and to eval-best, which decides; eval-base then stays at level 11
-without delay, so it continues the earlier rounds' series. Use one supervisor per OUT;
-incomplete attempts are kept under each round for diagnostics, not for training.
+without delay, so it continues the earlier rounds' series. --match-pairs and
+--gauntlet-pairs can change on resume too. Use one supervisor per OUT; incomplete
+attempts are kept under each round for diagnostics, not for training.
 """
 from __future__ import annotations
 
@@ -35,6 +36,7 @@ STAGE_ESTIMATES = {"distill": 60, "fit-value": 60, "eval-best": 120, "eval-base"
 PAUSE_FILE = "pause"  # Create this file in --out to stop cleanly before the next stage.
 COLLECT_GRACE = 20  # Collector's timed stop plus watchdog polling/exit overhead.
 MIN_COLLECTION = 60
+MATCH_GRACE = 180  # Arena workers leaving by themselves after its time is up.
 ACCEPT_WIN_RATE = .52  # About one standard error above even at 400 games.
 
 
@@ -116,13 +118,13 @@ class Supervisor:
     def remaining(self):
         return self.deadline - monotonic()
 
-    def watched(self, stage, module, log, *flags, cancel=None):
+    def watched(self, stage, module, log, *flags, cancel=None, limit=None):
         remaining = self.remaining()
         if remaining <= 0:
             raise Pause("time is up")
         command = [sys.executable, "-u", "-m", f"training.crforge_rl.{module}", *map(str, flags)]
         options = {} if cancel is None else {"cancel": cancel}
-        return run_watched(command, log, silence=900, limit=min(remaining, STAGE_LIMITS[stage]), **options)
+        return run_watched(command, log, silence=900, limit=min(remaining, limit or STAGE_LIMITS[stage]), **options)
 
     def reserve(self, *stages):
         timings = self.state["timings"]
@@ -199,6 +201,55 @@ class Supervisor:
         os.replace(output, target)
         return False
 
+    def arena(self, round_dir, stage, candidate, target, *flags):
+        """Run one arena job under the live conditions and publish its report as ``target``."""
+        args = self.args
+        minutes = min(args.match_minutes, (self.remaining() - MATCH_GRACE) / 60)
+        if minutes <= 0:
+            raise Pause("too little time left for a match")
+        attempt = self.attempt(round_dir, stage)
+        path = attempt / "arena.json"
+        code = self.watched(stage, "arena", attempt / "arena.log", *flags, "--weights", candidate, "--out", path,
+                            "--workers", args.workers, "--envs", args.envs, "--minutes", minutes,
+                            *args.conditions.flags, limit=minutes * 60 + MATCH_GRACE)
+        if code or not path.is_file():
+            raise StageError(f"code={code} or missing arena report; logs={attempt}")
+        report = read_json(path)
+        if report["results"][0].get("unfinished") and minutes < args.match_minutes:
+            raise Pause("time is up before the match was decided")
+        os.replace(path, target)
+        return report
+
+    def gauntlet(self, round_dir, stage, number, candidate):
+        """Play the fixed opponents; the result informs and never decides."""
+        from training.crforge_rl.arena import compare
+
+        target = self.out / f"gauntlet-{number}.json"
+        recovered = target.is_file()
+        try:
+            report = read_json(target) if recovered else self.arena(
+                round_dir, stage, candidate, target, "--gauntlet", self.round_path(0) / "policy.pt",
+                "--pairs", self.args.gauntlet_pairs, "--seed", self.args.eval_seed)
+        except StageError as exc:
+            if self.remaining() <= MATCH_GRACE:
+                raise Pause("time is up before the gauntlet was finished") from None
+            return f"gauntlet skipped: {exc}", False
+        details = f"gauntlet mean_score={report['mean_score']:.1%}"
+        # The version that was best when this round was judged.
+        rival = next((k for k in range(number - 1, 0, -1) if self.accepted(k)), 0)
+        earlier = self.out / f"gauntlet-{rival}.json"
+        if earlier.is_file():
+            try:
+                change = compare(report, read_json(earlier))
+            except ValueError as exc:
+                return f"{details} not comparable with round {rival}: {exc}", recovered
+            details += f" versus_round_{rival}={change['difference']:+.1%}+-{change['margin_95']:.1%}"
+        return details, recovered
+
+    def accepted(self, number):
+        path = self.out / f"eval-best-{number}.json"
+        return path.is_file() and read_json(path)["results"][0]["accepted"]
+
     def evaluate(self, round_dir, stage, number, candidate, baseline):
         target = self.out / f"{stage}-{number}.json"
         if target.is_file():
@@ -210,12 +261,16 @@ class Supervisor:
         # Only the deciding match follows the live conditions.
         total, conditions = ((args.pairs, args.conditions.flags) if stage == "eval-best"
                              else (args.base_pairs or args.pairs, []))
-        attempt = self.attempt(round_dir, stage)
         seed = args.eval_seed + (number - 1) * 2 * EVAL_SHARDS
         if stage == "eval-base":
             seed += EVAL_SHARDS
         if seed + EVAL_SHARDS > EVAL_SEED_STOP - EVAL_SEED_START:
             raise StageError("evaluation seed namespace exhausted")
+        if stage == "eval-best" and args.match_pairs:
+            report = self.arena(round_dir, stage, candidate, target, "--versus", baseline, "--sequential",
+                                "--pairs", args.match_pairs, "--seed", seed)
+            return report["results"][0], False
+        attempt = self.attempt(round_dir, stage)
         quota, extra = divmod(total, EVAL_SHARDS)
         shards = [(attempt / f"shard-{i}.json", seed + i, quota + (i < extra))
                   for i in range(EVAL_SHARDS)]
@@ -285,6 +340,9 @@ class Supervisor:
             if number == 0:
                 change.update(round=1, stage="collect")
             return change, recovered, f"data_rounds={len(dirs)}"
+        if stage == "eval-base" and self.args.gauntlet_pairs:
+            details, recovered = self.gauntlet(round_dir, stage, number, candidate)
+            return {"round": number + 1, "stage": "collect"}, recovered, details
         if stage in ("eval-best", "eval-base"):
             baseline = best if stage == "eval-best" else self.round_path(0) / "policy.pt"
             result, recovered = self.evaluate(round_dir, stage, number, candidate, baseline)
@@ -360,6 +418,13 @@ def main(argv=None):
                           ("branch-batch", 8), ("pairs", 200), ("eval-seed", 1)):
         parser.add_argument(f"--{name}", type=int, default=default)
     parser.add_argument("--base-pairs", type=int, help="pairs for eval-base (default: as --pairs)")
+    parser.add_argument("--match-pairs", type=int, default=0,
+                        help="decide eval-best with a sequential match of at most this many pairs, which stops "
+                             "as soon as the result is clear, e.g. 1200 (default: 0, always --pairs)")
+    parser.add_argument("--gauntlet-pairs", type=int, default=0,
+                        help="in place of eval-base, play this many pairs against each fixed opponent, e.g. 60")
+    parser.add_argument("--match-minutes", type=float, default=60,
+                        help="time limit of a sequential match or a gauntlet (default: 60)")
     Conditions.add_arguments(parser)
     args = parser.parse_args(argv)
     args.conditions = Conditions.from_args(parser, args)
@@ -375,6 +440,10 @@ def main(argv=None):
         parser.error("--mark must be in [1, horizon]")
     if args.pairs < EVAL_SHARDS or not 0 <= args.eval_seed <= 2**30 - 2 * EVAL_SHARDS:
         parser.error(f"require at least {EVAL_SHARDS} pairs and seed offsets within [0, 2**30)")
+    if not all(0 <= v <= 10_000 for v in (args.match_pairs, args.gauntlet_pairs)):
+        parser.error("--match-pairs and --gauntlet-pairs must be between 0 and 10000")
+    if not (math.isfinite(args.match_minutes) and args.match_minutes > 0):
+        parser.error("--match-minutes must be positive and finite")
     if args.base_pairs is not None and args.base_pairs < EVAL_SHARDS:
         parser.error(f"--base-pairs must be at least {EVAL_SHARDS}")
     out, base = args.out.resolve(), args.base.resolve()

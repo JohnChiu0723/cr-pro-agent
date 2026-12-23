@@ -25,6 +25,7 @@ class FakeChildren:
         self.fail = None
         self.raise_timeout = None
         self.fail_eval_shard = False
+        self.unfinished = False
         self.interrupt_eval = None
         self.cancelled_shards = []
         self.expire_after_round = None
@@ -69,6 +70,16 @@ class FakeChildren:
                 return -1
         elif self.fail == kind:
             return 17
+        elif kind == "arena":
+            self.now += 600
+            cell = dict(games=4, valid_games=4, wins=3, losses=1, draws=0, win_rate=.75, per_game=[
+                dict(pair=i // 2 + 1, result="loss" if i == 3 else "win") for i in range(4)])
+            if "--sequential" in flags:
+                cell |= dict(opponent="versus", accepted=round_number == 1, unfinished=self.unfinished)
+                report = {"results": [cell]}
+            else:
+                report = {"results": [cell | {"opponent": "one"}], "mean_score": .75, "fingerprint": "same"}
+            path.write_text(json.dumps(report), encoding="utf-8")
         elif kind == "evaluate":
             if self.interrupt_eval is not None:
                 self.interrupt_eval.wait(timeout=5)
@@ -376,3 +387,62 @@ def test_live_conditions_reach_collection_and_the_deciding_match_only(fake):
             assert live == {"--live-delay": [], "--live-levels": ["1.0"]}
         else:
             assert not live
+
+
+NEW_CHECKS = ("--match-pairs", "1200", "--gauntlet-pairs", "60")
+
+
+def test_sequential_match_decides_and_the_gauntlet_replaces_eval_base(fake):
+    fake.stop_at = 3
+    assert fake.main("--live-delay", *NEW_CHECKS) == 0
+    assert not [k for kind, k, _ in fake.calls if kind == "evaluate"]
+    match, gauntlet = [flags for kind, k, flags in fake.calls if (kind, k) == ("arena", 2)]
+    assert Path(match["--versus"][0]).parent.name == "round-1"
+    assert match["--pairs"] == ["1200"] and "--live-delay" in match and "--sequential" in match
+    assert Path(gauntlet["--gauntlet"][0]).parent.name == "round-0"
+    assert gauntlet["--pairs"] == ["60"] and "--live-delay" in gauntlet
+    first = next(flags for kind, k, flags in fake.calls if (kind, k) == ("arena", 1))
+    assert first["--seed"] != match["--seed"]  # New games for every round.
+    state = read_json(fake.out / "state.json")
+    assert (state["round"], state["best_round"]) == (3, 1)
+    assert set(state["config"]) == {"base", "mark", "pairs", "eval_seed"}
+    log = (fake.out / "supervisor.log").read_text(encoding="utf-8")
+    assert "round=2 stage=eval-base completed" in log and "versus_round_1=+0.0%" in log
+
+
+def test_new_checks_can_be_switched_on_and_off_between_rounds(fake):
+    fake.stop_at = 2
+    assert fake.main() == 0
+    fake.stop_at = 3
+    assert fake.main(*NEW_CHECKS) == 0
+    fake.stop_at = 4
+    assert fake.main() == 0
+    assert {(kind, k) for kind, k, _ in fake.calls if kind in ("arena", "evaluate")} == {
+        ("evaluate", 1), ("arena", 2), ("evaluate", 3)}
+
+
+def test_failed_gauntlet_does_not_stop_training(fake, monkeypatch):
+    run = train.Supervisor.arena
+
+    def fail_gauntlet(self, round_dir, stage, *args):
+        if stage == "eval-base":
+            raise train.StageError("no report")
+        return run(self, round_dir, stage, *args)
+
+    monkeypatch.setattr(train.Supervisor, "arena", fail_gauntlet)
+    fake.stop_at = 3
+    assert fake.main(*NEW_CHECKS) == 0
+    state = read_json(fake.out / "state.json")
+    assert (state["round"], state["failures"]) == (3, 0)
+    assert "gauntlet skipped: no report" in (fake.out / "supervisor.log").read_text(encoding="utf-8")
+
+
+def test_match_cut_short_by_the_end_of_the_run_is_replayed(fake):
+    fake.unfinished = True
+    assert fake.main("--match-minutes", "600", *NEW_CHECKS) == 0
+    state = read_json(fake.out / "state.json")
+    assert (state["round"], state["stage"], state["best_round"], state["failures"]) == (1, "eval-best", 0, 0)
+    assert not (fake.out / "eval-best-1.json").exists()
+    fake.unfinished, fake.stop_at = False, 2
+    assert fake.main(*NEW_CHECKS) == 0
+    assert read_json(fake.out / "state.json")["best_round"] == 1

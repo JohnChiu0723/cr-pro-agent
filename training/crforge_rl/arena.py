@@ -30,9 +30,11 @@ import traceback
 from . import duel
 from .decks import TRAIN_DECKS, USER_DECK, sample_deck
 from .evaluate import _random_deck_pairs, evaluation_schedule
+from .live_conditions import Conditions, LevelSampler, busy, give
 from .styles import SCRIPTED, SELF, STYLES
 
 BASELINE, CHALLENGER, ERROR_RATE = .50, .52, .05
+ENOUGH_PAIRS = 600  # Fewer than this when time runs out: not accepted.
 MODELS = duel.ROOT / "models" / "firstlight"
 LEVEL = TOWER_LEVEL = 11
 GAUNTLET_VERSION = 1
@@ -88,7 +90,6 @@ class Game:
     pair: int  # From one.
     leg: int  # Also the candidate's seat.
     seed: int
-    bot_seed: int
     deck: tuple
     other: tuple
 
@@ -106,7 +107,7 @@ def schedule(opponent: Opponent, pairs: int, seed: int) -> list[Game]:
         else:
             # The seats keep their decks and the players swap seats.
             own, other = (first, second) if leg == 0 else (second, first)
-        games.append(Game(pair + 1, leg, spec.seed, spec.opponent_seed, tuple(own), tuple(other)))
+        games.append(Game(pair + 1, leg, spec.seed, tuple(own), tuple(other)))
     return games
 
 
@@ -157,7 +158,7 @@ def verdict(scores, *, final=False) -> bool | None:
 def _load(opponent, args, device):
     """Return (candidate wrapper, opponent wrapper or None). Equal wrappers share a forward."""
     import torch
-    from cr_agent.policy.firstlight_v4.build import load_checkpoint
+    from cr_agent.policy.firstlight_v4.build import load_catalog_bundle, load_checkpoint
     from cr_agent.state.tables import load_catalog
 
     from .rollout import autocast
@@ -166,7 +167,7 @@ def _load(opponent, args, device):
     catalog = load_catalog(str(duel.ROOT / "configs" / "cards.yaml"))
     if opponent.weights is None:
         ours, theirs = load_versions([args.weights], catalog, device), None
-    elif same_base(load_checkpoint(args.weights), load_checkpoint(opponent.weights)):
+    elif same_base(load_checkpoint(args.weights), load_checkpoint(opponent.weights), load_catalog_bundle()):
         ours = theirs = load_versions([args.weights, opponent.weights], catalog, device)
     else:
         ours, theirs = (load_versions([path], catalog, device) for path in (args.weights, opponent.weights))
@@ -195,9 +196,12 @@ def _play(args, opponent, games, results, stop, stack):
     bot = engine.ScriptedBot().bind(vectors[0]) if opponent.weights is None else None
     matches = [Match(v, bot, ours, cache) for v in vectors]
     todo, mask_stats = iter(games), MaskStats()
+    sampler = LevelSampler(duel.TABLES) if args.conditions.live_levels else None
     shared = theirs is ours
 
     def infer(wrapper, rows, *, versions=None, styles=None):
+        if not rows:
+            return
         if isinstance(wrapper.net.play_adapter, VersionRouter):
             wrapper.net.play_adapter.route(versions)
         step = _infer(wrapper.net, wrapper.device, rows, bf16=True)
@@ -217,7 +221,7 @@ def _play(args, opponent, games, results, stop, stack):
         results.put({
             "opponent": opponent.name, "pair": game.pair, "leg": game.leg, "seed": game.seed, "result": result,
             "tick": info["tick"], "crowns": {"a": info[f"crowns_{match.seat}"], "b": info[f"crowns_{1 - match.seat}"]},
-            "decks": {"a": game.deck, "b": game.other},
+            "decks": {"a": game.deck, "b": game.other}, "seat_levels": match.levels,
             "a": match.tally[match.seat], "b": match.tally[1 - match.seat],
         })
 
@@ -227,31 +231,40 @@ def _play(args, opponent, games, results, stop, stack):
             if game is None:
                 matches.remove(match)
                 continue
-            match.reset("arena", None, game.leg, game.seed, game.deck, game.other, NO_NOISE)
+            seats = [cache(deck) for deck in ((game.deck, game.other) if game.leg == 0 else (game.other, game.deck))]
+            # Both games of a pair share the seed, so the seats keep their levels and delays.
+            match.reset("arena", None, game.leg, game.seed, game.deck, game.other, NO_NOISE,
+                        levels=args.conditions.levels(sampler, game.seed, *seats),
+                        reactions=args.conditions.reactions(game.seed))
             match.game = game
             match.tally = [{"plays": 0, "elixir_at_play": 0.} for _ in range(2)]
             if theirs is not None and not shared:
                 match.memory[1 - match.seat] = theirs._new_seat()
             elif bot is not None:
                 import numpy as np
-                match.rng = np.random.default_rng(game.bot_seed)
+                match.rng = np.random.default_rng(game.seed)
         if not matches:
             break
 
-        mine = [(m, m.seat, m.encode(m.seat, cache.names)) for m in matches]
-        rest = [] if bot else [(m, 1 - m.seat, m.encode(1 - m.seat, cache.names)) for m in matches]
+        def look(side_of):
+            return [(m, side_of(m), m.encode(side_of(m), cache.names))
+                    for m in matches if not busy(m.reactions, side_of(m))]
+
+        for match in matches:
+            match.vector.actions.fill(WAIT)
+        mine = look(lambda m: m.seat)
+        rest = [] if bot else look(lambda m: 1 - m.seat)
         style = None if opponent.style in (SELF, SCRIPTED) else opponent.style
         if shared:
             infer(ours, mine + rest, versions=[0] * len(mine) + [1] * len(rest),
                   styles=None if style is None else [SELF] * len(mine) + [style] * len(rest))
         else:
             infer(ours, mine)
-            if rest:
-                infer(theirs, rest, styles=None if style is None else [style] * len(rest))
+            infer(theirs, rest, styles=None if style is None else [style] * len(rest))
         for match in matches:
             view, schema = match.vector, match.vector.schema
-            if bot:
-                side = 1 - match.seat
+            side = 1 - match.seat
+            if bot and not busy(match.reactions, side):
                 action = int(bot(view.observations[0, side], view.masks[0, side], match.rng))
                 view.actions[0, side] = action if view.masks[0, side, action] else WAIT
             for side in range(2):
@@ -259,6 +272,7 @@ def _play(args, opponent, games, results, stop, stack):
                     match.tally[side]["plays"] += 1
                     match.tally[side]["elixir_at_play"] += (
                         float(schema.field(view.observations[0, side], "elixir")) / schema.scales["elixir_scale"])
+            give(view, match.reactions)
             view.step()
             info = view.info(0)
             match.done, valid = _terminal(view, 0, info)
@@ -297,7 +311,8 @@ def run(opponents, args, *, decide=None):
 
     ``decide`` sees the scores of the first n pairs, for n on a fixed grid, only once
     all of them have finished. Short games therefore cannot tip an early stop. When
-    time runs out, the finished leading pairs still count.
+    time runs out, the finished leading pairs decide, but fewer than ENOUGH_PAIRS of
+    them cannot accept.
     """
     ctx = mp.get_context("spawn")
     results, stop = ctx.Queue(), ctx.Event()
@@ -360,7 +375,7 @@ def run(opponents, args, *, decide=None):
         if decide is not None and decision is None:
             name = opponents[0].name
             rows[name] = [r for r in rows[name] if r["pair"] <= prefix]
-            decision = decide(pair_scores(rows[name]), final=True)
+            decision = decide(pair_scores(rows[name]), final=True) and prefix >= min(ENOUGH_PAIRS, args.pairs)
         return rows, decision
     finally:
         # Never kill a worker that can still leave by itself: ending a CUDA process
@@ -433,6 +448,7 @@ def _fingerprint(opponents, args) -> str:
     """Identify everything about a gauntlet except the candidate."""
     engine = (duel.TABLES / "build.properties").read_text(encoding="utf-8", errors="replace")
     parts = [GAUNTLET_VERSION, args.pairs, args.seed, LEVEL, TOWER_LEVEL, duel.DECISION_TICKS, engine,
+             asdict(args.conditions),
              [(o.name, o.weights and _digest(o.weights), o.style, o.decks, o.style in STYLES and asdict(STYLES[o.style]))
               for o in opponents]]
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
@@ -454,7 +470,9 @@ def main(argv=None):
     p.add_argument("--envs", type=int, default=24, help="battles per worker")
     p.add_argument("--minutes", type=float, help="stop playing after this long and judge what finished")
     p.add_argument("--device")
+    Conditions.add_arguments(p)
     args = p.parse_args(argv)
+    args.conditions = Conditions.from_args(p, args)
     if args.pairs is None:
         args.pairs = 1200 if args.versus else 60
     if min(args.pairs, args.workers, args.envs, args.first_look, args.look_every) < 1 or args.seed < 0:
@@ -486,20 +504,22 @@ def main(argv=None):
         if args.sequential:
             scores = pair_scores(rows[opponent.name])
             cell |= {"accepted": accepted, "log_likelihood_ratio": log_likelihood_ratio(scores),
+                     "unfinished": verdict(scores) is None and cell["games"] < 2 * args.pairs,
                      "test": {"baseline": BASELINE, "challenger": CHALLENGER, "error_rate": ERROR_RATE,
                               "first_look": args.first_look, "look_every": args.look_every}}
         results.append(cell)
     report = {
         "weights": str(args.weights), "weights_sha256": _digest(args.weights), "pairs_per_cell": args.pairs,
         "seed_offset": args.seed, "workers": args.workers, "envs_per_worker": args.envs, "level": LEVEL,
-        "tower_level": TOWER_LEVEL, "decision_ticks": duel.DECISION_TICKS, "seconds": perf_counter() - start,
+        "tower_level": TOWER_LEVEL, "conditions": asdict(args.conditions), "decision_ticks": duel.DECISION_TICKS,
+        "seconds": perf_counter() - start,
         "results": results,
     }
     if args.gauntlet:
         report["fingerprint"] = _fingerprint(opponents, args)
         report["mean_score"] = sum(sum(s) / len(s) for s in (pair_scores(rows[o.name]) for o in opponents)
                                    if s) / len(opponents)
-    args.out.write_text(json.dumps(report, indent=1, allow_nan=False) + "\n", encoding="utf-8")
+    args.out.write_text(json.dumps(report, allow_nan=False) + "\n", encoding="utf-8")
     for cell in results:
         rate = "no valid games" if cell["win_rate"] is None else f"{cell['win_rate']:.1%}"
         print(f"[arena] {cell['opponent']}: {cell['wins']}/{cell['valid_games']} {rate}", flush=True)

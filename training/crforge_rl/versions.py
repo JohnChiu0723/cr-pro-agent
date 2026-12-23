@@ -12,6 +12,7 @@ import torch
 from torch import nn
 
 from cr_agent.policy.firstlight_v4.build import build_model, load_catalog_bundle, load_checkpoint, preferred_device
+from cr_agent.policy.firstlight_v4.extra_cards import extend_state_dict
 
 from .sim_policy import BatchedFirstLight
 
@@ -69,13 +70,15 @@ class VersionRouter(nn.Module):
         return logp
 
 
-def _base_state(payload):
-    return {k: v for k, v in payload["model_state_dict"].items() if not k.startswith(ADAPTER)}
+def _base_state(payload, bundle):
+    # Rounds saved before a card was added have a shorter card table.
+    state = extend_state_dict(payload["model_state_dict"], bundle)
+    return {k: v for k, v in state.items() if not k.startswith(ADAPTER)}
 
 
-def same_base(first: dict, second: dict) -> bool:
+def same_base(first: dict, second: dict, bundle: dict) -> bool:
     """Whether two checkpoints differ in nothing but their play adapter."""
-    a, b = _base_state(first), _base_state(second)
+    a, b = _base_state(first, bundle), _base_state(second, bundle)
     configs = [(p.get("contract") or {}).get("model_config") for p in (first, second)]
     return configs[0] == configs[1] and a.keys() == b.keys() and all(torch.equal(a[k], b[k]) for k in a)
 
@@ -85,7 +88,7 @@ def load_versions(paths, catalog, device=None, *, bundle_path: str | Path | None
     bundle = load_catalog_bundle(bundle_path)
     payloads = [load_checkpoint(path) for path in paths]
     for path, payload in zip(paths, payloads):
-        if not same_base(payloads[0], payload):
+        if not same_base(payloads[0], payload, bundle):
             raise ValueError(f"{path} does not share its base network with {paths[0]}")
     net = build_model(payloads[0], bundle)
     adapters = [net.play_adapter]

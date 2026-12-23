@@ -1,0 +1,200 @@
+import copy
+from queue import Queue
+from random import Random
+from threading import Event, Thread
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+from training.crforge_rl import arena
+from training.crforge_rl.live_conditions import Conditions
+
+
+def _row(pair, leg, result, opponent="versus"):
+    side = {"plays": 2, "elixir_at_play": 10.}
+    return {"opponent": opponent, "pair": pair, "leg": leg, "result": result, "a": side, "b": side}
+
+
+def test_verdict_needs_evidence_and_an_observed_52_percent():
+    assert arena.verdict([]) is None and arena.verdict([], final=True) is False
+    assert arena.verdict([1., .5] * 40) is True
+    assert arena.verdict([0., .5] * 40) is False
+    even = [0., .5, .5, 1.] * 30
+    assert arena.verdict(even) is None
+    assert arena.verdict(even, final=True) is False
+    assert arena.verdict([1.] * 4 + [0.] * 2 + [.5] * 94, final=True) is False  # 51%
+    # A dozen perfect pairs are clear; one or two are not.
+    assert arena.verdict([1., 1.]) is None
+
+
+def test_sequential_match_rarely_accepts_an_equal_and_usually_accepts_a_better_version():
+    def accepted(rate, seed):
+        rng, scores = Random(seed), []
+        # 62% of real pairs split one to one; the rest go to one side.
+        weights = (.38 - (rate - .5) * 2) / 2, .62, (.38 + (rate - .5) * 2) / 2
+        for look in range(80, 1201, 40):
+            scores += rng.choices((0., .5, 1.), weights, k=look - len(scores))
+            if (result := arena.verdict(scores, final=look == 1200)) is not None:
+                return result
+
+    assert sum(accepted(.50, seed) for seed in range(200)) <= 12
+    assert sum(accepted(.54, seed) for seed in range(200)) >= 188
+
+
+@pytest.mark.parametrize("style", ["self", "rush"])
+def test_schedule_mirrors_pairs_and_grows_without_changing(style):
+    decks = arena.STYLE_DECKS.get(style, ())
+    opponent = arena.Opponent("x", None, style, decks)
+    games = arena.schedule(opponent, 12, 3)
+    for first, second in zip(games[::2], games[1::2], strict=True):
+        assert (first.pair, first.seed) == (second.pair, second.seed) and (first.leg, second.leg) == (0, 1)
+        if decks:
+            assert first.other in decks and (first.deck, first.other) == (second.deck, second.other)
+        else:
+            assert (first.deck, first.other) == (second.other, second.deck)
+    assert arena.schedule(opponent, 5, 3) == games[:10]
+    assert arena.schedule(opponent, 5, 4) != games[:10]
+
+
+def test_every_gauntlet_deck_can_be_played():
+    from training.crforge_rl.decks import DEFAULT_POOL
+
+    decks = [deck for opponent in arena.gauntlet(arena.MODELS / "everlight.pt") for deck in opponent.decks]
+    assert len(decks) == 13 and all(map(DEFAULT_POOL.validate, decks))
+
+
+class _Child(Thread):
+    """A thread with the few process methods the arena uses."""
+
+    exitcode = None
+
+    def __init__(self, target, args):
+        super().__init__(target=target, args=args, daemon=True)
+
+    def run(self):
+        super().run()
+        self.exitcode = 0
+
+    def terminate(self):
+        raise AssertionError("workers must be left to leave by themselves")
+
+
+@pytest.fixture
+def play(monkeypatch):
+    """Run the arena's bookkeeping with scripted results instead of battles."""
+    def start(result, *, pairs, workers=3, minutes=None, decide=arena.verdict, before=lambda game: None):
+        def worker(args, opponent, games, seed, results, stop):
+            for game in games:
+                if stop.is_set():
+                    break
+                before(game)
+                results.put(_row(game.pair, game.leg, result(game), opponent.name))
+            results.put(None)
+
+        monkeypatch.setattr(arena, "_worker", worker)
+        monkeypatch.setattr(arena.mp, "get_context", lambda kind: SimpleNamespace(
+            Queue=Queue, Event=Event, Process=_Child))
+        args = SimpleNamespace(pairs=pairs, seed=0, workers=workers, minutes=minutes, first_look=20, look_every=10)
+        opponent = arena.Opponent("versus", None)
+        rows, decision = arena.run((opponent,), args, decide=decide)
+        return rows["versus"], decision
+    return start
+
+
+def test_clear_result_stops_early_on_complete_leading_pairs(play):
+    rows, accepted = play(lambda game: "win", pairs=5000)
+    assert accepted is True
+    assert sorted((r["pair"], r["leg"]) for r in rows) == [(p, leg) for p in range(1, 21) for leg in range(2)]
+
+
+def test_fast_games_cannot_tip_the_result(play):
+    # Every win is quick and every loss is slow: a naive count would see only wins at first.
+    slow = Event()
+    rows, accepted = play(lambda game: "win" if game.leg else "loss", pairs=60, workers=60,
+                          before=lambda game: None if game.leg else slow.wait(.05))
+    assert accepted is False and len(rows) == 120
+
+
+def test_running_out_of_time_with_few_pairs_does_not_accept(play):
+    blocked = Event()
+    try:
+        # 53% so far, which is not clear; then the clock runs out.
+        rows, accepted = play(lambda game: "draw" if game.pair % 16 else "win", pairs=1000, workers=1,
+                              minutes=.02, before=lambda game: blocked.wait(.02))
+    finally:
+        blocked.set()
+    scores = arena.pair_scores(rows)
+    assert 0 < len(scores) < arena.ENOUGH_PAIRS and accepted is False
+
+
+def test_a_failing_worker_ends_the_match(monkeypatch):
+    monkeypatch.setattr(arena, "_worker", lambda *args: args[4].put("Traceback: boom"))
+    monkeypatch.setattr(arena.mp, "get_context", lambda kind: SimpleNamespace(
+        Queue=Queue, Event=Event, Process=_Child))
+    args = SimpleNamespace(pairs=4, seed=0, workers=2, minutes=None, first_look=2, look_every=2)
+    with pytest.raises(RuntimeError, match="boom"):
+        arena.run((arena.Opponent("versus", None),), args)
+
+
+def _report(shift=0, fingerprint="same"):
+    results = []
+    for name in ("one", "two"):
+        rows = [_row(p, leg, "win" if (p + leg) % 2 or p <= shift else "loss", name)
+                for p in range(1, 21) for leg in range(2)]
+        results.append({"opponent": name} | arena.summarize(rows, 0))
+    return {"fingerprint": fingerprint, "results": results}
+
+
+def test_gauntlet_reports_compare_game_by_game():
+    same = arena.compare(_report(), _report())
+    assert same["difference"] == 0 and same["margin_95"] == 0
+    better = arena.compare(_report(4), _report())
+    assert better["difference"] == pytest.approx(.1) and set(better["by_opponent"]) == {"one", "two"}
+    assert 0 < better["margin_95"] < .1
+    with pytest.raises(ValueError, match="different opponents"):
+        arena.compare(_report(), _report(fingerprint="other"))
+
+
+def test_fingerprint_covers_the_conditions(tmp_path):
+    if not (arena.duel.TABLES / "build.properties").is_file():
+        pytest.skip("local crforge tables are missing")
+    opponents = (arena.Opponent("bot", None, "scripted"),)
+    marks = {arena._fingerprint(opponents, SimpleNamespace(pairs=2, seed=0, conditions=conditions))
+             for conditions in (Conditions(), Conditions(live_delay=True), Conditions(live_levels=1.))}
+    assert len(marks) == 3
+
+
+def test_router_gives_every_row_its_own_version():
+    from cr_agent.policy.firstlight_v4.play_adapter import PlayAdapter
+    from training.crforge_rl.versions import VersionRouter
+
+    class Fake(torch.nn.Module):
+        def __init__(self, k):
+            super().__init__()
+            self.k = k
+
+        def card(self, dec, memory):
+            return dec.new_full(memory.shape[:2], self.k) + dec[:, :1]
+
+        def location(self, dec, candidate, spatial):
+            return dec.new_full((len(dec), *spatial.shape[2:]), self.k) + candidate[:, :1, None]
+
+    router = VersionRouter([Fake(1.), None, Fake(3.)])
+    dec, memory, spatial = torch.arange(4.)[:, None], torch.zeros(4, 5, 2), torch.zeros(4, 7, 3, 2)
+    assert router.card(dec, memory)[:, 0].tolist() == [1, 2, 3, 4]  # No route: the first version.
+    router.route([2, 1, 0, 2])
+    assert router.card(dec, memory)[:, 0].tolist() == [3, 0, 3, 6]
+    assert router.location(dec, dec, spatial)[:, 0, 0].tolist() == [3, 0, 3, 6]
+    with pytest.raises(ValueError, match="route"):
+        router.card(dec[:2], memory[:2])
+
+    a, b = PlayAdapter(2, support=.01), PlayAdapter(2, support=.3)
+    router = VersionRouter([a, copy.deepcopy(b)])
+    logp = torch.tensor([[.6, .3, .1]] * 3).log()
+    delta = torch.tensor([[0., 1., 2.]] * 3)
+    router.route([1, 0, 1])
+    out = router.redistribute(logp, delta)
+    torch.testing.assert_close(out[1:2], a.redistribute(logp[1:2], delta[1:2]))
+    torch.testing.assert_close(out[::2], b.redistribute(logp[::2], delta[::2]))
+    assert not torch.allclose(out[0], out[1])
