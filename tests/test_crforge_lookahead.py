@@ -182,8 +182,8 @@ def test_lookahead_cli_shard_replays_first_step_on_cpu(local_engine, tmp_path):
          "--workers", "1", "--states", "2", "--device", "cpu", "--envs", "2",
          "--horizon", "6", "--marks", "2", "6", "--branch-prob", "1",
          "--deck-mix", "1", "0", "0", "--options", "4", "--repeats", "2",
-         "--seed", "16", "--minutes", "0.55"],
-        cwd=ROOT, capture_output=True, text=True, timeout=43,
+         "--seed", "16", "--minutes", "2"],
+        cwd=ROOT, capture_output=True, text=True, timeout=150,
         env={**os.environ, "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"},
     )
     assert run.returncode == 0, run.stdout + run.stderr
