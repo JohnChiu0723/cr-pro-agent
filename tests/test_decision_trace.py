@@ -136,6 +136,9 @@ class DecisionTraceTests(unittest.TestCase):
         catalog.get.return_value = None
         serialize = Mock(wraps=module.decision_trace_row)
         args = module.build_parser().parse_args(["--window-title", "unused", *argv])
+        # Mock 的 .inner 沒有盡頭，要給真的物件。
+        engine.own_deck = ()
+        engine.policy = SimpleNamespace(inner=firstlight)
         with patch.multiple(
             module,
             load_arena=Mock(return_value=SimpleNamespace(viewport_crop=None)),
