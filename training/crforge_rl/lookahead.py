@@ -33,7 +33,8 @@ from .ppo_core import Critic, atomic_save, first_distribution
 from .rollout import CleanFeatures, Match, _commands, _infer, autocast, training_seed
 from .sim_policy import BatchedFirstLight, MaskStats, WAIT, encode_play, project_play
 from .sim_state import convert_observation
-from .styles import SCRIPTED, SELF, draw, parse_mix, restyle
+from .styles import PAST, SCRIPTED, SELF, draw, parse_mix, restyle
+from .versions import VersionRouter, load_versions
 
 
 JVM_ARGS = ("-Xmx1500m", "-XX:ActiveProcessorCount=2")
@@ -217,7 +218,12 @@ class Collector:
 
     def infer(self, rows, *, branch=False):
         start = perf_counter()
+        router = self.net.play_adapter if isinstance(self.net.play_adapter, VersionRouter) else None
+        if router is not None:
+            router.route([0 if side == match.seat else match.version for match, side, _ in rows])
         step = _infer(self.net, self.device, rows, bf16=True)
+        if router is not None:
+            router.route()  # Other callers only ever ask for the current version.
         styles = [SELF if side == match.seat else match.style for match, side, _ in rows]
         if any(style != SELF for style in styles):
             step = restyle(step, torch.cat([obs.match_scalars for _, _, obs in rows]), styles)
@@ -270,7 +276,8 @@ class Collector:
                     active.append((index, match.seat, record, option, repeat,
                                    SimpleNamespace(
                                        vector=view, memory=memory, seat_state=states,
-                                       seat=match.seat, style=match.style, reactions=hands,
+                                       seat=match.seat, style=match.style, version=match.version,
+                                       reactions=hands,
                                        # Same continuation luck for every option.
                                        rng=np.random.default_rng(int(record["seeds"][repeat])))))
 
@@ -364,8 +371,10 @@ def _advance_base(match, collector, games):
 def _collect_worker(args, worker, quota, stop, deadline, stats, stack):
     engine = _engine_module()
     config = engine.LadderConfig(decision_ticks=DECISION_TICKS, level=11, tower_level=11)
-    wrapper = BatchedFirstLight.load(args.weights, load_catalog(str(ROOT / "configs/cards.yaml")),
-                                     args.device, temperature=1.)
+    catalog = load_catalog(str(ROOT / "configs/cards.yaml"))
+    past = args.past_weights if args.opponent_mix.get(PAST) else []
+    wrapper = (load_versions([args.weights, *past], catalog, args.device) if past
+               else BatchedFirstLight.load(args.weights, catalog, args.device, temperature=1.))
     with autocast(wrapper.device, True):
         wrapper.net.refresh_rollout_static_memory()
 
@@ -417,6 +426,7 @@ def _collect_worker(args, worker, quota, stop, deadline, stats, stack):
                             reactions=args.conditions.reactions(seed))
                 match.game_id, match.decisions, match.history = game_id, 0, []
                 match.style = draw(style_rng, args.opponent_mix)
+                match.version = style_rng.randint(1, len(past)) if match.style == PAST else 0
                 match.warmup = rng.randrange(601) if match.game_index == 1 else 0
             ready.append(match)
             for side in (0, 1):
@@ -525,8 +535,10 @@ def _parser():
     p.add_argument("--branch-prob", type=float, default=.3)
     p.add_argument("--deck-mix", nargs=3, type=float, default=(.1, .2, .7))
     p.add_argument("--opponent-mix", nargs="*", default=[], metavar="STYLE=WEIGHT",
-                   help="opponent playing styles, e.g. self=5 rush=1 turtle=1 saver=1 scripted=2 "
+                   help="opponents, e.g. self=5 past=2 rush=1 turtle=1 saver=1 scripted=1 "
                         "(default: self-play only)")
+    p.add_argument("--past-weights", nargs="*", type=Path, default=[],
+                   help="earlier versions of --weights for the 'past' opponent; all share one base")
     p.add_argument("--device", default="cuda")
     p.add_argument("--minutes", type=float)
     p.add_argument("--proposal-temperature", type=float, default=3.)
@@ -551,6 +563,8 @@ def main(argv=None):
         args.opponent_mix = parse_mix(args.opponent_mix)
     except ValueError as exc:
         p.error(str(exc))
+    if args.opponent_mix.get(PAST) and not args.past_weights:
+        p.error("the 'past' opponent needs --past-weights")
     if args.marks is None:
         args.marks = _default_marks(args.horizon)
     if len(set(args.marks)) != len(args.marks) or any(not 1 <= m <= args.horizon for m in args.marks):
@@ -566,8 +580,9 @@ def main(argv=None):
         p.error("--deck-mix must be finite nonnegative weights with a positive sum")
     if args.minutes is not None and not (math.isfinite(args.minutes) and args.minutes > 0):
         p.error("--minutes must be positive and finite")
-    if not args.weights.is_file():
-        p.error(f"weights not found: {args.weights}")
+    for path in (args.weights, *args.past_weights):
+        if not path.is_file():
+            p.error(f"weights not found: {path}")
     args.out.mkdir(parents=True, exist_ok=True)
     if any(args.out.glob("worker-*.pt")) or any(args.out.glob("worker-*.pt.tmp")):
         p.error(f"output already contains lookahead shards or temporary files: {args.out}")

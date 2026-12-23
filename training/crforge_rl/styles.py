@@ -2,7 +2,8 @@
 
 A style reuses the network output it is given and only redraws the opponent's
 sampled command, so it costs no extra forward pass or video memory. The learner
-is never styled. ``scripted`` is crforge's rule bot and ignores the network.
+is never styled. ``scripted`` is crforge's rule bot and ignores the network;
+``past`` is an earlier version of the policy (see ``versions.py``).
 """
 
 from __future__ import annotations
@@ -17,7 +18,7 @@ from cr_agent.policy.firstlight_v4.config import MATCH_SCALAR_NAMES
 GRID_WIDTH, OWN_ROWS = 18, 15
 SPELL_ROW = 28  # Only spells may target the enemy's back rows.
 ELIXIR = MATCH_SCALAR_NAMES.index("own_elixir_over_10")
-SELF, SCRIPTED = "self", "scripted"
+SELF, SCRIPTED, PAST = "self", "scripted", "past"
 
 
 @dataclass(frozen=True)
@@ -39,10 +40,10 @@ STYLES = {
     "rush": Style(gate_bias=1.5, row_bias=0.35),
     # Plays rarely and deep in its own half.
     "turtle": Style(gate_bias=-0.7, row_bias=-0.35),
-    # Saves up, then sends everything as one push.
+    # Holds back until the bar is nearly full, so it always has an answer ready.
     "saver": Style(gate_bias=1.0, save_until=8.0),
 }
-NAMES = (SELF, *STYLES, SCRIPTED)
+NAMES = (SELF, PAST, *STYLES, SCRIPTED)
 
 
 def parse_mix(items) -> dict[str, float]:
