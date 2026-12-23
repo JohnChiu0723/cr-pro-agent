@@ -247,4 +247,6 @@ def test_seasonal_tower_bar_sits_higher_and_its_outline_is_not_an_empty_bar():
     image[184:186, 140:226] = (252, 121, 157)
     image[186:192, 140:226] = (218, 44, 94)
     image[192:194, 140:226] = (127, 1, 38)
+    from cr_agent.perception.tower_bar import tower_bar_ratio
+
     assert tower_bar_ratio(image, "enemy_left") == 1.0
