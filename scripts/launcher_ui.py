@@ -155,13 +155,16 @@ class Launcher:
             translations = json.loads((CODE_ROOT / "configs/card_names_zh.json").read_text(encoding="utf-8"))
         except (OSError, ValueError):
             translations = {}
-        self.card_assets = assets = (CODE_ROOT / "assets/cards").resolve()
+        self.card_assets = assets = (CODE_ROOT / "assets").resolve()
         self.card_images = {}
         for key in catalog.cards:
             if re.fullmatch(r"[a-z0-9_]+", key):
-                path = (assets / f"{key}.png").resolve()
-                if path.is_relative_to(assets) and card_image(path):
-                    self.card_images[key] = path
+                # live_cards 是逐張核對過的實機裁圖，優先使用；cards 裡有幾張內容不對。
+                for folder in ("live_cards", "cards"):
+                    path = (assets / folder / f"{key}.png").resolve()
+                    if path.is_relative_to(assets) and card_image(path):
+                        self.card_images[key] = path
+                        break
         self.cards = [
             dict(id=key, name=key.replace("_", " ").title(), zh=translations.get(key),
                  cost=card.cost, type=card.kind, image=key in self.card_images)
@@ -466,9 +469,10 @@ def make_server(app, port):
                     or self.headers.get("Transfer-Encoding")):
                 raise Failure(400, "請求格式不正確。")
             length = int(lengths[0])
-            if length > 8192:
-                raise Failure(413, "設定資料過大。")
             self.connection.settimeout(5)
+            if length > 8192:
+                self.rfile.read(min(length, 65536))  # 先讀掉，否則 Windows 會在回應送達前重設連線
+                raise Failure(413, "設定資料過大。")
             return self.rfile.read(length)
 
         def dispatch(self, post):
@@ -542,11 +546,10 @@ def make_server(app, port):
             static = {
                 "/": ("index.html", "text/html; charset=utf-8"),
                 "/style.css": ("style.css", "text/css; charset=utf-8"),
-                "/training.css": ("training.css", "text/css; charset=utf-8"),
                 "/app.js": ("app.js", "text/javascript; charset=utf-8"),
                 "/replay.js": ("replay.js", "text/javascript; charset=utf-8"),
-                "/arena.svg": ("arena.svg", "image/svg+xml"),
-                "/crest.svg": ("crest.svg", "image/svg+xml"),
+                "/arena3d.js": ("arena3d.js", "text/javascript; charset=utf-8"),
+                "/favicon.svg": ("favicon.svg", "image/svg+xml"),
             }
             if url.path in static:
                 file, mime = static[url.path]
@@ -625,7 +628,7 @@ def desktop_message(message, *, fallback=False):
     if os.name == "nt":
         import ctypes
 
-        ctypes.windll.user32.MessageBoxW(None, message, "夜幕競技場", 0x30 if fallback else 0x40)
+        ctypes.windll.user32.MessageBoxW(None, message, "cr-pro-agent", 0x30 if fallback else 0x40)
         if fallback:
             subprocess.Popen([os.environ.get("COMSPEC", "cmd.exe"), "/d", "/c", "啟動.bat", "文字"],
                              cwd=CODE_ROOT, creationflags=subprocess.CREATE_NEW_CONSOLE)
@@ -676,7 +679,7 @@ def monitor_window(app, url, browser):
 
 
 def main(argv=None):
-    parser = argparse.ArgumentParser(description="競技場桌面啟動器")
+    parser = argparse.ArgumentParser(description="cr-pro-agent 桌面啟動器")
     parser.add_argument("--root", type=Path, default=CODE_ROOT)
     parser.add_argument("--read-only", action="store_true")
     parser.add_argument("--no-window", action="store_true")
@@ -695,7 +698,7 @@ def main(argv=None):
         finally:
             app.stop_probing.set()
     except AlreadyOpen:
-        message = "競技場啟動器已開啟，請切回原本的視窗。"
+        message = "啟動器已開啟，請切回原本的視窗。"
         if args.desktop:
             desktop_message(message)
         say(message, sys.stdout)
@@ -703,7 +706,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 0
     except Exception as exc:
-        message = f"無法開啟競技場：{exc}"
+        message = f"無法開啟啟動器：{exc}"
         if args.desktop:
             desktop_message(message + "\n\n關閉此訊息後會開啟文字選單。", fallback=True)
         elif not isinstance(exc, (OSError, ValueError)):

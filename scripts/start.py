@@ -662,7 +662,7 @@ def build_parser() -> argparse.ArgumentParser:
     train = subparsers.add_parser("train")
     train.add_argument("--hours", type=float, default=None, help="訓練時數，預設 8。")
     train.add_argument("--print-command", action="store_true", help="只印出將執行的命令。")
-    subparsers.add_parser("ui", help="開啟競技場桌面啟動器。")
+    subparsers.add_parser("ui", help="開啟桌面啟動器。")
     return parser
 
 

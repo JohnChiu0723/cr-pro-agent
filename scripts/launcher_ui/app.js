@@ -8,7 +8,7 @@ const settingsDialog = $("dialog");
 let state = null, page = "", deck = [], editing = false, cardMap = new Map();
 let noticeTimer, dialogCallback, dialogFocus, pending = false, stateBusy = false, logBusy = false;
 let matches = null, matchBusy = false, currentJob, logOffset = 0, logText = "", logPreference = null;
-let deckSignature = "", lastCharts = "", lastHand = "", accessError = "";
+let deckSignature = "", lastCharts = "", lastRates = "", lastHand = "", accessError = "";
 const reported = new Set();
 
 function element(tag, cls, text) {
@@ -23,34 +23,21 @@ function svg(tag, attrs = {}, text) {
   if (text != null) node.textContent = text;
   return node;
 }
-function icon(name) {
-  const node = svg("svg", {"aria-hidden":"true"});
-  node.append(svg("use", {href:"#i-" + name}));
-  return node;
-}
 function label(card) {
   return cardMap.get(card)?.zh || cardMap.get(card)?.name || (typeof card === "string" ? card.replaceAll("_", " ") : "未知卡牌");
 }
-function cardInitials(card) {
-  const info = cardMap.get(card);
-  if (info?.zh) return ({mini_pekka:"迷你皮卡",little_prince:"小王子",berserker:"狂戰士"})[card] || info.zh.slice(0,3);
-  return label(card).split(/[ _-]+/).map(word => word[0]).join("").slice(0,3).toUpperCase();
-}
-function picture(card, fallback = true) {
+function picture(card) {
   if (!card) return null;
   if (!cardMap.get(card)?.image) {
-    if (!fallback) return null;
-    const stone = element("span","card-placeholder");
-    stone.setAttribute("role","img");
-    stone.setAttribute("aria-label",label(card));
-    stone.title = label(card);
-    stone.append(element("b",null,cardInitials(card)));
-    return stone;
+    const blank = element("span","no-art",label(card));
+    blank.title = label(card);
+    return blank;
   }
   const image = element("img");
   image.src = `/cards/${encodeURIComponent(card)}.png`;
   image.alt = label(card);
   image.decoding = "async";
+  image.draggable = false;
   return image;
 }
 function countText(seconds) {
@@ -88,7 +75,9 @@ async function api(path, data) {
   }
   return value;
 }
-const replay = new ArenaReplay({api, label, picture, initials:cardInitials, card: (name) => cardMap.get(name), notify, countText,
+const replay = new ArenaReplay({api, label, picture, notify, countText,
+  card: (name) => cardMap.get(name),
+  ready: () => cardMap.size,
   canWrite: () => !!state && !state.read_only,
   job: () => state?.jobs?.spectate,
   refresh: () => refreshState()});
@@ -98,54 +87,45 @@ function navigate() {
   const next = pages.includes(requested) ? requested : "lobby";
   if (next === page) return;
   page = next;
-  for (const name of pages) $(name).hidden = page !== name;
+  for (const name of pages) {
+    $(name).hidden = page !== name;
+    $(name).classList.toggle("enter", page === name);
+  }
   document.querySelectorAll(".nav a").forEach(a => a.dataset.page === page
     ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
-  replay.active(page === "training" && !document.hidden);
+  replay.active(page, document.hidden);
   if (page === "deck") renderDeck();
-  if (page === "reports") refreshReports();
+  if (page === "reports" || page === "lobby") refreshReports();
+  drawEvals();
+  if (page === "lobby") renderSpeed(rateData);
   if (page !== "lobby") $("notice").hidden = true;
 }
 window.addEventListener("hashchange", navigate);
+document.addEventListener("keydown", event => {
+  if (event.ctrlKey || event.altKey || event.metaKey || settingsDialog.open || event.target.closest?.("input,select")) return;
+  const target = pages[Number(event.key) - 1];
+  if (target) location.hash = target;
+});
 
 function meter(target, progress) {
-  const fraction = progress?.total > 0 ? progress.done / progress.total : 0;
-  if (!target.children.length) {
-    target.setAttribute("role","meter");
-    target.setAttribute("aria-label","本階段訓練進度");
-    target.append(...Array.from({length:10}, () => {
-      const cell = element("i");
-      cell.append(element("b"));
-      return cell;
-    }));
+  if (!target.firstChild) {
+    target.setAttribute("role","img");
+    target.append(element("b"));
   }
-  target.setAttribute("aria-valuetext", progress?.total ? `${progress.done} / ${progress.total} 個局面` : "尚無實測進度");
-  [...target.children].forEach((cell, i) => {
-    cell.firstChild.style.transform = `scaleX(${Math.min(1, Math.max(0, fraction * 10 - i))})`;
-  });
+  target.setAttribute("aria-label", progress?.total ? `本階段進度 ${progress.done} / ${progress.total}` : "本階段尚無進度");
+  target.firstChild.style.transform = `scaleX(${progress?.total > 0 ? Math.min(1, progress.done / progress.total) : 0})`;
 }
 function drawHand() {
   const selected = state.config.deck || [];
-  const sig = JSON.stringify(selected);
+  const sig = JSON.stringify([selected, cardMap.size]);
   if (sig === lastHand) return;
   lastHand = sig;
-  $("hand-title").textContent = selected.length ? "已編入出戰牌組" : "自動辨識手牌";
-  $("hand").replaceChildren(...Array.from({length:8}, (_, i) => {
-    const id = selected[i];
-    const card = element("a","fan-card");
+  $("hand-title").textContent = selected.length ? "" : "未指定，對戰時自動辨識手牌。";
+  $("hand").replaceChildren(...selected.map(id => {
+    const card = element("a");
     card.href = "#deck";
-    card.setAttribute("aria-label", id ? `第 ${i + 1} 張：${label(id)}` : `第 ${i + 1} 張牌背，手牌自動辨識`);
-    const image = picture(id);
-    if (image) card.append(image);
-    else {
-      const back = element("div","card-back");
-      const crest = element("img");
-      crest.src = "/crest.svg";
-      crest.alt = id ? label(id) : "";
-      back.append(crest);
-      card.append(back);
-    }
-    if (id && cardMap.has(id)) card.append(element("span","cost-gem",cardMap.get(id).cost));
+    card.title = `${label(id)}　${cardMap.get(id)?.cost ?? "—"} 聖水`;
+    card.append(picture(id));
     return card;
   }));
 }
@@ -161,8 +141,7 @@ function controls() {
   for (const key of ["play","watch"]) $(key).disabled = !writable || !!jobs.length || !!state?.config_error;
   for (const key of ["train","lobby-train"]) {
     $(key).disabled = !writable || sim || real;
-    $(key).textContent = sim ? "模擬訓練進行中" : "開始訓練";
-    if (key === "lobby-train") $(key).prepend(icon("flask"));
+    (key === "train" ? $(key) : $(key).firstElementChild).textContent = sim ? "訓練中" : "開始訓練";
   }
   for (const key of ["real","lobby-real"]) $(key).disabled = !writable || !!jobs.length || sim || !!state?.config_error;
   $("auto-deck").disabled = !writable || !!state?.config_error;
@@ -171,28 +150,32 @@ function controls() {
   $("confirm").disabled = !writable;
   replay.permissions();
 }
+function place(id, text, title) {
+  const node = $(id);
+  if (node.textContent !== text) node.textContent = text;
+  if (title != null) node.title = title;
+}
 function renderState() {
-  const tr = state.training;
-  $("access").lastElementChild.textContent = state.read_only ? "唯讀預覽" : "本機連線";
-  const env = state.environment;
-  $("environment").textContent = `MuMu ${env.mumu == null ? "未查詢" : env.mumu ? "執行中" : "未偵測到"} · 偵測權重 ${env.detector.exists ? "就緒" : "未找到"} · 決策 ${env.policy.exists ? env.policy.path.split(/[\\/]/).pop() : "未找到權重"}`;
-  $("environment").title = `偵測：${env.detector.path}\n決策：${env.policy.path}`;
-  const g = state.gpu;
-  $("gpu").textContent = g ? `GPU ${g.load}% · ${(g.used / 1024).toFixed(1)}/${(g.total / 1024).toFixed(1)} GB · ${g.temperature}°C` : "顯示卡 —";
-  const current = tr.iteration == null ? "尚無訓練輪次" : `第 ${tr.iteration} 輪`;
-  const best = tr.best_round == null ? "尚未採用" : `採用第 ${tr.best_round} 輪`;
-  $("train-round").textContent = current;
-  $("hero-signal").hidden = tr.iteration == null;
-  $("hero-training").textContent = tr.stage_name || "尚無訓練階段";
-  $("hero-round").textContent = `${current} · ${best}`;
-  const p = tr.progress;
-  const actual = p?.total ? `${p.done.toLocaleString("zh-TW")} / ${p.total.toLocaleString("zh-TW")} 個局面` : "尚無實測進度";
-  $("hero-progress").textContent = p?.total ? actual : tr.running ? "等待回合輸出" : "上次訓練紀錄";
-  const timing = [Number.isFinite(p?.elapsed) && p.elapsed > 0 ? `已花 ${duration(p.elapsed)}` : "",
-    Number.isFinite(p?.eta) ? `約剩 ${duration(p.eta)}` : ""].filter(Boolean).join(" · ");
-  $("train-progress").replaceChildren(element("strong",null,actual));
-  if (timing) $("train-progress").append(element("span",null,timing));
-  $("train-origin").textContent = `${best} · ${tr.running ? (tr.owned ? "由此啟動器啟動" : "由其他視窗啟動") : "未偵測到訓練程序"}`;
+  const tr = state.training, env = state.environment, g = state.gpu, p = tr.progress;
+  place("access", state.read_only ? "唯讀" : "已連線");
+  place("env-mumu", env.mumu == null ? "未查詢" : env.mumu ? "執行中" : "未開啟");
+  place("env-detector", env.detector.exists ? "就緒" : "找不到權重", env.detector.path);
+  place("env-policy", !env.policy.exists ? "找不到權重" : env.policy.path.match(/round-(\d+)/) ? `第 ${env.policy.path.match(/round-(\d+)/)[1]} 輪模型` : state.config.policy_weights ? "自訂模型" : "預設模型", env.policy.path);
+  place("env-gpu", g ? `${g.load}%　${g.temperature}°C` : "—");
+  place("env-memory", g ? `${(g.used / 1024).toFixed(1)} / ${(g.total / 1024).toFixed(1)} GB` : "—");
+  const current = tr.iteration == null ? "尚無資料" : `第 ${tr.iteration} 輪`;
+  const best = tr.best_round == null ? "尚未採用任何一輪" : `採用第 ${tr.best_round} 輪`;
+  const amount = value => value.toLocaleString("zh-TW");
+  place("train-round", current);
+  place("hero-round", current);
+  place("hero-training", tr.stage_name || "尚無資料");
+  place("hero-percent", p?.total ? `${(100 * p.done / p.total).toFixed(1)}%` : "");
+  place("hero-progress", p?.total ? `${amount(p.done)} / ${amount(p.total)}` : "—");
+  place("hero-elapsed", p?.elapsed > 0 ? duration(p.elapsed) : "—");
+  place("hero-eta", Number.isFinite(p?.eta) ? duration(p.eta) : "—");
+  $("train-progress").replaceChildren(element("strong",null,p?.total ? `${amount(p.done)} / ${amount(p.total)} 個局面` : "尚無進度"));
+  if (Number.isFinite(p?.eta)) $("train-progress").append(element("span",null,`約剩 ${duration(p.eta)}`));
+  place("train-origin", `${best}，${tr.running ? (tr.owned ? "由這個視窗啟動" : "由其他視窗啟動") : "沒有在訓練"}`);
   meter($("train-meter"), p);
   meter($("hero-meter"), p);
   const pos = stages.indexOf(tr.stage);
@@ -203,17 +186,20 @@ function renderState() {
   });
   $("train-stop").hidden = !tr.owned || !tr.job;
   $("train-stop").disabled = state.read_only || tr.job?.stopping;
-  $("train-stop").textContent = tr.job?.stopping ? "正在停止…" : "停止訓練";
+  $("train-stop").textContent = tr.job?.stopping ? "正在停止" : "停止訓練";
   if (!editing) deck = [...(state.config.deck || [])];
   drawHand();
   controls();
   if (page === "deck") renderDeck();
-  if (JSON.stringify(tr.evals) !== lastCharts) renderCharts(tr.evals);
+  const evals = JSON.stringify(tr.evals);
+  if (evals !== lastCharts) { lastCharts = evals; renderCharts(tr.evals); }
+  const rates = JSON.stringify(p?.rates || []);
+  if (rates !== lastRates) { lastRates = rates; renderSpeed(p?.rates || []); }
   renderWork();
   for (const job of Object.values(state.jobs)) {
     if (job.exit && !job.stopping && !reported.has(job.id)) {
       reported.add(job.id);
-      notify(`工作提早結束（代碼 ${job.exit}）。請查看工作輸出以確認原因。`, true);
+      notify(`工作提早結束（代碼 ${job.exit}），原因請看輸出。`, true);
     }
   }
   if (state.config_error && state.config_error !== accessError) {
@@ -226,16 +212,17 @@ async function refreshState() {
   stateBusy = true;
   try {
     const next = await api("state");
-    if (!state) fillFilters(next.cards);
+    const first = !state;
+    if (first) fillFilters(next.cards);
     state = next;
     cardMap = new Map(state.cards.map(card => [card.id, card]));
     renderState();
+    if (first) { matches = null; refreshReports(); }  // 卡名到齊後再畫紀錄
     if (page === "lobby") refreshLog();
   } catch (error) {
     if (!state) {
-      $("access").lastElementChild.textContent = "連線失敗";
-      $("hand-title").textContent = "無法載入手牌";
-      $("environment").textContent = "請用啟動器重新開啟視窗。";
+      $("access").textContent = "連線失敗";
+      $("hand-title").textContent = "請用啟動器重新開啟視窗。";
     }
     if (error.message !== accessError) notify(error.message, true);
     accessError = error.message;
@@ -243,25 +230,37 @@ async function refreshState() {
 }
 function renderWork() {
   const job = activeJobs()[0] || (logPreference && Object.values(state.jobs).find(item => item.id === logPreference && item.exit)) || null;
-  $("hero-copy").hidden = !!job;
   $("live-view").hidden = !job;
-  $("hero-signal").hidden = !!job || state.training.iteration == null;
+  $("side-data").hidden = !!job;
+  sceneMode();
   if (!job) { currentJob = null; return; }
   if (currentJob?.id !== job.id) {
     logOffset = 0;
     logText = "";
-    $("live-log").textContent = "正在等待工作輸出…";
+    $("live-log").textContent = "等待輸出";
   }
   currentJob = job;
-  $("live-tag").textContent = job.kind === "real-train" ? "實驗功能 · 尚未實機驗證" : "競技場工作";
-  $("live-view").classList.toggle("job-ended",job.exit != null);
-  $("live-title").textContent = job.kind === "real-train" ? "真實環境訓練" : job.kind === "dry-run" ? "觀戰中 · 不送觸控" : "對戰進行中";
-  if (job.exit != null) $("live-title").textContent = `工作提早結束（代碼 ${job.exit}）`;
-  $("live-clock").textContent = job.exit == null ? countText(Date.now() / 1000 - job.started) : "已結束";
-  $("live-stop").textContent = job.exit != null ? "返回大廳" : job.stopping ? "正在停止…" : "停止";
-  if (job.exit == null) $("live-stop").prepend(icon("stop"));
+  const names = {"real-train":"真實環境訓練","dry-run":"只看不點",live:"對戰中"};
+  $("live-title").textContent = job.exit != null ? `提早結束（代碼 ${job.exit}）` : names[job.kind];
+  $("live-clock").textContent = job.exit == null ? countText(Date.now() / 1000 - job.started) : "";
+  $("live-stop").textContent = job.exit != null ? "關閉輸出" : job.stopping ? "正在停止" : "停止";
   $("live-stop").disabled = job.exit == null && (job.stopping || state.read_only || pending);
-  $("live-count").textContent = job.kind === "real-train" ? "實驗功能 · 候選模型需驗收才會採用" : "";
+  if (job.kind !== "real-train") $("live-count").textContent = "";
+  else if (!$("live-count").textContent) $("live-count").textContent = "候選模型要驗收通過才會採用";
+}
+// 場景視角跟著目前的工作走；游標停在按鈕上時先預覽那個模式。
+let previewMode = null;
+function sceneMode() {
+  const running = {live:"play","dry-run":"watch","real-train":"real"}[activeJobs()[0]?.kind];
+  replay.home.setMode(previewMode || running || "idle");
+}
+for (const button of $("actions").children) {
+  const show = () => { previewMode = button.dataset.view; sceneMode(); };
+  const hide = () => { previewMode = null; sceneMode(); };
+  button.addEventListener("mouseenter", show);
+  button.addEventListener("mouseleave", hide);
+  button.addEventListener("focus", () => button.matches(":focus-visible") && show());
+  button.addEventListener("blur", hide);
 }
 async function refreshLog() {
   if (!currentJob || logBusy || document.hidden || page !== "lobby") return;
@@ -286,66 +285,102 @@ function renderRealCounts() {
   const completed = [...logText.matchAll(/已完成 (\d+) 場/g)].at(-1)?.[1];
   const updates = [...logText.matchAll(/累計更新 (\d+) 次/g)].at(-1)?.[1];
   $("live-count").textContent = [completed && `已完成 ${completed} 場`, updates && `已更新 ${updates} 次`,
-    "候選模型需驗收才會採用"].filter(Boolean).join(" · ");
+    "候選模型要驗收通過才會採用"].filter(Boolean).join("，");
 }
-function renderCharts(all) {
-  lastCharts = JSON.stringify(all);
-  const data = all.filter(item => Number.isFinite(item.win_rate) && !item.error);
-  const recent = data.filter(item => item.kind === "目前最佳").at(-1);
-  const pct = val => `${(100 * val).toFixed(1)}%`;
-  $("eval-insight").textContent = recent
-    ? `第 ${recent.file.match(/\d+/)?.[0]} 輪對上一版勝率 ${pct(recent.win_rate)}；${recent.accepted === true ? "達到 52% 門檻，已採用" : recent.accepted === false ? "未達 52% 門檻，保留上一版" : "未記錄採用結果"}。`
-    : "評估完成後，這裡會顯示實際勝率與區間。";
-  const rounds = [...new Set(data.map(item => Number(item.file.match(/\d+/)?.[0])))].sort((a,b)=>a-b);
-  const validCI = (item) => item.ci95?.length === 2 && item.ci95.every(Number.isFinite);
+// 和訓練紀錄一樣，剛好在中間時取偶數（209/400 是 52.2%）。
+const percent = value => {
+  const tenths = value * 1000, up = Math.round(tenths);
+  return `${((up - (Math.abs(up - tenths - .5) < 1e-6 && up % 2 ? 1 : 0)) / 10).toFixed(1)}%`;
+};
+const roundOf = item => Number(item.file.match(/\d+/)?.[0]);
+const validCI = item => item.ci95?.length === 2 && item.ci95.every(Number.isFinite);
+
+// 勝率圖：每輪一格，圓點是對目前最佳、方塊是對起始模型，直線是 95% 區間。
+function evalChart(target, data, height) {
+  const width = Math.max(180, target.clientWidth || 264), left = 34, bottom = height - 18;
+  const chart = svg("svg",{viewBox:`0 0 ${width} ${height}`,height,role:"img","aria-label":data.length
+    ? data.map(item => `第 ${roundOf(item)} 輪對${item.kind} ${percent(item.win_rate)}`).join("；") : "尚無資料"});
+  if (!data.length) {
+    chart.append(svg("text",{x:0,y:16},"尚無資料"));
+    target.replaceChildren(chart);
+    return;
+  }
   const values = data.flatMap(item => [item.win_rate, ...(validCI(item) ? item.ci95 : [])]);
-  const low = Math.max(0, Math.floor(Math.min(.300001, ...values) * 10) / 10);
-  const high = Math.min(1, Math.ceil(Math.max(.699999, ...values) * 10) / 10);
-  const y = v => 147 - (v - low) / (high - low) * 126;
-  const x = r => rounds.length < 2 ? 160 : 76 + 182 * rounds.indexOf(r) / (rounds.length - 1);
-  const plot = element("div","chart");
-  const head = element("div","chart-key");
-  for (const [type,name] of [["best","對目前最佳"],["base","對起始模型"],["threshold","52% 採用門檻"]]) {
-    const key = element("span",type);
-    key.append(element("i"),name);
-    head.append(key);
+  const low = Math.floor(Math.min(.44, ...values) * 20) / 20, high = Math.ceil(Math.max(.6, ...values) * 20) / 20;
+  const y = v => 8 + (high - v) / (high - low) * (bottom - 14);
+  const rounds = [...new Set(data.map(roundOf))].sort((a,b) => a-b), cell = (width - left - 8) / rounds.length;
+  const x = round => left + cell * (rounds.indexOf(round) + .5);
+  for (let v = Math.ceil(low * 10) / 10; v <= high + .001; v += .1) {
+    const half = Math.abs(v - .5) < .001;
+    chart.append(svg("line",{x1:left,x2:width,y1:y(v),y2:y(v),class:half ? "half" : "axis"}),
+      svg("text",{x:0,y:y(v)+4},`${Math.round(v*100)}%`));
   }
-  const chart = svg("svg",{viewBox:"0 0 322 171",role:"img","aria-label":data.length
-    ? data.map(item => `${item.kind} 第 ${item.file.match(/\d+/)?.[0]} 輪 ${pct(item.win_rate)}${validCI(item) ? "，95% 區間 " + item.ci95.map(pct).join(" 至 ") : ""}`).join("；")
-    : "尚無驗收紀錄"});
-  for (const value of [low, .5, .52, high]) {
-    chart.append(svg("line",{x1:35,x2:312,y1:y(value),y2:y(value),class:value === .52 ? "threshold" : value === .5 ? "baseline" : "axis"}));
-    if (value !== .52) chart.append(svg("text",{x:4,y:y(value)+3},`${Math.round(value*100)}%`));
-  }
-  if (!rounds.length) chart.append(svg("text",{x:164,y:63,"text-anchor":"middle"},"尚無驗收紀錄"));
-  rounds.forEach((round,i) => {
-    if (rounds.length < 8 || i === 0 || i === rounds.length-1 || i % Math.ceil(rounds.length/6) === 0) {
-      chart.append(svg("text",{x:x(round),y:165,"text-anchor":"middle"},`第 ${round} 輪`));
+  chart.append(svg("line",{x1:left,x2:width,y1:y(.52),y2:y(.52),class:"gate"}));
+  const probe = svg("line",{y1:8,y2:bottom,class:"probe"}), every = Math.ceil(rounds.length / (width / 60));
+  chart.append(probe);
+  rounds.forEach((round,i) => { if (i % every === 0) chart.append(svg("text",{x:x(round),y:height-3,"text-anchor":"middle"},`第 ${round} 輪`)); });
+  for (const item of data) {
+    const base = item.kind !== "目前最佳", cls = (base ? " base" : "") + (item.accepted ? " on" : "");
+    const cx = x(roundOf(item)) + (base ? 1 : -1) * Math.min(12, cell / 5), cy = y(item.win_rate);
+    if (validCI(item)) {
+      const [a, b] = item.ci95.map(y);
+      chart.append(svg("path",{d:`M${cx} ${a}V${b}M${cx-4} ${a}h8M${cx-4} ${b}h8`,class:"ci" + (base ? " base" : "")}));
     }
-  });
-  for (const [kind, tone, shift] of [["目前最佳","best",-9],["起始模型","base",9]]) {
-    const points = data.filter(item => item.kind === kind).map(item => ({
-      item, x:x(Number(item.file.match(/\d+/)?.[0])) + shift, py:y(item.win_rate)
-    }));
-    if (points.length > 1) chart.append(svg("polyline",{points:points.map(p => `${p.x},${p.py}`).join(" "),class:`series ${tone}`}));
-    for (const {item,x,py} of points) {
-      if (validCI(item)) {
-        const [lower,upper] = item.ci95.map(y);
-        chart.append(svg("line",{x1:x,x2:x,y1:lower,y2:upper,class:`ci ${tone}`}));
-        for (const cy of [lower,upper]) chart.append(svg("line",{x1:x-4.5,x2:x+4.5,y1:cy,y2:cy,class:`ci ${tone}`}));
-      }
-      const cls = `plot-point ${tone}${item.accepted === false ? " rejected" : ""}`;
-      const point = item.accepted === true
-        ? svg("polygon",{points:`${x},${py-5.5} ${x+5.5},${py} ${x},${py+5.5} ${x-5.5},${py}`,class:cls})
-        : svg("circle",{cx:x,cy:py,r:4.3,class:cls});
-      point.append(svg("title",{},`${pct(item.win_rate)} · ${item.games} 局${validCI(item) ? " · 95% 區間 " + item.ci95.map(pct).join("–") : ""}`));
-      chart.append(point);
-      chart.append(svg("text",{x:x + Math.sign(shift)*8,y:py + (tone === "best" ? -3 : 11),"text-anchor":shift < 0 ? "end" : "start",class:"value"},pct(item.win_rate)));
-    }
+    chart.append(base ? svg("rect",{x:cx-3.5,y:cy-3.5,width:7,height:7,class:"mark" + cls}) : svg("circle",{cx,cy,r:4,class:cls}));
   }
-  plot.append(head,element("div","chart-note","◆ 已採用　○ 未採用　┊ 50% 基準"),chart);
-  $("charts").replaceChildren(plot);
+  const readout = target.parentNode.querySelector("h2 span"), rest = "95% 區間";
+  for (const round of rounds) {
+    const zone = svg("rect",{x:x(round)-cell/2,y:0,width:cell,height,class:"hit"});
+    zone.onpointerenter = () => {
+      probe.setAttribute("x1",x(round)); probe.setAttribute("x2",x(round));
+      readout.textContent = `第 ${round} 輪　` + data.filter(item => roundOf(item) === round)
+        .map(item => `${item.kind === "目前最佳" ? "最佳" : "起始"} ${percent(item.win_rate)}`).join("　");
+    };
+    chart.append(zone);
+  }
+  chart.onpointerleave = () => { readout.textContent = rest; };
+  target.replaceChildren(chart);
 }
+let evalData = [];
+function renderCharts(all) {
+  evalData = all.filter(item => Number.isFinite(item.win_rate) && !item.error);
+  drawEvals();
+  const recent = evalData.filter(item => item.kind === "目前最佳").at(-1);
+  $("eval-insight").replaceChildren(...["● 對目前最佳　■ 對起始模型　實心為已採用","實線是採用門檻 52%，虛線是 50%",
+    recent ? `第 ${roundOf(recent)} 輪對上一版 ${percent(recent.win_rate)}，${recent.accepted === true ? "已採用" : recent.accepted === false ? "未採用" : "沒有採用紀錄"}` : ""]
+    .filter(Boolean).map(text => element("div",null,text)));
+}
+function drawEvals() {
+  if (page === "lobby") evalChart($("home-eval"), evalData, 118);
+  if (page === "training") evalChart($("charts"), evalData, Math.max(110, Math.min(300, $("charts").clientHeight)));
+}
+let rateData = [];
+function renderSpeed(rates) {
+  rateData = rates;
+  const target = $("home-speed"), now = $("speed-now"), width = Math.max(180, target.clientWidth || 264), height = 64;
+  const rest = rates.length ? `${Math.round(rates.at(-1)).toLocaleString("zh-TW")} 次/秒` : "";
+  now.textContent = rest;
+  const chart = svg("svg",{viewBox:`0 0 ${width} ${height}`,height,role:"img","aria-label":rest || "尚無資料"});
+  target.replaceChildren(chart);
+  if (rates.length < 2) { chart.append(svg("text",{x:0,y:16},"尚無資料")); return; }
+  const top = Math.ceil(Math.max(...rates) / 500) * 500, y = v => height - 4 - v / top * (height - 12), x = i => 34 + i * (width - 38) / (rates.length - 1);
+  for (const v of [0, top / 2, top]) chart.append(svg("line",{x1:34,x2:width,y1:y(v),y2:y(v),class:"axis"}), svg("text",{x:0,y:y(v)+4},v));
+  const probe = svg("line",{y1:4,y2:height-4,class:"probe"}), dot = svg("circle",{r:3,class:"on probe"});
+  chart.append(svg("polyline",{points:rates.map((v,i) => `${x(i)},${y(v)}`).join(" "),class:"curve"}),probe,dot,svg("rect",{x:34,y:0,width:width-34,height,class:"hit"}));
+  chart.onpointermove = event => {
+    const box = chart.getBoundingClientRect();
+    const i = Math.max(0, Math.min(rates.length - 1, Math.round((event.clientX - box.left - 34) / (width - 38) * (rates.length - 1))));
+    probe.setAttribute("x1",x(i)); probe.setAttribute("x2",x(i));
+    dot.setAttribute("cx",x(i)); dot.setAttribute("cy",y(rates[i]));
+    now.textContent = `${Math.round(rates[i]).toLocaleString("zh-TW")} 次/秒`;
+  };
+  chart.onpointerleave = () => { now.textContent = rest; };
+}
+let resizeTimer;
+window.addEventListener("resize", () => {
+  clearTimeout(resizeTimer);
+  resizeTimer = setTimeout(() => { drawEvals(); if (page === "lobby") renderSpeed(rateData); }, 120);
+});
 
 function fillFilters(cards) {
   const costs = [...new Set(cards.map(card => card.cost))].sort((a,b)=>a-b);
@@ -357,14 +392,27 @@ function fillFilters(cards) {
 }
 function toggleCard(id, source) {
   if (state?.read_only) return;
-  if (deck.includes(id)) deck = deck.filter(card => card !== id);
-  else if (deck.length < 8) deck.push(id);
-  else {notify("已選滿 8 張牌。先從上方移除一張。");return;}
+  const adding = !deck.includes(id);
+  if (adding && deck.length >= 8) { notify("已選滿 8 張，先從上方移除一張。"); return; }
+  const tile = [...$("card-grid").children].find(card => card.dataset.id === id);
+  const from = (adding ? tile : $("deck-slots").children[deck.indexOf(id)])?.getBoundingClientRect();
+  deck = adding ? [...deck, id] : deck.filter(card => card !== id);
   editing = true;
   renderDeck();
+  if (adding) fly(id, from, $("deck-slots").children[deck.length - 1]);
   const node = source === "grid" ? [...$("card-grid").children].find(card => card.dataset.id === id)
     : [...$("deck-slots").children].find(card => !card.disabled);
   node?.focus({preventScroll:true});
+}
+// 選牌時，卡片從格子移到牌組的欄位。
+function fly(id, from, slot) {
+  if (!from || !slot || matchMedia("(prefers-reduced-motion: reduce)").matches) return;
+  const to = slot.getBoundingClientRect(), node = element("div","flyer");
+  node.append(picture(id));
+  Object.assign(node.style, {left:`${to.left}px`,top:`${to.top}px`,width:`${to.width}px`,height:`${to.height - 26}px`});
+  document.body.append(node);
+  node.animate([{transform:`translate(${from.left-to.left}px,${from.top-to.top}px) scale(${from.width/to.width})`},{transform:"none"}],
+    {duration:240,easing:"cubic-bezier(.3,.7,.2,1)"}).onfinish = () => node.remove();
 }
 function renderDeck() {
   if (!state) return;
@@ -375,15 +423,15 @@ function renderDeck() {
   if (sig === deckSignature) return;
   deckSignature = sig;
   const deckCount = $("deck-count");
-  deckCount.replaceChildren(String(deck.length),element("span",null," / 8"));
-  $("deck-average").textContent = `平均聖水 ${deck.length ? (deck.reduce((total,id) => total + (cardMap.get(id)?.cost || 0),0)/deck.length).toFixed(1) : "—"}`;
+  deckCount.textContent = `${deck.length} / 8`;
+  $("deck-average").textContent = `${deck.length ? (deck.reduce((total,id) => total + (cardMap.get(id)?.cost || 0),0)/deck.length).toFixed(1) : "—"}`;
   $("deck-slots").replaceChildren(...Array.from({length:8}, (_,i) => {
     const id = deck[i];
     const slot = element("button","deck-slot"+(id ? "" : " empty"));
     slot.disabled = state.read_only || !id;
     slot.type = "button";
-    slot.setAttribute("aria-label", id ? `移除第 ${i+1} 張：${label(id)}` : `第 ${i+1} 槽：未選牌`);
-    slot.append(picture(id) || icon("deck"),element("span",null,id ? label(id) : `槽位 ${String(i+1).padStart(2,"0")}`));
+    slot.setAttribute("aria-label", id ? `移除第 ${i+1} 張：${label(id)}` : `第 ${i+1} 張：未選`);
+    slot.append(picture(id) || element("span",null,i + 1),element("span",null,id ? label(id) : ""));
     if (id) slot.onclick = () => toggleCard(id,"slot");
     return slot;
   }));
@@ -392,7 +440,7 @@ function renderDeck() {
   $("card-count").textContent = `${cards.length} 張`;
   $("card-empty").hidden = !!cards.length;
   $("card-grid").replaceChildren(...cards.map(card => {
-    const tile = element("button","collection-card");
+    const tile = element("button","tile");
     tile.type = "button";
     tile.dataset.id = card.id;
     tile.disabled = state.read_only;
@@ -401,7 +449,7 @@ function renderDeck() {
     tile.setAttribute("aria-pressed",String(deck.includes(card.id)));
     const image = picture(card.id);
     if (image instanceof HTMLImageElement) image.loading = "lazy";
-    tile.append(image || element("span","missing","暫無卡圖"), element("span","cost-gem",card.cost), element("span",null,label(card.id)));
+    tile.append(image, element("span","cost",card.cost), element("span","label",label(card.id)));
     tile.onclick = () => toggleCard(card.id,"grid");
     return tile;
   }));
@@ -410,14 +458,14 @@ for (const filter of ["search","cost-filter","type-filter"]) $(filter).addEventL
 
 function resultFor(outcome) {
   if (["victory","win"].includes(outcome)) return ["win","勝利"];
-  if (["defeat","loss"].includes(outcome)) return ["loss","落敗"];
+  if (["defeat","loss"].includes(outcome)) return ["loss","戰敗"];
   if (outcome === "draw") return ["draw","平手"];
   if (outcome === "interrupted") return ["unknown","中斷"];
-  return ["unknown","未判定勝負"];
+  return ["unknown","未判定"];
 }
 function runDate(run) {
   const bits = /^(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d)/.exec(run || "");
-  return bits ? `${bits[1]}/${bits[2]}/${bits[3]}　${bits[4]}:${bits[5]}` : run || "無時間紀錄";
+  return bits ? `${bits[2]}/${bits[3]} ${bits[4]}:${bits[5]}` : run || "無時間紀錄";
 }
 async function refreshReports() {
   if (matchBusy || document.hidden) return;
@@ -426,51 +474,53 @@ async function refreshReports() {
     const data = (await api("matches")).matches;
     if (JSON.stringify(matches) === JSON.stringify(data)) return;
     matches = data;
-    $("match-count").textContent = `${matches.length} 局`;
-    if (!matches.length) {
-      $("match-list").replaceChildren(element("p","empty-state","還沒有已結束的對局。完成一場對戰後，戰報會出現在這裡。"));
-      return;
-    }
-    const buttons = matches.map((match,i) => {
+    $("match-count").textContent = `${matches.length} 場`;
+    $("home-matches").replaceChildren(...(matches.length ? matches.slice(0,8).map(match => {
+      const row = element("a");
+      row.href = "#reports";
+      row.append(element("span",null,runDate(match.run)),element("span",null,resultFor(match.outcome)[1]),element("span",null,`出牌 ${match.plays ?? "—"}`));
+      row.onclick = () => selectMatch(match);
+      return row;
+    }) : [element("p","dim","尚無資料")]));
+    if (!matches.length) { $("match-list").replaceChildren(element("p","dim","尚無資料")); return; }
+    $("match-list").replaceChildren(...matches.map(match => {
       const [tone,name] = resultFor(match.outcome);
       const button = element("button",`match ${tone}`);
-      button.setAttribute("aria-pressed",String(i === 0));
-      const stat = element("div");
-      stat.append(element("b",null,`${name} · 第 ${match.matches} 局`),element("small",null,runDate(match.run)));
-      const chevron = element("span","chevron");
-      chevron.append(icon("chev"));
-      button.append(element("i"),stat,chevron);
-      button.onclick = () => {
-        [...$("match-list").children].forEach(item => item.setAttribute("aria-pressed",String(item === button)));
-        showMatch(match);
-      };
+      button.append(element("span",null,`${runDate(match.run)}　第 ${match.matches} 場`),element("span",null,name),element("span",null,`出牌 ${match.plays ?? "—"}`));
+      button.onclick = () => selectMatch(match);
       return button;
-    });
-    $("match-list").replaceChildren(...buttons);
-    showMatch(matches[0]);
-  } catch (error) { $("match-list").replaceChildren(element("p","empty-state",error.message)); }
+    }));
+    selectMatch(matches[0]);
+  } catch (error) { $("match-list").replaceChildren(element("p","dim",error.message)); }
   finally { matchBusy = false; }
 }
+function selectMatch(match) {
+  [...$("match-list").children].forEach((item,i) => item.setAttribute("aria-pressed",String(matches[i] === match)));
+  showMatch(match);
+}
 function showMatch(match) {
-  const [tone,name] = resultFor(match.outcome);
-  const banner = element("header",`match-banner ${tone}`);
-  const crest = element("span","winner-icon");
-  crest.append(icon(tone === "win" ? "crown" : "shield"));
-  const copy = element("div");
-  copy.append(element("h2",null,name),element("p",null,`${runDate(match.run)} · 出牌 ${match.plays ?? "—"} 次`));
-  banner.append(crest,copy);
-  const head = element("div","module-head");
-  head.append(element("h2",null,"出牌時間軸"),element("span",null,"對局經過時間 / 出牌前持有聖水"));
+  const head = element("h2",null,"出牌");
+  head.append(element("span",null,`${runDate(match.run)}　${resultFor(match.outcome)[1]}　共 ${match.plays ?? "—"} 次`));
   const items = match.timeline || [];
-  const timeline = element("ol","timeline");
+  if (!items.length) { $("match-detail").replaceChildren(head,element("p","dim","這一場沒有出牌紀錄。")); return; }
+  const table = element("table"), top = element("tr"), wrap = element("div","table timeline");
+  for (const [name,cls] of [["時間"],["",""],["卡牌"],["出牌前聖水"],["","num"]]) top.append(element("th",cls,name));
+  const body = element("tbody");
   for (const event of items) {
-    const row = element("li");
-    row.append(element("time",null,Number.isFinite(event.t) ? `${event.t.toFixed(1)} 秒` : "—"),
-      picture(event.card) || element("span",null,"—"),
-      element("span",null,label(event.card)),element("small",null,`聖水 ${event.elixir ?? "—"}`));
-    timeline.append(row);
+    const row = element("tr"), pic = element("td","pic"), gauge = element("td");
+    if (event.card) pic.append(picture(event.card));
+    const amount = Number(event.elixir), bar = svg("svg",{viewBox:"0 0 100 8","aria-hidden":"true"});
+    bar.append(svg("path",{d:"M0 7.5H100",stroke:"#6a6a6a"}));
+    if (Number.isFinite(amount) && event.elixir != null) bar.append(svg("rect",{width:Math.max(0,Math.min(100,amount*10)),height:7,fill:"#ededed"}));
+    gauge.append(bar);
+    row.append(element("td",null,Number.isFinite(event.t) ? `${event.t.toFixed(1)} 秒` : "—"),pic,element("td",null,label(event.card)),gauge,element("td","num",event.elixir ?? "—"));
+    body.append(row);
   }
-  $("match-detail").replaceChildren(banner,head,items.length ? timeline : element("p","empty-state","這一局沒有可讀的出牌事件。"));
+  const thead = element("thead");
+  thead.append(top);
+  table.append(thead,body);
+  wrap.append(table);
+  $("match-detail").replaceChildren(head,wrap);
 }
 
 function paragraph(text, warning = false) { return element("p",warning ? "warning" : "",text); }
@@ -512,11 +562,11 @@ async function change(action, body, message) {
   return result;
 }
 function playDialog(training) {
-  dialog("準備開戰",[
+  dialog("開始對戰",[
     paragraph("請先在遊戲內進入訓練營或好友對戰。"),
     paragraph("確認後，程式會真的送出觸控。"),
     ...(training ? [paragraph("會和訓練搶顯示卡，兩邊都會變慢。",true)] : [])
-  ],"確認開戰",async () => {
+  ],"開始對戰",async () => {
     try {await change("play",{mode:"live",confirm_training:training},"已啟動對戰。");}
     catch (error) {
       if (error.code !== "confirm_training") throw error;
@@ -528,7 +578,7 @@ function playDialog(training) {
 $("play").onclick = () => playDialog(!!state?.training?.running);
 $("watch").onclick = async () => {
   pending = true; controls();
-  try { await change("play",{mode:"dry-run"},"已啟動觀戰，不會送出觸控。"); }
+  try { await change("play",{mode:"dry-run"},"已開始，不會送出觸控。"); }
   catch (error) { notify(error.message,true); }
   finally { pending = false; controls(); }
 };
@@ -544,7 +594,7 @@ $("train").onclick = $("lobby-train").onclick = trainDialog;
 function realDialog() {
   dialog("開始真實環境訓練",[
     paragraph("實驗功能，尚未實機驗證。",true),
-    paragraph("請自行在 MuMu 進入訓練營，程式不會按大廳按鈕。"),
+    paragraph("請自行在 MuMu 進入訓練營，程式不會按遊戲大廳的按鈕。"),
     paragraph("對戰中會真的送出觸控，每 5 場更新一次。"),
     paragraph("產出的是候選模型，要驗收後才會採用。"),
   ], "開始真實環境訓練", () => change("real-train",{},"已啟動，請自行進入訓練營。"));
@@ -568,7 +618,7 @@ async function saveDeck(value) {
     deck = [...(state.config.deck || [])];
     drawHand();
     renderDeck();
-    notify(value ? "已儲存出戰牌組。" : "已改回自動辨識手牌。");
+    notify(value ? "已儲存牌組。" : "已改回自動辨識手牌。");
   } catch (error) {notify(error.message,true);}
   finally {pending = false;controls();}
 }
@@ -590,15 +640,18 @@ $("settings").onclick = () => {
   select.value = state.config.policy_weights === "best" ? "best" : state.config.policy_weights ? "custom" : "";
   select.disabled = state.read_only;
   const model = element("label",null,"決策模型");model.append(select);
-  dialog("決策設定",[model,temperature,paragraph("實際權重：" + state.environment.policy.path)],
+  const motion = element("label",null,"主頁動畫"), box = element("input");
+  Object.assign(box,{type:"checkbox",checked:replay.home.motion});
+  box.onchange = () => { replay.home.setMotion(box.checked); replay.playing = box.checked; };
+  motion.append(box);
+  dialog("設定",[model,temperature,motion,paragraph("使用中的權重：" + state.environment.policy.path)],
     "儲存設定",state.read_only ? null : async () => {
       if (select.value === "custom") throw new Error("請選擇預設模型或目前採用的模型。");
-      await change("settings",{temperature:input.valueAsNumber,policy_weights:select.value || null},"已儲存決策設定。");
+      await change("settings",{temperature:input.valueAsNumber,policy_weights:select.value || null},"已儲存設定。");
     });
 };
 document.addEventListener("visibilitychange", () => {
-  document.body.classList.toggle("is-hidden",document.hidden);
-  replay.active(page === "training" && !document.hidden);
+  replay.active(page, document.hidden);
   if (!document.hidden) {
     refreshState();
     if (page === "reports") refreshReports();

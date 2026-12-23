@@ -78,6 +78,7 @@ def read_matches(root: Path) -> list[dict]:
 
 
 PROGRESS = re.compile(r"\b(\d+)\s*/\s*(\d+)\s+states\b")
+RATE = re.compile(r"\b(\d+(?:\.\d+)?)/s interval")
 ELAPSED = re.compile(r"\|\s*(\d+(?:\.\d+)?)s\s*\|")
 
 
@@ -115,4 +116,8 @@ def stage_progress(base, status, read, started):
                 if seconds > 0 and done > 0:
                     progress["eta"] = (total - done) * seconds / done
             break
+    # 每次回報的推論速度，供主控台畫曲線。
+    rates = [float(m[1]) for m in map(RATE.search, lines) if m][-120:]
+    if rates:
+        progress["rates"] = rates
     return progress

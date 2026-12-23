@@ -157,7 +157,9 @@ def test_progress_metrics_and_mtime(root, monkeypatch):
     stage = train / "round-3/.collect-example"
     stage.mkdir(parents=True)
     (train / "state.json").write_text('{"round":3,"stage":"collect"}')
-    (stage / "child.log").write_text("junk\n1600/8028 states | 120.0s | completed step\n")
+    (stage / "child.log").write_text(
+        "junk\n800/8028 states | 1500.5/s interval, 1500.5/s overall | 60.0s | x\n"
+        "1600/8028 states | 1700.0/s interval, 1600.2/s overall | 120.0s | completed step\n")
     live = root / "runs/live/one"
     live.mkdir(parents=True)
     (live / "metrics.jsonl").write_text(
@@ -175,6 +177,7 @@ def test_progress_metrics_and_mtime(root, monkeypatch):
     app = ui.Launcher(root, True, probe=False)
     one = app.state()["training"]
     assert one["progress"]["done"] == 1600 and one["progress"]["total"] == 8028
+    assert one["progress"]["rates"] == [1500.5, 1700.0]
     assert one["progress"]["elapsed"] == 120 and one["progress"]["eta"] == pytest.approx(482.1)
     app.state()
     assert calls.count(train / "state.json") == 1
@@ -288,13 +291,27 @@ def test_window_reuse_refresh_and_close():
     assert late.expired(browser_exited=True)
 
 
-def test_bad_card_crop_is_not_exposed(serve):
+def test_verified_live_art_replaces_bad_card_crops(serve):
     app, server = serve()
     cards = {entry["id"]: entry for entry in app.cards}
-    assert cards["mini_pekka"]["image"] is False
-    assert request(server, "/cards/mini_pekka.png")[0] == 404
-    assert cards["knight"]["image"] is True
-    assert request(server, "/cards/knight.png")[0] == 200
+    for card in ("mini_pekka", "arrows", "musketeer"):
+        assert cards[card]["image"] is True
+        assert request(server, f"/cards/{card}.png")[2] == (ui.CODE_ROOT / f"assets/live_cards/{card}.png").read_bytes()
+    assert cards["hog_rider"]["image"] is True
+    assert request(server, "/cards/hog_rider.png")[0] == 200
+    missing = next(key for key, entry in cards.items() if not entry["image"])
+    assert request(server, f"/cards/{missing}.png")[0] == 404
+
+
+def test_launcher_branding_uses_only_the_cr_favicon(serve):
+    _, server = serve()
+    html = request(server, "/")[2]
+    assert b"<title>cr-pro-agent</title>" in html
+    assert b"/favicon.svg" in html
+    for path in ("/favicon.svg", "/arena3d.js", "/replay.js", "/app.js", "/style.css"):
+        assert request(server, path)[0] == 200
+    for word in ("夜幕", "競技場", "練兵場", "戰報", "大廳"):
+        assert word.encode() not in html
 
 
 def test_window_monitor_keeps_a_reused_profile_alive(root, monkeypatch):
