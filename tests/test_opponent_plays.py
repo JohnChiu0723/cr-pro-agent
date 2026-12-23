@@ -91,9 +91,9 @@ def test_gang_and_army_are_told_from_the_small_cards():
 def test_unrecognised_card_widens_the_range_without_resetting_it():
     assert play(lambda t: (clock_at(t, 1.0), [])) == [None]
     belief = BeliefEngine({"giant": 5})
-    belief.observe_unnamed(2.8 * 3)  # 5 + 3 = 8
+    belief.observe_unnamed(2.8 * 3)  # 6 + 3 = 9
     interval = belief.elixir_interval()
-    assert (round(interval.low, 2), round(interval.high, 2)) == (3.0, 6.0)
+    assert (round(interval.low, 2), round(interval.high, 2)) == (4.0, 7.0)
     assert belief.cycle_state().play_log == ()
 
 

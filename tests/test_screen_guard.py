@@ -154,7 +154,7 @@ class ScreenStateTests(unittest.TestCase):
         self.assertEqual(observed.action.kind, "wait")
         self.assertEqual(observed.state.units, ())
         self.assertEqual(belief.cycle_state().play_log, ())
-        self.assertAlmostEqual(belief.elixir.low, 5.0)
+        self.assertAlmostEqual(belief.elixir.low, 6.0)
         battle = engine.tick_frame(Frame(_battle_image(), 720, 1280, 0.0), 3.0)
         self.assertEqual(probe.calls, 1)
         self.assertEqual(battle.state.screen, "battle")

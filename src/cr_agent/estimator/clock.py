@@ -12,10 +12,14 @@ DOUBLE_AT_S = 120.0
 TRIPLE_AT_S = 240.0
 # 含延長賽的完整時間軸。上游 NATIVE_GAMEPLAY_END_TICK = 6000（20 Hz）。
 GAMEPLAY_END_S = 300.0
+# 遊戲的計時和聖水在開場動畫時就開始跑，畫面看得出是對戰時已經過了約 4 秒。
+# 14 場實戰：第一幀自己已有 7 滴多（開局 6 滴），畫面倒數和 2 倍聖水也都早 4 秒左右。
+INTRO_S = 4.0
+STARTING_ELIXIR = 6.0
 
 
 class MatchClock:
-    """把單調時鐘換成對局時間：本局第一個 battle 幀為 0。
+    """把單調時鐘換成對局時間：本局第一個 battle 幀為 INTRO_S。
 
     離開 battle 超過 gap_s，或已看到勝負，之後再進 battle 才算新局；
     較短的中斷視為同一局的誤判，時間照走。
@@ -35,7 +39,7 @@ class MatchClock:
             or (self._left_at is not None and now - self._left_at > self.gap_s)
         )
         if fresh:
-            self.origin = now
+            self.origin = now - INTRO_S
             self._over = False
         self._left_at = None
         return fresh

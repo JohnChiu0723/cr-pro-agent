@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from cr_agent.estimator.card_cycle import CardCycle
-from cr_agent.estimator.clock import elixir_per_second, multiplier
+from cr_agent.estimator.clock import STARTING_ELIXIR, elixir_per_second, multiplier
 from cr_agent.estimator.opponent_elixir import OpponentElixir
 from cr_agent.state.tables import resolve_card_name
 from cr_agent.estimator.spell_reconciler import SpellReconciler
@@ -19,8 +19,8 @@ class BeliefEngine:
         evo_cycles: dict[str, int] | None = None,
         damage_table: dict[str, float] | None = None,
         *,
-        start_low: float = 5.0,
-        start_high: float = 5.0,
+        start_low: float = STARTING_ELIXIR,
+        start_high: float = STARTING_ELIXIR,
     ) -> None:
         self.costs = dict(costs)
         self._start = (start_low, start_high)
