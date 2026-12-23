@@ -1,0 +1,136 @@
+<!doctype html>
+<html lang="zh-Hant-TW">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <meta name="theme-color" content="#111827">
+  <title>夜幕競技場｜皇室戰爭 AI 啟動器</title>
+  <link rel="icon" href="/crest.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/style.css">
+  <link rel="stylesheet" href="/training.css">
+  <script src="/replay.js" defer></script>
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <svg xmlns="http://www.w3.org/2000/svg" class="symbols" aria-hidden="true">
+    <symbol id="i-arena" viewBox="0 0 24 24"><path d="m3 3 7 3 8 10m2 2-3 3m-1-5 4 4m1-17-7 3-3 4m-3 3-3 4m-2 1 3 3m2-5-4 4"/></symbol>
+    <symbol id="i-flask" viewBox="0 0 24 24"><path d="M9 3h6m-5 0v7l-5 8a2 2 0 0 0 2 3h10a2 2 0 0 0 2-3l-5-8V3M8 15h8"/></symbol>
+    <symbol id="i-deck" viewBox="0 0 24 24"><rect x="6" y="3" width="11" height="17" rx="2"/><path d="m10 3 8-1 3 16-4 1m-11-12-3 1 2 14 5-2m2-12 3 4-3 4-3-4z"/></symbol>
+    <symbol id="i-report" viewBox="0 0 24 24"><path d="M8 3h11v18H6a2 2 0 1 1 0-4h13M6 17V5a2 2 0 0 1 2-2m1 5h7m-7 4h7"/></symbol>
+    <symbol id="i-eye" viewBox="0 0 24 24"><path d="M2 12s4-7 10-7 10 7 10 7-4 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/></symbol>
+    <symbol id="i-crown" viewBox="0 0 24 24"><path d="m3 7 5 4 4-6 4 6 5-4-2 10H5zm3 13h12"/></symbol>
+    <symbol id="i-search" viewBox="0 0 24 24"><circle cx="10" cy="10" r="6"/><path d="m15 15 5 5"/></symbol>
+    <symbol id="i-lock" viewBox="0 0 24 24"><rect x="5" y="10" width="14" height="11" rx="2"/><path d="M8 10V7a4 4 0 0 1 8 0v3m-4 4v3"/></symbol>
+    <symbol id="i-stop" viewBox="0 0 24 24"><rect x="6" y="6" width="12" height="12" rx="1"/></symbol>
+    <symbol id="i-gear" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="m10 3-1 3-3 1-3 1 1 3v2l-1 3 3 1 3 1 1 3h4l1-3 3-1 3-1-1-3v-2l1-3-3-1-3-1-1-3z"/></symbol>
+    <symbol id="i-chev" viewBox="0 0 24 24"><path d="m9 5 7 7-7 7"/></symbol>
+    <symbol id="i-shield" viewBox="0 0 24 24"><path d="m12 2 8 4v6c0 5-4 8-8 10-4-2-8-5-8-10V6zM8 12l3 3 5-6"/></symbol>
+  </svg>
+  <header class="masthead">
+    <a class="brand" href="#lobby" aria-label="夜幕競技場大廳"><img src="/crest.svg" alt=""><span><b>夜幕競技場</b><small>皇室戰爭 AI 啟動器</small></span></a>
+    <nav class="nav" aria-label="啟動器分頁">
+      <a href="#lobby" data-page="lobby"><svg><use href="#i-arena"/></svg>大廳</a>
+      <a href="#training" data-page="training"><svg><use href="#i-flask"/></svg>練兵場</a>
+      <a href="#deck" data-page="deck"><svg><use href="#i-deck"/></svg>牌組</a>
+      <a href="#reports" data-page="reports"><svg><use href="#i-report"/></svg>戰報</a>
+    </nav>
+    <div class="mast-right"><span id="access" class="access"><svg><use href="#i-lock"/></svg><span>連線中</span></span><button id="settings" class="icon-btn" aria-label="決策設定" title="決策設定"><svg><use href="#i-gear"/></svg></button></div>
+  </header>
+
+  <main id="main">
+    <section class="page lobby" id="lobby" aria-labelledby="lobby-title">
+      <div class="hero">
+        <div class="arena-art" aria-hidden="true"></div>
+        <div class="gate left" aria-hidden="true"></div><div class="gate right" aria-hidden="true"></div>
+        <div class="hero-copy" id="hero-copy">
+          <div class="eyebrow hero-kicker"><i></i> 國王的競技場 <i></i></div>
+          <h1 id="lobby-title">夜幕競技場</h1>
+          <p>整備手牌，踏上戰場。</p>
+          <button class="battle-button mutates" id="play" disabled><svg><use href="#i-arena"/></svg><strong>開戰</strong><svg><use href="#i-arena"/></svg></button>
+          <div class="hero-actions">
+            <button class="secondary mutates" id="watch" disabled><svg><use href="#i-eye"/></svg>只看不點</button>
+            <button class="secondary mutates" id="lobby-train" disabled><svg><use href="#i-flask"/></svg>開始訓練</button>
+            <button class="secondary mutates" id="lobby-real" disabled><svg><use href="#i-shield"/></svg>開始真實環境訓練</button>
+          </div>
+        </div>
+        <section class="live-view" id="live-view" hidden aria-label="目前工作">
+          <div class="live-head"><div><div class="eyebrow live-kicker"><span class="dot"></span><span id="live-tag">競技場工作</span></div><h2 id="live-title">對戰進行中</h2></div><time id="live-clock"></time><button class="danger mutates" id="live-stop" disabled><svg><use href="#i-stop"/></svg>停止</button></div>
+          <p id="live-count"></p><div class="log-heading eyebrow">即時輸出</div><pre id="live-log" tabindex="0">正在等待工作輸出…</pre>
+        </section>
+        <a href="#training" class="hero-signal" id="hero-signal" hidden>
+          <span class="eyebrow"><span class="lamp"></span> 練兵場狀態</span>
+          <strong id="hero-training"></strong><span id="hero-round"></span><span id="hero-meter" class="elixir compact"></span><small id="hero-progress"></small>
+        </a>
+      </div>
+      <section class="hand-stage" aria-label="目前牌組">
+        <div id="hand" class="hand" aria-label="八張手牌"></div>
+        <div class="hand-label"><div><span class="eyebrow">出戰配置</span><h2 id="hand-title">載入手牌</h2></div><a href="#deck">前往牌組 <svg><use href="#i-chev"/></svg></a></div>
+      </section>
+    </section>
+
+    <section class="page inner training" id="training" aria-labelledby="train-title" hidden>
+      <div class="page-heading train-heading">
+        <div class="train-heading-title"><h1 id="train-title">練兵場</h1><span class="eyebrow">戰術演練</span></div>
+        <div class="replay-clock" aria-label="示範對局比分與時間"><span class="red-score"><svg><use href="#i-crown"/></svg><b id="score-red" aria-label="紅方皇冠">—</b></span><time id="replay-time">—:—</time><span class="blue-score"><b id="score-blue" aria-label="藍方皇冠">—</b><svg><use href="#i-crown"/></svg></span></div>
+        <div class="heading-actions"><button class="secondary mutates" id="real" disabled>開始真實環境訓練</button><button class="primary mutates" id="train" disabled>開始訓練</button><button class="danger mutates" id="train-stop" hidden>停止訓練</button></div>
+      </div>
+      <div class="training-body">
+        <aside class="training-rail">
+          <section class="route panel" aria-label="訓練流程">
+            <div class="module-head"><h2>本輪路線</h2><span id="train-round">—</span></div>
+            <ol id="route-list"><li>收集局面</li><li>學習出法</li><li>更新局面評分</li><li>對目前最佳驗收</li><li>對起始模型驗收</li></ol>
+            <div class="route-energy"><div id="train-meter" class="elixir"></div><div id="train-progress">尚未取得進度</div><small id="train-origin"></small></div>
+          </section>
+          <section class="evaluations panel" aria-label="訓練各輪驗收">
+            <div class="eval-heading"><h2>每輪驗收</h2><span>95% 區間</span></div>
+            <div id="charts" class="charts"></div><p id="eval-insight">等待驗收紀錄</p>
+          </section>
+        </aside>
+        <section id="spectator" class="spectator" aria-label="戰場示範">
+          <div class="board-frame">
+            <div class="board"><canvas id="board" width="576" height="1024" tabindex="0" aria-label="18×32 示範對局戰場：紅方在上、藍方在下。方向鍵查看單位，Esc 取消選取。"></canvas><div class="board-empty" id="board-empty">等待示範影格</div><div class="unit-inspect" id="unit-inspect" role="status" hidden></div></div>
+          </div>
+          <div class="replay-controls">
+            <button id="replay-play" class="secondary" hidden>播放</button>
+            <label class="sr-only" for="replay-speed">示範速度</label><select id="replay-speed"><option value="1">1 倍</option><option value="2">2 倍</option><option value="4">4 倍</option></select>
+            <input type="range" id="replay-slider" min="0" max="0" value="0" aria-label="示範對局時間軸" disabled>
+            <button id="replay-next" class="secondary" disabled>下一局</button>
+            <details class="overlay-options"><summary>疊圖</summary><div><label><input type="checkbox" data-overlay="names" checked> 名稱</label><label><input type="checkbox" data-overlay="health" checked> 血量</label><label><input type="checkbox" data-overlay="grid" checked> 格線</label></div></details>
+          </div>
+        </section>
+        <aside class="spectator-desk panel" aria-label="雙方手牌與場上紀錄">
+          <div class="desk-heading"><div class="desk-title"><h2>戰場示範</h2><button id="replay-start" class="primary mutates" disabled>開始示範</button></div><p id="replay-label">示範對局：目前採用的模型自己對打</p><p id="replay-result" hidden></p></div>
+          <div class="team red"><div class="team-name"><i></i>紅方 <b id="red-elixir">—</b></div><meter id="red-gauge" min="0" max="10" value="0" aria-label="紅方聖水"></meter><div class="team-cards"><div id="red-hand" class="team-hand"></div><div class="next-card"><span id="red-next">—</span>下一張</div></div></div>
+          <section class="battle-journal" aria-label="場上紀錄"><div class="eyebrow">場上紀錄</div><ol id="replay-events"><li>尚無出牌事件</li></ol></section>
+          <div class="team blue"><div class="team-name"><i></i>藍方 <b id="blue-elixir">—</b></div><meter id="blue-gauge" min="0" max="10" value="0" aria-label="藍方聖水"></meter><div class="team-cards"><div id="blue-hand" class="team-hand"></div><div class="next-card"><span id="blue-next">—</span>下一張</div></div></div>
+        </aside>
+      </div>
+    </section>
+
+    <section class="page inner deck-page" id="deck" aria-labelledby="deck-title" hidden>
+      <div class="page-heading"><div><div class="eyebrow"><span>02</span> / 出戰配置</div><h1 id="deck-title">牌組</h1></div><div class="heading-actions"><button class="secondary mutates" id="auto-deck" disabled>改回自動辨識</button><button class="primary mutates" id="save-deck" disabled>儲存牌組</button></div></div>
+      <section class="deck-tray panel" aria-label="八張出戰手牌">
+        <div class="tray-summary"><div class="eyebrow">出戰手牌</div><strong id="deck-count">0<span> / 8</span></strong><small id="deck-average">平均聖水 —</small></div>
+        <div id="deck-slots" class="deck-slots"></div>
+      </section>
+      <section class="library" aria-label="收藏卡牌">
+        <div class="library-toolbar"><div><h2>卡牌收藏</h2><span id="card-count"></span></div>
+          <div class="filters"><label class="search"><svg><use href="#i-search"/></svg><input type="search" id="search" placeholder="搜尋中文或英文卡名" aria-label="搜尋卡名"></label>
+            <select id="cost-filter" aria-label="聖水費用"><option value="">全部費用</option></select>
+            <select id="type-filter" aria-label="卡牌類型"><option value="">全部類型</option><option value="troop">部隊</option><option value="spell">法術</option><option value="building">建築</option><option value="tower_troop">塔部隊</option></select></div>
+        </div>
+        <div class="library-scroll" tabindex="0" aria-label="卡牌清單"><div id="card-grid" class="card-grid"></div><p id="card-empty" class="empty-state" hidden>沒有符合條件的卡牌，試試其他名稱或篩選。</p></div>
+      </section>
+    </section>
+
+    <section class="page inner reports" id="reports" aria-labelledby="report-title" hidden>
+      <div class="page-heading"><div><div class="eyebrow"><span>03</span> / 對局回顧</div><h1 id="report-title">戰報</h1></div><p>查閱已結束的對局與出牌順序。</p></div>
+      <div class="report-grid"><aside class="panel report-side"><div class="module-head"><h2>近期對局</h2><span id="match-count">—</span></div><div id="match-list" class="match-list"><p class="empty-state">正在載入對局紀錄…</p></div></aside>
+      <section id="match-detail" class="panel match-detail" aria-label="出牌時間軸"><p class="empty-state">選擇一場對局查看詳細資料。</p></section></div>
+    </section>
+  </main>
+  <footer class="foot"><span><i class="dot"></i> 本機競技場</span><div id="environment">正在讀取環境資訊…</div><span id="gpu">顯示卡 —</span></footer>
+  <div id="notice" class="notice" role="status" hidden></div>
+  <dialog id="dialog" aria-labelledby="dialog-title"><form id="dialog-form"><div class="dialog-mark"><img src="/crest.svg" alt=""></div><div class="eyebrow">競技場指令</div><h2 id="dialog-title"></h2><div id="dialog-body"></div><p id="dialog-error" role="alert" hidden></p><div class="dialog-actions"><button class="secondary" id="cancel" type="button">取消</button><button class="primary mutates" id="confirm" type="submit">確認</button></div></form></dialog>
+</body>
+</html>

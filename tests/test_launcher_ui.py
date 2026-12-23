@@ -1,0 +1,340 @@
+import http.client
+import json
+import shutil
+import subprocess
+import sys
+import threading
+from pathlib import Path
+
+import pytest
+
+from scripts import launcher_ui as ui
+
+
+@pytest.fixture
+def root(tmp_path):
+    (tmp_path / "configs").mkdir()
+    shutil.copy(ui.CODE_ROOT / "configs/cards.yaml", tmp_path / "configs/cards.yaml")
+    return tmp_path
+
+
+@pytest.fixture
+def serve(root):
+    servers = []
+
+    def run(read_only=False):
+        app = ui.Launcher(root, read_only, probe=False)
+        server = ui.make_server(app, 0)
+        thread = threading.Thread(target=server.serve_forever)
+        thread.start()
+        servers.append((server, thread))
+        return app, server
+
+    yield run
+    for server, thread in servers:
+        server.shutdown()
+        thread.join()
+        server.server_close()
+
+
+def request(server, path, payload=None, *, cookie=None, host=None, origin=None, mime="application/json"):
+    conn = http.client.HTTPConnection("127.0.0.1", server.server_port, timeout=4)
+    address = f"127.0.0.1:{server.server_port}"
+    headers = {"Host": host or address}
+    if cookie:
+        headers["Cookie"] = cookie
+    if payload is not None:
+        headers.update({"Origin": origin or "http://" + address, "Content-Type": mime})
+    try:
+        conn.request("GET" if payload is None else "POST", path, None if payload is None else json.dumps(payload), headers)
+        res = conn.getresponse()
+        return res.status, res.headers, res.read()
+    finally:
+        conn.close()
+
+
+def auth(app, server):
+    status, headers, _ = request(server, f"/?token={app.token}")
+    assert status == 303 and headers["Location"] == "/"
+    assert "HttpOnly" in headers["Set-Cookie"] and "SameSite=Strict" in headers["Set-Cookie"]
+    return headers["Set-Cookie"].split(";")[0]
+
+
+def test_http_boundaries(serve):
+    app, server = serve()
+    assert request(server, "/api/state")[0] == 403
+    cookie = auth(app, server)
+    assert request(server, "/api/state", host="example.com", cookie=cookie)[0] == 403
+    assert request(server, "/api/deck", {"deck": None}, cookie=cookie, origin="http://example.com")[0] == 403
+    assert request(server, "/api/deck", {"deck": None}, cookie=cookie, mime="text/plain")[0] == 415
+    assert request(server, "/api/deck", {"deck": "x" * 9000}, cookie=cookie)[0] == 413
+    assert request(server, "/cards/%2e%2e%2fconfigs/cards.yaml", cookie=cookie)[0] == 404
+    code, headers, _ = request(server, "/api/state", cookie=cookie)
+    assert code == 200 and headers["Cache-Control"] == "no-store"
+    assert "default-src 'self'" in headers["Content-Security-Policy"]
+
+
+def test_read_only_never_creates_root_files(root, serve):
+    app, server = serve(True)
+    cookie = auth(app, server)
+    before = list(root.rglob("*"))
+    assert request(server, "/api/state", cookie=cookie)[0] == 200
+    for action in ("play", "train", "real-train", "stop", "deck", "settings", "spectate"):
+        assert request(server, "/api/" + action, {}, cookie=cookie)[0] == 403
+    assert list(root.rglob("*")) == before
+
+
+def test_deck_settings_and_invalid_values(root, serve):
+    app, server = serve()
+    cookie = auth(app, server)
+    deck = ["giant", "knight", "archers", "arrows", "mini_pekka", "minions", "fireball", "musketeer"]
+    assert request(server, "/api/deck", {"deck": deck}, cookie=cookie)[0] == 200
+    assert request(server, "/api/settings", {"temperature": 0.5, "policy_weights": "best"}, cookie=cookie)[0] == 200
+    assert json.loads((root / "configs/play.json").read_text()) == {
+        "deck": deck, "temperature": .5, "policy_weights": "best",
+    }
+    assert request(server, "/api/deck", {"deck": deck[:-1]}, cookie=cookie)[0] == 400
+    assert request(server, "/api/settings", {"temperature": 1, "policy_weights": "../x"}, cookie=cookie)[0] == 400
+
+
+def test_foreign_train_blocks_real_and_requires_confirmation(root, serve):
+    app, server = serve()
+    app.processes = [(123456, f'train_lookahead.py --out "{root / ui.start.TRAIN_OUT}"')]
+    cookie = auth(app, server)
+    assert request(server, "/api/play", {"mode": "live"}, cookie=cookie)[0] == 409
+    assert request(server, "/api/real-train", {}, cookie=cookie)[0] == 409
+    assert request(server, "/api/stop", {"job": "train"}, cookie=cookie)[0] == 403
+
+
+def test_wrapper_arguments():
+    cmd = ui.wrap_command(["py", "-3.12", "scripts/train_lookahead.py", "--out", "one two"], Path("stop.flag"))
+    assert cmd[0] == sys.executable
+    assert cmd[-4:] == ["--", "scripts/train_lookahead.py", "--out", "one two"]
+    assert "--parent-pid" not in cmd
+
+
+def test_child_interrupt(tmp_path):
+    script = tmp_path / "fake.py"
+    script.write_text("import time\ntry:\n print('ready', flush=True)\n while True: time.sleep(.05)\nexcept KeyboardInterrupt:\n print('caught', flush=True)\n")
+    stop = tmp_path / "stop.flag"
+    p = subprocess.Popen(ui.wrap_command([sys.executable, str(script)], stop),
+                         stdout=subprocess.PIPE, text=True, cwd=tmp_path)
+    with p:
+        try:
+            assert p.stdout.readline().strip() == "ready"
+            stop.touch()
+            assert p.communicate(timeout=5)[0].strip() == "caught"
+            assert p.returncode == 0
+        finally:
+            if p.poll() is None:
+                p.kill()
+
+
+def test_child_exposes_the_same_script_arguments_and_import_path(tmp_path):
+    script = tmp_path / "nested" / "fake.py"
+    script.parent.mkdir()
+    script.write_text("import json, sys\nprint(json.dumps([sys.argv, sys.path[0]]))\n")
+    result = subprocess.run(ui.wrap_command([sys.executable, "nested/fake.py", "one two"],
+                                           tmp_path / "stop.flag"), cwd=tmp_path, text=True,
+                            capture_output=True, check=True, timeout=5)
+    argv, path = json.loads(result.stdout)
+    assert argv == ["nested/fake.py", "one two"]
+    assert Path(path) == script.parent
+
+
+def test_read_shared_closes_target_before_returning(tmp_path):
+    target = tmp_path / "state.json"
+    replacement = tmp_path / "state.json.tmp"
+    target.write_bytes(b"old")
+    replacement.write_bytes(b"new")
+    assert ui.read_shared(target) == "old"
+    replacement.replace(target)
+    assert target.read_bytes() == b"new"
+
+
+def test_progress_metrics_and_mtime(root, monkeypatch):
+    train = root / ui.start.TRAIN_OUT
+    stage = train / "round-3/.collect-example"
+    stage.mkdir(parents=True)
+    (train / "state.json").write_text('{"round":3,"stage":"collect"}')
+    (stage / "child.log").write_text("junk\n1600/8028 states | 120.0s | completed step\n")
+    live = root / "runs/live/one"
+    live.mkdir(parents=True)
+    (live / "metrics.jsonl").write_text(
+        '{"kind":"play","match":1,"card":"knight","t":1}\n{broken\n'
+        '{"kind":"match","matches":1,"plays":1,"outcome":"victory"}\n'
+    )
+    calls = []
+    original = ui.read_shared
+
+    def read(path):
+        calls.append(path)
+        return original(path)
+
+    monkeypatch.setattr(ui, "read_shared", read)
+    app = ui.Launcher(root, True, probe=False)
+    one = app.state()["training"]
+    assert one["progress"]["done"] == 1600 and one["progress"]["total"] == 8028
+    assert one["progress"]["elapsed"] == 120 and one["progress"]["eta"] == pytest.approx(482.1)
+    app.state()
+    assert calls.count(train / "state.json") == 1
+    (train / "state.json").write_text('{"round":3,"stage":"collect","best_round":2}')
+    assert app.state()["training"]["best_round"] == 2
+    assert calls.count(train / "state.json") == 2
+    assert ui.read_matches(root)[0]["timeline"][0]["card"] == "knight"
+
+
+def test_reopened_ui_only_signals_a_matching_train_job(root, serve):
+    app, server = serve()
+    cookie = auth(app, server)
+    job_id = app.new_id("train")
+    stop = app.stop_path(job_id)
+    stop.parent.mkdir(parents=True)
+    job = dict(id=job_id, kind="train", pid=98765, started=1, stop_file=str(stop))
+    (app.store / "train-job.json").write_text(json.dumps(job))
+    command = f'python launcher_child.py --stop-file "{stop}" -- scripts/train_lookahead.py --out "{app.base}"'
+    app.processes = [(job["pid"],command.replace(".stop", ".other"))]
+    assert request(server, "/api/stop", {"job": job_id}, cookie=cookie)[0] == 403
+    assert not stop.exists()
+    app.processes = [(job["pid"],command)]
+    assert request(server, "/api/stop", {"job": job_id}, cookie=cookie)[0] == 200
+    assert stop.is_file()
+
+
+def test_real_training_builds_candidate_only_and_blocks_other_jobs(root, serve, monkeypatch):
+    app, server = serve()
+    cookie = auth(app, server)
+    calls = []
+
+    class FakeProcess:
+        pid = 1978
+
+        def poll(self):
+            return None
+
+    def fake_process(command, **kwargs):
+        calls.append((command,kwargs))
+        return FakeProcess()
+
+    monkeypatch.setattr(ui.subprocess, "Popen", fake_process)
+    assert request(server, "/api/real-train", {}, cookie=cookie)[0] == 200
+    command, options = calls[0]
+    assert options["cwd"] == root
+    assert command[command.index("--capture")+1] == command[command.index("--driver")+1] == "mumu"
+    assert "--manual-lobby" in command
+    checkpoint = command[command.index("--checkpoint-root")+1]
+    assert checkpoint.startswith("runs/real_training/")
+    assert command[command.index("--firstlight-out")+1] == checkpoint + "/candidate.pt"
+    assert request(server, "/api/train", {"hours": 8}, cookie=cookie)[0] == 409
+    assert request(server, "/api/play", {"mode": "live"}, cookie=cookie)[0] == 409
+    assert len(calls) == 1
+
+
+def test_writable_launcher_lock_is_exclusive(root):
+    with ui.launcher_lock(root):
+        with pytest.raises(ui.AlreadyOpen), ui.launcher_lock(root):
+            pass
+    with ui.launcher_lock(root):
+        pass
+
+
+def test_manual_lobby_never_emits_clicks_even_after_a_match():
+    from scripts.auto_rl_train import CampFlow
+
+    flow = CampFlow(end_s=2, stuck_s=60, manual_lobby=True)
+    for screen, now in [("non_battle", 0), ("non_battle", 100), ("battle", 101),
+                        ("victory", 102), ("victory", 105), ("non_battle", 200)]:
+        assert flow.update(screen, now) is None
+    assert flow.consume_finished()
+    assert not flow.consume_finished()
+    assert flow.matches == 1
+
+
+def test_launcher_ping_is_authenticated_and_read_only(serve):
+    app, server = serve(True)
+    client = "49352f36-bf80-43ff-8d4d-1e41eb7ffe5c"
+    assert request(server, f"/api/ping?client={client}")[0] == 403
+    cookie = auth(app, server)
+    assert request(server, f"/api/ping?client={client}", cookie=cookie)[0] == 204
+    assert request(server, "/api/ping", {"client": client}, cookie=cookie, origin="http://example.com")[0] == 403
+    assert request(server, "/api/ping", {"client": client}, cookie=cookie)[0] == 204
+
+
+def test_window_reuse_refresh_and_close():
+    now = 1000
+    lease = ui.WindowLease(clock=lambda: now)
+    lease.touch("old")
+    now += 145
+    assert not lease.expired(browser_exited=True)
+    lease.touch("hidden-tab")
+    lease.depart("old")
+    now += 12
+    assert not lease.expired(browser_exited=True)
+    lease.depart("hidden-tab")
+    now += 1
+    lease.touch("reloaded-tab")
+    now += 12
+    assert not lease.expired(browser_exited=True)
+    lease.depart("reloaded-tab")
+    now += 1
+    assert not lease.expired(browser_exited=True)
+    now += 12
+    assert lease.expired(browser_exited=True)
+    late = ui.WindowLease(clock=lambda: now)
+    late.touch("tab")
+    now += 149
+    assert not late.expired(browser_exited=True)
+    now += 1
+    assert late.expired(browser_exited=True)
+
+
+def test_bad_card_crop_is_not_exposed(serve):
+    app, server = serve()
+    cards = {entry["id"]: entry for entry in app.cards}
+    assert cards["mini_pekka"]["image"] is False
+    assert request(server, "/cards/mini_pekka.png")[0] == 404
+    assert cards["knight"]["image"] is True
+    assert request(server, "/cards/knight.png")[0] == 200
+
+
+def test_window_monitor_keeps_a_reused_profile_alive(root, monkeypatch):
+    from types import SimpleNamespace
+
+    now = 1000.
+    args = []
+    lease = ui.WindowLease(clock=lambda: now)
+    app = SimpleNamespace(store=root, window=lease)
+
+    def time_passes(seconds):
+        nonlocal now
+        now += seconds
+        if now in (1001, 1021, 1041):
+            lease.touch("edge-client")
+        if now == 1045:
+            lease.depart("edge-client")
+
+    def handoff(command):
+        args.extend(command)
+        return SimpleNamespace(poll=lambda: 0)
+
+    monkeypatch.setattr(ui.time, "monotonic", lambda: now)
+    monkeypatch.setattr(ui.time, "sleep", time_passes)
+    monkeypatch.setattr(ui.subprocess, "Popen", handoff)
+    assert ui.monitor_window(app, "http://127.0.0.1:1/", "fake-msedge.exe") == 0
+    assert now == 1055
+    assert "--disable-background-mode" in args
+
+
+def test_desktop_startup_failure_falls_back_without_console_streams(monkeypatch):
+    calls = []
+
+    def broken(*args, **kwargs):
+        raise OSError("模擬啟動失敗")
+
+    monkeypatch.setattr(ui, "Launcher", broken)
+    monkeypatch.setattr(ui, "desktop_message", lambda message, *, fallback=False: calls.append((message,fallback)))
+    with monkeypatch.context() as streams:
+        streams.setattr(ui.sys, "stdout", None)
+        streams.setattr(ui.sys, "stderr", None)
+        assert ui.main(["--desktop"]) == 1
+    assert calls[0][1] is True and "模擬啟動失敗" in calls[0][0]
