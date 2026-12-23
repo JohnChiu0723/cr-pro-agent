@@ -77,6 +77,21 @@ def test_chest_takes_many_taps_and_match_pages_do_not_need_a_player():
     assert nav.step("battle_result", 22, ready=False) == "battle_result_ok"
 
 
+def test_trophy_road_needs_the_whole_page_not_just_the_ok_button():
+    reader = PageReader()
+    image = np.full((1280, 720, 3), 90, np.uint8)
+    boxes = PAGE_PATCHES["trophy_road"]
+    for i, (x0, y0, x1, y1) in enumerate(boxes):
+        image[y0:y1, x0:x1] = reader.templates["trophy_road"][i]
+    assert reader.page(image) == "trophy_road"
+    x0, y0, x1, y1 = boxes[2]
+    image[y0:y1, x0:x1] = 90
+    assert reader.page(image) == "unknown"
+    nav = Navigator("battle")
+    nav.step("trophy_road", 0, ready=False)
+    assert nav.step("trophy_road", 1, ready=False) == "trophy_road_ok"
+
+
 def test_gives_up_when_taps_do_nothing():
     nav = Navigator("battle")
     for t in range(0, 100, 5):

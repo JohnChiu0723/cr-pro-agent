@@ -20,6 +20,8 @@ PAGE_PATCHES = {
     "result": ((315, 1130, 405, 1185),),
     # 真人對戰的結算頁有「再來一場」和「確定」兩顆按鈕。
     "battle_result": ((185, 1145, 315, 1185), (440, 1138, 505, 1178)),
+    # 升獎盃後偶爾會停在獎盃之路。只認「確定」會誤點別的對話框，所以連底部灰列和左側進度條一起比。
+    "trophy_road": ((285, 1200, 435, 1262), (20, 1185, 250, 1270), (4, 1080, 60, 1170)),
 }
 # 開寶箱：底色隨等級變，地板花紋不變。實機寶箱畫面 0.66 以上，其他畫面最高 0.10。
 CHEST_FLOOR = ((0, 900, 200, 1130), (520, 900, 720, 1130))
@@ -37,6 +39,7 @@ TAPS = {
     "result_ok": (360, 1158),
     "battle_result_ok": (472, 1160),
     "chest": (360, 640),
+    "trophy_road_ok": (360, 1232),
 }
 # 寶箱要連點好幾下，畫面都算同一頁。
 CHEST_RETRY_S = 2.0
@@ -135,7 +138,8 @@ class Navigator:
 
     def target(self, page: str, *, ready: bool) -> str | None:
         """ready 表示出牌程式已就緒；還沒就緒只收掉結算頁，不開新局。"""
-        after_match = {"result": "result_ok", "battle_result": "battle_result_ok", "chest": "chest"}
+        after_match = {"result": "result_ok", "battle_result": "battle_result_ok", "chest": "chest",
+                       "trophy_road": "trophy_road_ok"}
         if page in after_match:
             return after_match[page]
         if not ready:
