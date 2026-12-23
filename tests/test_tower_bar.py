@@ -239,3 +239,17 @@ def test_card_label_over_a_healthy_tower_does_not_fell_it(tracker):
 def test_nearly_dead_tower_falls_sooner_but_not_on_one_slow_frame(tracker):
     frames = list(_track(tracker, [(0, 5), (2, None), (2.1, None), (2.2, None)]))
     assert [value for value, _ in frames] == [frames[0][1]] * 3 + [0.0]
+
+
+def test_seasonal_tower_bar_sits_higher_and_its_outline_is_not_an_empty_bar():
+    # 實機裁片：冰雪外觀、滿血 1750 的對手左塔，血條比一般高約 7 像素。
+    from pathlib import Path
+
+    import cv2
+
+    from cr_agent.perception.tower_bar import tower_bar_ratio
+
+    crop = cv2.imread(str(Path(__file__).parent / "fixtures" / "snow_tower_bar.png"))
+    image = np.zeros((1280, 720, 3), dtype=np.uint8)
+    image[180:215, 130:240] = crop[..., ::-1]
+    assert tower_bar_ratio(image, "enemy_left") == 1.0

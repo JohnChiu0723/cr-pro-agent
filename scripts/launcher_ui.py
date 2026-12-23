@@ -475,8 +475,8 @@ class Launcher:
             if not confirmed and (warnings := self.conflicts()):
                 raise Failure(409, "".join(warnings), code="confirm_training")
             training = start.training_status(root=self.root, read_text=self.cached_text)
-            config = self.play_config(self.config(), training["best_round"])
-            return {"job": self.launch(mode, start.build_run_live_command(config, mode, root=self.root))}
+            # "best" 交給 start.py 解析，才會帶上 --follow-training、局間自動換新版。
+            return {"job": self.launch(mode, start.build_run_live_command(self.config(), mode, root=self.root))}
         if name == "train":
             hours = body["hours"]
             if not finite(hours) or not 0 < hours <= 168:

@@ -25,6 +25,7 @@ from cr_agent.exec.input_driver import (
 )
 from cr_agent.loop.engine import Engine
 from cr_agent.mumu_ipc import MumuError, load_mumu
+from cr_agent.perception.auto_deck import AutoDeckClassifier
 from cr_agent.perception.capture import BlankCaptureError, MumuCaptureSource, WindowCaptureSource
 from cr_agent.perception.hud_reader import HudReader, LiveCardClassifier, build_card_classifier, detect_screen_state
 from cr_agent.perception.live_warnings import LiveWarnings
@@ -33,6 +34,7 @@ from cr_agent.policy.bc_policy import BCPolicy
 from cr_agent.policy.firstlight_policy import FirstLightPolicy, available_firstlight, firstlight_weights
 from cr_agent.policy.rule_policy import RulePolicy
 from cr_agent.policy.tactical_guard import TacticalGuard
+from cr_agent.policy.trained_model import ModelFollower, describe_model, format_model, read_adopted
 from cr_agent.state.tables import load_arena, load_catalog
 
 
@@ -380,6 +382,22 @@ def resolve_firstlight_path(root: Path, args) -> Path:
     return firstlight_weights(root, args.firstlight_model)
 
 
+def load_firstlight(path, args, catalog):
+    return FirstLightPolicy.load(
+        str(path), catalog=catalog, temperature=float(args.temperature),
+        device=getattr(args, "policy_device", None),
+    )
+
+
+def replace_firstlight(engine, firstlight):
+    """局間換上新載入的模型；有 TacticalGuard 時只換它包著的那一層。"""
+    if type(engine.policy).__name__ == "FirstLightPolicy":
+        engine.policy = firstlight
+    else:
+        engine.policy.inner = firstlight
+    return engine.policy
+
+
 def resolve_pure_model(kind: str, *, pure_model: bool, use_tactical_guard: bool) -> bool:
     """firstlight 預設純模型。--use-tactical-guard 把斬殺與幾何吸點加回來。"""
 
@@ -428,7 +446,7 @@ def build_policy(args, catalog, arena, root: Path):
         path = resolve_firstlight_path(root, args)
         if not path.is_file():
             raise SystemExit(f"找不到 FirstLight 權重 {path}")
-        policy = FirstLightPolicy.load(str(path), catalog=catalog, temperature=float(args.temperature))
+        policy = load_firstlight(path, args, catalog)
         if pure:
             print(f"決策 FirstLightPolicy {path} 純模型", flush=True)
             return policy
@@ -494,6 +512,7 @@ class LiveMeter:
         self.own_mismatches = 0
         self.opp_locked_plays = 0
         self.opp_drifts = 0
+        self._reset_latency()
         # 終局判定：進過 battle 才結算，用單調時鐘，不用可能凍結的 state.elapsed_s。
         self._clock = clock if clock is not None else time.perf_counter
         self._pending_since: float | None = None
@@ -504,7 +523,19 @@ class LiveMeter:
             log_path.parent.mkdir(parents=True, exist_ok=True)
             log_path.write_text("", encoding="utf-8")
 
-    def observe(self, state, action) -> None:
+    def _reset_latency(self) -> None:
+        self._frame_ms: list[float] = []
+        self._react_ms: list[float] = []
+        self._touch_ms: list[float] = []
+        self._steps_from: tuple[float, int] | None = None
+        self._steps_to: tuple[float, int] | None = None
+
+    def note_model(self, row: dict) -> None:
+        """實際載入的模型。之後的對局都由它決策，直到下一筆 model。"""
+        self._write(row)
+
+    def observe(self, state, action, *, timing: dict | None = None) -> None:
+        """timing：react_ms 擷取開始到決定完成、touch_ms 送出觸控、policy_steps 累計推論次數。"""
         self._frame += 1
         screen = state.screen
         if screen == "battle":
@@ -516,8 +547,10 @@ class LiveMeter:
             self._rotations(state)
             self._opponent(state)
             self._spawns(state)
+            if timing is not None:
+                self._note_timing(state, timing)
             if action.kind == "play":
-                self._play(state, action)
+                self._play(state, action, timing)
             return
         # 非對戰畫面
         if not self._in_battle:
@@ -537,6 +570,16 @@ class LiveMeter:
         if now - self._pending_since >= SETTLE_TIMEOUT_S:
             self._settle(None, terminal_timeout=True)
 
+    def _note_timing(self, state, timing: dict) -> None:
+        self._frame_ms.append(float(timing["react_ms"]))
+        steps = timing.get("policy_steps")
+        if steps is not None:
+            point = (float(state.elapsed_s), int(steps))
+            # 換局或時鐘倒退時重新起算。
+            if self._steps_from is None or point[0] < self._steps_from[0]:
+                self._steps_from = point
+            self._steps_to = point
+
     def _settle(self, outcome: str | None, *, terminal_timeout: bool = False) -> None:
         self._match_outcome = outcome
         self._terminal_timeout = terminal_timeout
@@ -547,6 +590,10 @@ class LiveMeter:
             {"kind": "outcome", "outcome": outcome} if outcome is not None else {"kind": "timeout"}
         )
         self._close_match()
+
+    @property
+    def in_match(self) -> bool:
+        return self._in_battle
 
     def take_events(self) -> list[dict]:
         """跑者迴圈取走這幾幀的終局事件（存原圖用），取走即清空。"""
@@ -565,6 +612,7 @@ class LiveMeter:
         self._prev_opp_hand = None
         self._seen_tracks = set()
         self.pending = []
+        self._reset_latency()
 
     def _write(self, row: dict) -> None:
         if self.log_path is None:
@@ -627,7 +675,7 @@ class LiveMeter:
         self._prev_opp_log = log
         self._prev_opp_hand = cycle.hand
 
-    def _play(self, state, action) -> None:
+    def _play(self, state, action, timing: dict | None = None) -> None:
         slot = int(action.card_slot)
         card = state.hand[slot]
         legal = play_is_hud_legal(state, action)
@@ -649,6 +697,11 @@ class LiveMeter:
             "hud_legal": legal,
             "card_kind": kind,
         }
+        if timing is not None:
+            row["react_ms"] = round(float(timing["react_ms"]), 1)
+            row["touch_ms"] = round(float(timing["touch_ms"]), 1)
+            self._react_ms.append(row["react_ms"])
+            self._touch_ms.append(row["touch_ms"])
         self.plays.append(row)
         self._write(row)
         if kind != "spell":
@@ -723,6 +776,12 @@ class LiveMeter:
             f"結果 {summary['outcome'] or '未讀到'}",
             flush=True,
         )
+        if "react_ms_p50" in summary:
+            print(
+                f"出牌延遲 中位 {summary['react_ms_p50']:.0f} ms、95% 內 {summary['react_ms_p95']:.0f} ms，"
+                f"觸控 {summary['touch_ms_p50']:.0f} ms，每秒決策 {summary.get('policy_hz', 0):.2f} 次",
+                flush=True,
+            )
         if self.max_matches and self.matches_done >= self.max_matches:
             self.finished = True
 
@@ -747,7 +806,21 @@ class LiveMeter:
             "placement_error_tiles": None if mean_error is None else round(mean_error, 3),
             "outcome": self._match_outcome,
             "terminal_timeout": self._terminal_timeout,
+            **self._latency_summary(),
         }
+
+    def _latency_summary(self) -> dict:
+        """出牌延遲（毫秒）與實際決策頻率；沒量到就不列。"""
+        row = {}
+        for key, values in (("react_ms", self._react_ms), ("touch_ms", self._touch_ms), ("frame_ms", self._frame_ms)):
+            if values:
+                ordered = sorted(values)
+                row[f"{key}_p50"] = round(ordered[len(ordered) // 2], 1)
+                row[f"{key}_p95"] = round(ordered[min(len(ordered) - 1, int(len(ordered) * 0.95))], 1)
+        if self._steps_from is not None and self._steps_to[0] > self._steps_from[0]:
+            span = self._steps_to[0] - self._steps_from[0]
+            row["policy_hz"] = round((self._steps_to[1] - self._steps_from[1]) / span, 2)
+        return row
 
 
 class DecisionTrace:
@@ -856,6 +929,12 @@ def _run(args, mumu) -> int:
         MumuCaptureSource(mumu) if args.capture == "mumu"
         else WindowCaptureSource(args.window_title, viewport_crop=arena.viewport_crop)
     )
+    follow = getattr(args, "follow_training", None)
+    trained = read_adopted(follow) if follow else None
+    if trained is not None:
+        args.firstlight_weights = str(trained.path)
+    elif follow:
+        print(f"{follow} 還沒有採用的訓練版，先用指定的權重。", flush=True)
     policy = build_policy(args, catalog, arena, root)
     decision_trace = DecisionTrace(Path(args.decision_trace) if args.decision_trace else None)
     trace_policy = _unwrap_firstlight(policy) if decision_trace.path is not None else None
@@ -864,7 +943,8 @@ def _run(args, mumu) -> int:
     belief = BeliefEngine(catalog.costs(), catalog.evo_map(), catalog.crown_table())
     deck = parse_deck(args.deck, catalog)
     classifier = build_card_classifier(root / "assets" / "cards")
-    hud = HudReader(catalog, LiveCardClassifier(deck, classifier) if deck else classifier)
+    hand_reader = LiveCardClassifier(deck, classifier) if deck else AutoDeckClassifier(classifier)
+    hud = HudReader(catalog, hand_reader)
     pure = resolve_pure_model(
         "firstlight" if type(policy).__name__ == "FirstLightPolicy" else args.policy,
         pure_model=bool(args.pure_model),
@@ -924,6 +1004,19 @@ def _run(args, mumu) -> int:
             catalog,
             max_matches=args.max_matches,
         )
+    firstlight = _unwrap_firstlight(engine.policy)
+    follower = None
+    if firstlight is not None:
+        row = describe_model(firstlight, resolve_firstlight_path(root, args), trained)
+        print(format_model(row), flush=True)
+        if meter is not None:
+            meter.note_model(row)
+        if follow:
+            follower = ModelFollower(
+                follow,
+                lambda path: load_firstlight(path, args, catalog),
+                trained,
+            )
     ending_dir = None
     ending_seq = 0
     if overlay_dir is not None:
@@ -941,6 +1034,19 @@ def _run(args, mumu) -> int:
             action = wait_action()
             gesture = None
             canvas = None
+            if follower is not None and not engine.in_battle and (meter is None or not meter.in_match):
+                swapped = follower.poll(time.perf_counter())
+                if swapped is not None:
+                    trained, firstlight = swapped
+                    policy = replace_firstlight(engine, firstlight)
+                    if trace_policy is not None:
+                        firstlight.trace_enabled = True
+                        trace_policy = firstlight
+                    row = describe_model(firstlight, trained.path, trained)
+                    print(format_model(row), flush=True)
+                    if meter is not None:
+                        meter.note_model(row)
+            started = time.perf_counter()
             try:
                 if live and emergency_stop_requested():
                     print("緊急停止")
@@ -949,7 +1055,11 @@ def _run(args, mumu) -> int:
                 if trace_policy is not None:
                     # 戰術斬殺可能不呼叫 FirstLight，不能沿用上一幀的推論資訊。
                     trace_policy.last_trace.clear()
+                if not deck and hand_reader.deck != engine.own_deck:
+                    engine.own_deck = hand_reader.deck
+                    print("認出牌組：" + (", ".join(engine.own_deck) or "手牌和原本不同，重新辨識中"), flush=True)
                 result = tick_match(engine, match_clock, frame, time.perf_counter())
+                total_ms = (time.perf_counter() - started) * 1000.0
                 action, gesture = suppress_off_battle(result.state, result.action, result.gesture)
                 if not live or overlay_dir is not None:
                     canvas = draw_debug(frame.image, arena, result.state, gesture, mode_label)
@@ -990,7 +1100,12 @@ def _run(args, mumu) -> int:
                 fps_origin = now
                 last_print = now
             if meter is not None and result is not None:
-                meter.observe(result.state, action)
+                touch_ms = result.timings_ms.get("execute", 0.0)
+                meter.observe(result.state, action, timing={
+                    "react_ms": total_ms - touch_ms,
+                    "touch_ms": touch_ms,
+                    "policy_steps": None if firstlight is None else firstlight.policy_steps,
+                })
                 # 終局轉場／勝負／逾時：先存沒有 overlay 的原圖，再判斷是否提前退出。
                 if ending_dir is not None and frame is not None and getattr(frame, "image", None) is not None:
                     for event in meter.take_events():
@@ -1026,6 +1141,8 @@ def _run(args, mumu) -> int:
         print("中斷")
         return 0
     finally:
+        if follower is not None:
+            follower.close()
         try:
             if live:
                 release_all(driver)
@@ -1102,6 +1219,19 @@ def build_parser() -> argparse.ArgumentParser:
         "--firstlight-weights",
         default=None,
         help="直接指定 FirstLight 決策權重檔，覆蓋 --firstlight-model 的路徑解析。",
+    )
+    parser.add_argument(
+        "--policy-device",
+        choices=("cpu", "cuda"),
+        default=None,
+        help="決策模型用哪裡算，預設有顯示卡就用。訓練同時在跑時，cpu 約 120 ms，搶顯示卡則約 400 ms。",
+    )
+    parser.add_argument(
+        "--follow-training",
+        default=None,
+        metavar="DIR",
+        help="訓練輸出目錄。載入目前採用的 round-N/policy.pt，並在兩局之間換上新採用的版本；"
+        "還沒有採用版本時用 --firstlight-weights。",
     )
     parser.add_argument(
         "--pure-model",
