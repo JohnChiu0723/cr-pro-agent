@@ -171,9 +171,8 @@ def measure_sim(decks) -> dict:
         def look(memory):
             return convert_observation(vector.observations[0, 0], vector.schema, names, memory)
 
-        def advance(action=wait):
-            vector.actions.fill(wait)
-            vector.actions[0, 0] = action
+        def advance(action=wait, other=wait):
+            vector.actions[0] = action, other
             vector.step()
 
         for deck in decks:
@@ -201,7 +200,7 @@ def measure_sim(decks) -> dict:
                         deploy.setdefault(card, tick * step_s)
                         track.append((tick * step_s, max(u.y for u in units)))
                     advance()
-                moving = [(t, y) for t, y in track if 11 <= y <= 20]
+                moving = [(t, y) for t, y in track if 11 <= y <= 17]  # 再往前，遠程單位會停下打塔
                 if len(moving) >= 4:
                     t, y = np.array(moving).T
                     walk[card] = float(np.polyfit(t, y, 1)[0])
@@ -215,9 +214,12 @@ def measure_sim(decks) -> dict:
                 if last is not None and last[0] == state.phase and last[1] < state.own_elixir < FULL:
                     slopes[str(state.phase)].append((state.own_elixir - last[1]) / step_s)
                 last = state.phase, state.own_elixir
-                legal = np.flatnonzero(vector.masks[0, 0, 1:vector.schema.first_ability]) + 1
-                spend = state.own_elixir >= 8 and len(legal)
-                advance(int(legal[0]) if spend else wait)
+                plays = [wait, wait]
+                if state.own_elixir >= 8:
+                    for side in range(2):  # 雙方都出，比賽才撐得到後面的倍率
+                        legal = np.flatnonzero(vector.masks[0, side, 1:vector.schema.first_ability]) + 1
+                        plays[side] = int(legal[0]) if len(legal) else wait
+                advance(*plays)
     noise = NoiseConfig()
     return {
         "reaction_s": sum(n * p for n, p in DELAYS) * step_s, "deploy_s": deploy, "walk_tiles_per_s": walk,

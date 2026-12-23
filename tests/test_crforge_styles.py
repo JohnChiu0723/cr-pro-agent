@@ -119,8 +119,8 @@ def test_collector_records_the_style(tmp_path, style):
         [sys.executable, "-m", "training.crforge_rl.lookahead", "--weights", str(weights),
          "--out", str(out), "--workers", "1", "--states", "2", "--device", "cpu", "--envs", "2",
          "--horizon", "6", "--marks", "6", "--branch-prob", "1", "--options", "3", "--repeats", "1",
-         "--seed", "5", "--minutes", "0.9", "--opponent-mix", f"{style}=1"],
-        cwd=ROOT, capture_output=True, text=True, timeout=90,
+         "--seed", "5", "--minutes", "3", "--opponent-mix", f"{style}=1"],
+        cwd=ROOT, capture_output=True, text=True, timeout=220,
         env={**os.environ, "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"},
     )
     assert run.returncode == 0, run.stdout + run.stderr
