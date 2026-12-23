@@ -217,14 +217,15 @@ def test_never_starts_a_second_player_program(tmp_path):
     assert "手動確認" in runner.run()
 
 
-def test_waits_for_memory_then_stops_without_starting(tmp_path):
+@pytest.mark.parametrize("free", [(3.0, 40.0, 5.0), (20.0, 40.0, 0.5)])
+def test_waits_for_memory_then_stops_without_starting(tmp_path, free):
     world = _World(["victory"])
     runner = _runner(world, tmp_path, 1)
     runner.start_child = lambda run_dir: pytest.fail("記憶體不足還開打")
-    runner.memory = lambda: (3.0, 40.0)
+    runner.memory = lambda: free
     assert "記憶體不足" in runner.run()
-    ram, commit = auto_battle.free_memory_gb()
-    assert 0 < ram < commit + 1024
+    ram, commit, vram = auto_battle.free_memory_gb()
+    assert 0 < ram < commit + 1024 and vram >= 0
 
 
 def test_user_stop_is_not_retried(tmp_path):

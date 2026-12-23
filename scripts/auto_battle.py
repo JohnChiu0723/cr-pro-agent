@@ -76,10 +76,21 @@ MAX_FAILURES = 3
 MIN_FREE_GB = 20
 # 出牌程式約用 3 GB 實體、5 GB 認可記憶體；和訓練同時跑時曾把記憶體用光，讓桌面當掉。
 MIN_RAM_GB, MIN_COMMIT_GB = 6.0, 15.0
+# 顯示卡記憶體滿的時候，偵測模型載入會卡住好幾分鐘。
+MIN_VRAM_GB = 1.5
 
 
-def free_memory_gb() -> tuple[float, float]:
-    """(可用實體記憶體, 還能認可的記憶體)。"""
+def free_vram_gb() -> float:
+    try:
+        text = subprocess.run(["nvidia-smi", "--query-gpu=memory.free", "--format=csv,noheader,nounits"],
+                              capture_output=True, text=True, timeout=20).stdout
+        return float(text.split()[0]) / 1024
+    except (OSError, subprocess.SubprocessError, ValueError, IndexError):
+        return float("inf")  # 讀不到就不擋
+
+
+def free_memory_gb() -> tuple[float, float, float]:
+    """(可用實體記憶體, 還能認可的記憶體, 可用顯示卡記憶體)。"""
     import ctypes
 
     class Status(ctypes.Structure):
@@ -90,7 +101,7 @@ def free_memory_gb() -> tuple[float, float]:
 
     status = Status(length=ctypes.sizeof(Status))
     ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status))
-    return status.free / 2**30, status.commit_free / 2**30
+    return status.free / 2**30, status.commit_free / 2**30, free_vram_gb()
 
 
 class StopRun(Exception):
@@ -145,7 +156,7 @@ class AutoBattle:
     def __init__(self, *, reader, navigator, grab, tap, screen_state, start_child, out: Path,
                  matches: int, deadline: float, match_timeout_s: float = 900.0,
                  clock=time.monotonic, sleep=time.sleep, emergency=lambda: False, save=None,
-                 recover=None, record=None, memory=lambda: (1e9, 1e9)) -> None:
+                 recover=None, record=None, memory=lambda: (1e9, 1e9, 1e9)) -> None:
         self.reader, self.navigator = reader, navigator
         self.grab, self.tap, self.screen_state = grab, tap, screen_state
         self.start_child, self.out = start_child, Path(out)
@@ -194,20 +205,20 @@ class AutoBattle:
         self.collect_result()
         return "已打完指定場數"
 
-    def wait_for_memory(self, timeout_s: float = 1200.0) -> None:
+    def wait_for_memory(self, timeout_s: float = 7200.0) -> None:
         end = self.clock() + timeout_s
         told = False
         while True:
-            ram, commit = self.memory()
-            if ram >= MIN_RAM_GB and commit >= MIN_COMMIT_GB:
+            ram, commit, vram = self.memory()
+            if ram >= MIN_RAM_GB and commit >= MIN_COMMIT_GB and vram >= MIN_VRAM_GB:
                 return
             if self.emergency():
                 raise StopRun("使用者按了緊急停止")
             if self.clock() >= end:
-                raise StopRun(f"記憶體不足（剩 {ram:.1f} GB），等了 {timeout_s / 60:.0f} 分鐘")
+                raise StopRun(f"記憶體不足（剩 {ram:.1f} GB，顯示卡 {vram:.1f} GB），等了 {timeout_s / 60:.0f} 分鐘")
             if not told:
                 told = True
-                print(f"記憶體剩 {ram:.1f} GB，先等別的程式釋放再開下一場。", flush=True)
+                print(f"記憶體剩 {ram:.1f} GB、顯示卡 {vram:.1f} GB，先等別的程式釋放再開下一場。", flush=True)
             self.sleep(5)
 
     def play_one(self) -> None:
