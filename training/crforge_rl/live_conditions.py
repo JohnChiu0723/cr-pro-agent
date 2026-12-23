@@ -97,6 +97,19 @@ class LevelSampler:
                        for table in ("spells_characters", "spells_buildings", "spells_other")
                        for name, row in rows(table).items() if row["columns"].get("Rarity") in lowest}
 
+    def sample_account(self, rng: Random, own_levels, other_rows, *, tower: int) -> tuple[Levels, Levels]:
+        """The account's own card levels, now or after some upgrades. Returns (own, other).
+
+        In its 13 live matches of 2026-12-23 the opponents' towers were 2 to 3 levels above
+        its own, with cards at about their tower's level.
+        """
+        ahead = rng.choices((0, 1, 2), (.5, .3, .2))[0]
+        own = Levels(tower + ahead, tuple(min(level + ahead, MAX_LEVEL) for level in own_levels))
+        other = min(own.tower + rng.choices((0, 1, 2), (.25, .45, .3))[0], MAX_LEVEL)
+        cards = tuple(_clamp(other + rng.choices((-1, 0, 1), (.3, .5, .2))[0], self.lowest[card], MAX_LEVEL)
+                      for card in other_rows)
+        return own, Levels(other, cards)
+
     def sample(self, rng: Random, rows0, rows1) -> tuple[Levels, Levels]:
         """``rows0`` and ``rows1`` are the engine's card names of the physical seats' decks."""
         decks = [[self.lowest[card] for card in rows] for rows in (rows0, rows1)]

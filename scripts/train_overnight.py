@@ -107,7 +107,7 @@ def main() -> int:
     parser.add_argument("--out", type=Path, default=ROOT / "runs" / "crforge" / "overnight")
     parser.add_argument("--hours", type=float, default=10)
     parser.add_argument("--block", type=int, default=20, help="training iterations between evaluations")
-    parser.add_argument("--pairs", type=int, default=100, help="mirrored game pairs per evaluation")
+    parser.add_argument("--pairs", type=int, default=100, help="mirrored game pairs per evaluation; 0 for none")
     parser.add_argument("--eval-seed", type=int, default=1, help="fixed, so evaluations share the same games")
     parser.add_argument("--baseline", type=Path, help="B-side policy for evaluation (default: Everlight)")
     parser.add_argument("extra", nargs="*", help="options passed to train_ppo")
@@ -133,7 +133,7 @@ def main() -> int:
                 return 1
             time.sleep(30)
             continue
-        if not (out / "policy.pt").is_file():
+        if not args.pairs or not (out / "policy.pt").is_file():
             continue
         evaluate(out, after, args)
     say(out, "time is up")

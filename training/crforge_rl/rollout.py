@@ -3,6 +3,7 @@
 from collections import Counter, defaultdict
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass
+from itertools import count
 from pathlib import Path
 import random
 import signal
@@ -18,8 +19,20 @@ from cr_agent.policy.firstlight_v4.tensors import (
     concatenate_padded_tensor_records,
 )
 from cr_agent.state.tables import load_catalog
-from .decks import DEFAULT_DECK_MIX, MIRROR_CHANCE, TRAIN_DECKS, USER_DECK, sample_matchup
+from .decks import (
+    ACCOUNT_DECK,
+    ACCOUNT_LEVELS,
+    ACCOUNT_TOWER,
+    DEFAULT_DECK_MIX,
+    MIRROR_CHANCE,
+    TRAIN_DECKS,
+    USER_DECK,
+    low_arena_pool,
+    sample_matchup,
+    sample_opponent_deck,
+)
 from .duel import DECISION_TICKS, INSTALL, ROOT, TABLES, DeckRowCache, _engine_module
+from .live_conditions import DELAYS, Conditions, LevelSampler, busy, give
 from .ppo_core import atomic_save, first_distribution, first_step, shaped_reward
 from .sim_policy import BatchedFirstLight, MaskStats, WAIT, encode_play, project_play
 from .sim_state import NameMap, SeatState, convert_observation
@@ -30,6 +43,7 @@ EVERLIGHT = ROOT / "models/firstlight/everlight.pt"
 OPPONENTS = ("current", "everlight", "snapshot", "scripted")
 TRAIN_SEED_LIMIT = 2**30
 KING_HP_11 = 4824
+ACCOUNT_LEVEL_SHARE = .5
 
 
 def training_seed(seed, game_id):
@@ -161,6 +175,7 @@ class Match:
         self.memory = [self.wrapper._new_seat(), self.wrapper._new_seat()]
         self.ref = self.wrapper.net.initial_state(1)
         self.start, self.done = True, False
+        self.pending = None
         self.full = self.full_wait = 0
         self.game_index += 1
 
@@ -252,8 +267,46 @@ def _commands(rows, step, stats):
     return valid, has_legal
 
 
+def _new_game(match, kind, snapshot, seed, rng, settings, deck_counts, extras):
+    """Reset one match: decks, levels and reaction delays for a new battle."""
+    levels, reactions = None, None
+    deck_mix = settings.get("deck_mix", DEFAULT_DECK_MIX)
+    if not settings.get("account_deck"):
+        own, other = sample_matchup(rng, deck_mix, deck_counts, MIRROR_CHANCE)
+        account = False
+    else:
+        # Half the battles are at the account's own levels, where only cards that exist
+        # that low can appear; the rest cover every card and level.
+        account = rng.random() < ACCOUNT_LEVEL_SHARE
+        own = ACCOUNT_DECK
+        if account and rng.random() >= deck_mix[0] / sum(deck_mix):
+            other = extras["low_pool"].sample(rng, deck_counts)
+        else:
+            other = own if account else sample_opponent_deck(rng, own, deck_mix, deck_counts)
+    deck_counts.update(own)
+    deck_counts.update(other)
+    seat = rng.randrange(2)
+    conditions = extras["conditions"] if extras else None
+    if conditions is not None:
+        reactions = conditions.reactions(seed)
+        rows = [match.deck_cache(deck) for deck in ((own, other) if seat == 0 else (other, own))]
+        if account and conditions.live_levels:
+            pair = extras["levels"].sample_account(random.Random(f"levels-{seed}"), ACCOUNT_LEVELS, rows[1 - seat],
+                                                   tower=ACCOUNT_TOWER)
+            levels = pair if seat == 0 else pair[::-1]
+        else:
+            levels = conditions.levels(extras["levels"], seed, *rows)
+    match.reset(kind, snapshot, seat, seed, own, other, settings, levels=levels, reactions=reactions)
+
+
 def collect(matches, names, pools, settings, models, paths, rng, actor, iteration, pipe, record_policy,
-            deck_counts=None):
+            deck_counts=None, extras=None):
+    """Collect each match's quota of learner decisions.
+
+    With reaction delays a chosen card is played 1 to 3 ticks later and the seat neither
+    looks nor thinks meanwhile, so a decision lasts until the seat is free again and
+    carries the reward of all its ticks.
+    """
     device = next(models["current"].parameters()).device
     bf16 = settings["bf16"]
     snapshot_path, snapshots = paths
@@ -262,7 +315,6 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
     rows_by_stream = [[] for _ in matches]
     segments = [[] for _ in matches]
     games, fault_decks, timing = [], [], defaultdict(float)
-    deck_mix = settings.get("deck_mix", DEFAULT_DECK_MIX)
     if deck_counts is None:
         deck_counts = Counter()
     resolver = CleanFeatures(matches[0].vector)
@@ -273,19 +325,22 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
     max_games = TRAIN_SEED_LIMIT // (settings["actors"] * settings["envs"])
     # Absolute iteration blocks keep the seed namespace disjoint across resume.
     # One environment starts at most one game per decision of its own quota.
-    games_per_rollout = max(limits)
+    games_per_rollout = max(limits) * (1 + DELAYS[-1][0] if settings.get("live_delay") else 1)
+    completed = [0] * len(matches)
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     start = perf_counter()
-    for t in range(max(limits)):
+    for t in count():
+        if completed == limits:
+            break
         if pipe.poll():
             if pipe.recv() != "stop":
                 raise RuntimeError("unexpected actor command during collection")
             return None, active_snapshot
         tick_start = perf_counter()
-        active = [(i, m) for i, m in enumerate(matches) if t < limits[i]]
+        active = [(i, m) for i, m in enumerate(matches) if completed[i] < limits[i]]
         groups = defaultdict(list)
-        learned = []
+        learned, first_rows = [], []
         for i, m in active:
             if m.done:
                 kind = rng.choices(OPPONENTS, weights=settings["league"], k=1)[0]
@@ -311,50 +366,47 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                     raise RuntimeError("training seed namespace exhausted")
                 seed = training_seed(settings["seed"], episode_id * settings["actors"] * len(matches)
                                      + actor * len(matches) + i)
-                learner_deck, opponent_deck = sample_matchup(
-                    rng, deck_mix, deck_counts, MIRROR_CHANCE,
-                )
-                for sampled in (learner_deck, opponent_deck):
-                    for card in sampled:
-                        deck_counts[card] += 1
-                m.reset(kind, active_snapshot if kind == "snapshot" else None, rng.randrange(2),
-                        seed, learner_deck, opponent_deck, settings)
+                _new_game(m, kind, active_snapshot if kind == "snapshot" else None, seed, rng, settings,
+                          deck_counts, extras)
             m.vector.actions.fill(WAIT)
             other = 1 - m.seat
-            learner = (m, m.seat, m.encode(m.seat, names))
-            learned.append(learner)
-            groups["current"].append(learner)
-            if m.kind == "scripted":
+            if not busy(m.reactions, m.seat):
+                learner = (m, m.seat, m.encode(m.seat, names))
+                if not rows_by_stream[i]:
+                    first_rows.append(m)
+                learned.append(learner)
+                groups["current"].append(learner)
+            if busy(m.reactions, other):
+                pass
+            elif m.kind == "scripted":
                 m.vector.actions[0, other] = m.bot(m.vector.observations[0, other], m.vector.masks[0, other], m.rng)
             else:
                 groups[m.kind].append((m, other, m.encode(other, names)))
         timing["encode_and_reset"] += perf_counter() - tick_start
         tick_start = perf_counter()
-        if record_policy and t % settings["sequence_length"] == 0:
-            states = [m.memory[side].recurrent for m, side, _ in learned]
-            if states:
-                hidden_cpu = torch.cat([s.hidden for s in states], dim=0).to("cpu")
-                cell_cpu = torch.cat([s.cell for s in states], dim=0).to("cpu")
-                initial = [RecurrentPolicyStateV4(hidden=hidden_cpu[j:j + 1], cell=cell_cpu[j:j + 1])
-                           for j in range(len(states))]
-            else:
-                initial = None
-        else:
-            initial = None
+        initial = {}
+        if record_policy and first_rows:
+            states = [m.memory[m.seat].recurrent for m in first_rows]
+            hidden_cpu = torch.cat([s.hidden for s in states], dim=0).to("cpu")
+            cell_cpu = torch.cat([s.cell for s in states], dim=0).to("cpu")
+            initial = {id(m): RecurrentPolicyStateV4(hidden=hidden_cpu[j:j + 1], cell=cell_cpu[j:j + 1])
+                       for j, m in enumerate(first_rows)}
         positions = {id(m): j for j, (m, side, _) in enumerate(learned)}
 
         # Learner and any "current"-opponent rows share one forward.
-        current_group = groups.pop("current")
-        step = _infer(models["current"], device, current_group, bf16=bf16)
-        valid, has_legal = _commands(current_group, step, mask_stats)
-        ix = torch.tensor([j for j, (m, side, _) in enumerate(current_group) if side == m.seat],
-                          device=device)
-        action_gpu = step.action.index_select(0, ix)
-        value = torch.stack((step.log_prob, step.gate[:, 1].exp(), step.entropy,
-                             step.candidate.gather(1, step.action[:, 1:2]).squeeze(1)), dim=1)
-        numbers = value.index_select(0, ix).cpu()
-        learner_valid = [v for v, (m, side, _) in zip(valid, current_group, strict=True) if side == m.seat]
-        learner_legal = [v for v, (m, side, _) in zip(has_legal, current_group, strict=True) if side == m.seat]
+        current_group = groups.pop("current", [])
+        if current_group:
+            step = _infer(models["current"], device, current_group, bf16=bf16)
+            valid, has_legal = _commands(current_group, step, mask_stats)
+        if learned:
+            ix = torch.tensor([j for j, (m, side, _) in enumerate(current_group) if side == m.seat],
+                              device=device)
+            action_gpu = step.action.index_select(0, ix)
+            value = torch.stack((step.log_prob, step.gate[:, 1].exp(), step.entropy,
+                                 step.candidate.gather(1, step.action[:, 1:2]).squeeze(1)), dim=1)
+            numbers = value.index_select(0, ix).cpu()
+            learner_valid = [v for v, (m, side, _) in zip(valid, current_group, strict=True) if side == m.seat]
+            learner_legal = [v for v, (m, side, _) in zip(has_legal, current_group, strict=True) if side == m.seat]
 
         everlight_rows = groups.pop("everlight", [])
         for kind, group in groups.items():
@@ -364,7 +416,7 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
             _commands(group, step_o, mask_stats)
 
         ref_cpu = None
-        if need_ref:
+        if need_ref and learned:
             # The fixed Everlight opponent and the Everlight reference share
             # weights: run them as one mixed sample/forced batch.
             n_opp = len(everlight_rows)
@@ -380,23 +432,34 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
         elif everlight_rows:
             step_e = _infer(models["everlight"], device, everlight_rows, bf16=bf16)
             _commands(everlight_rows, step_e, mask_stats)
-        action = action_gpu.cpu()
+        if learned:
+            action = action_gpu.cpu()
         timing["inference"] += perf_counter() - tick_start
         tick_start = perf_counter()
         for i, m in active:
-            j = positions[id(m)]
+            j = positions.get(id(m))
             vector, side = m.vector, m.seat
-            own = vector.observations[0, side]
-            full = vector.schema.field(own, "elixir") >= vector.max_elixir * vector.schema.scales["elixir_scale"]
-            wait = vector.actions[0, side] == WAIT
-            m.full += int(full)
-            m.full_wait += int(full and wait)
-            counts["full"] += int(full)
-            counts["full_wait"] += int(full and wait)
-            if full and learner_legal[j]:
-                counts["full_legal"] += 1
-                counts["full_legal_gate_prob_sum"] += float(numbers[j][1])
             features, phi = resolver(vector, side, vector.info(0), settings)
+            rows = rows_by_stream[i]
+            if j is not None:
+                own = vector.observations[0, side]
+                full = vector.schema.field(own, "elixir") >= vector.max_elixir * vector.schema.scales["elixir_scale"]
+                wait = vector.actions[0, side] == WAIT
+                m.full += int(full)
+                m.full_wait += int(full and wait)
+                counts["full"] += int(full)
+                counts["full_wait"] += int(full and wait)
+                if full and learner_legal[j]:
+                    counts["full_legal"] += 1
+                    counts["full_legal_gate_prob_sum"] += float(numbers[j][1])
+                logp, gate, entropy, clp = numbers[j].unbind()
+                m.pending = Decision(learned[j][2] if record_policy else None, initial.get(id(m)),
+                                     action[j], logp, gate, entropy, clp,
+                                     ref_cpu[j] if ref_cpu is not None else None, features,
+                                     0., False, m.start, learner_valid[j])
+                m.start = False
+            decision = m.pending
+            give(vector, m.reactions)
             vector.step()
             info = vector.info(0)
             broken = bool(info["fault"] or info["truncated"])
@@ -417,7 +480,7 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                     raise RuntimeError(f"too many crforge faults, last seed={m.game_seed}: {vector.fault(0)}")
                 terminal = phi
                 after = 0.
-                learner_valid[j] = False
+                decision.valid = False
             elif m.done:
                 # The other seat's enemy_play_count counts accepted, executed plays.
                 plays = vector.schema.field(vector.observations[0, 1 - side], "enemy_play_count")
@@ -431,16 +494,14 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                 after = 0.
             else:
                 _, after = resolver(vector, side, info, settings)
-            reward = shaped_reward(phi, after, settings["gamma"], terminal)
-            logp, gate, entropy, clp = numbers[j].unbind()
-            rows = rows_by_stream[i]
-            rows.append(Decision(learned[j][2] if record_policy else None,
-                                 initial[j] if initial is not None else None,
-                                 action[j], logp, gate, entropy, clp,
-                                 ref_cpu[j] if ref_cpu is not None else None, features,
-                                 reward, m.done, m.start, learner_valid[j]))
-            m.start = False
-            if len(rows) == settings["sequence_length"] or t + 1 == limits[i]:
+            decision.reward += shaped_reward(phi, after, settings["gamma"], terminal)
+            if busy(m.reactions, side) and not m.done:
+                continue
+            decision.done = m.done
+            m.pending = None
+            rows.append(decision)
+            completed[i] += 1
+            if len(rows) == settings["sequence_length"] or completed[i] == limits[i]:
                 segments[i].append(_segment(rows))
                 rows.clear()
         timing["sim_features_and_pack"] += perf_counter() - tick_start
@@ -487,6 +548,14 @@ def actor_main(pipe, actor, settings, scratch):
             names = NameMap(v.metadata)
             pools = [USER_DECK, *TRAIN_DECKS]
             deck_counts = Counter()
+            extras = None
+            if settings.get("live_delay") or settings.get("live_levels"):
+                sampler, cache = LevelSampler(TABLES), matches[0].deck_cache
+                extras = {
+                    "conditions": Conditions(settings["live_delay"], settings["live_levels"]),
+                    "levels": sampler,
+                    "low_pool": low_arena_pool(sampler.lowest, cache.resolve),
+                }
             pipe.send(("ready", None))
             while (cmd := pipe.recv()) != "stop":
                 iteration, weightfile, snapshots, record_policy = cmd
@@ -503,7 +572,7 @@ def actor_main(pipe, actor, settings, scratch):
                     model.refresh_rollout_static_memory()
                 load_seconds = perf_counter() - started
                 result, snapshot = collect(matches, names, pools, settings, models, (snapshot, snapshots),
-                                           rng, actor, iteration, pipe, record_policy, deck_counts)
+                                           rng, actor, iteration, pipe, record_policy, deck_counts, extras)
                 if result is None:
                     return
                 artifact = Path(scratch) / f"actor-{actor}.pt"

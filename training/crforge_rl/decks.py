@@ -19,6 +19,15 @@ USER_DECK: Deck = (
     "giant", "minions", "musketeer", "knight", "mini_pekka", "archers", "arrows", "fireball",
 )
 
+# The deck the account plays now (its deck page, 2026-12-23 15:20) and its card levels.
+ACCOUNT_DECK: Deck = (
+    "minions", "skeletons", "goblin_cage", "arrows", "fireball", "giant", "musketeer", "valkyrie",
+)
+ACCOUNT_LEVELS: tuple[int, ...] = (3, 6, 5, 5, 5, 4, 5, 6)
+ACCOUNT_TOWER = 3  # king tower 3, crown towers still 2
+# Commons, rares and epics exist at this level; legendaries and champions do not.
+LOW_ARENA_LEVEL = 6
+
 TRAIN_DECKS: tuple[Deck, ...] = (
     # Hog 2.6; Hog Earthquake.
     ("hog_rider", "musketeer", "ice_golem", "skeletons", "ice_spirit", "cannon", "fireball", "the_log"),
@@ -183,6 +192,11 @@ class CardPool:
 DEFAULT_POOL = CardPool()
 
 
+def low_arena_pool(lowest: Mapping[str, int], resolve) -> CardPool:
+    """Cards that exist at LOW_ARENA_LEVEL. ``lowest`` is LevelSampler's, ``resolve`` DeckRowCache's."""
+    return CardPool([card for card in DEFAULT_POOL.cards if lowest[resolve(card.name)] <= LOW_ARENA_LEVEL])
+
+
 def sample_deck(rng: Random, counts: Mapping[str, int] | None = None) -> Deck:
     """Sample one formal-pool deck, optionally balancing by previous counts."""
     return DEFAULT_POOL.sample(rng, counts)
@@ -222,6 +236,20 @@ def sample_matchup(
     if rng.random() < mirror_chance:
         return learner, learner
     return learner, sample_training_deck(rng, mix, counts)
+
+
+def sample_opponent_deck(
+    rng: Random,
+    focus: Deck,
+    mix: Sequence[float],
+    counts: Mapping[str, int] | None = None,
+    pool: CardPool = DEFAULT_POOL,
+) -> Deck:
+    """Opponent of a learner that always plays ``focus``: mirror / TRAIN_DECKS / random from ``pool``."""
+    kind = rng.choices(range(3), weights=_normalized_mix(mix))[0]
+    if kind == 0:
+        return focus
+    return rng.choice(TRAIN_DECKS) if kind == 1 else pool.sample(rng, counts)
 
 
 def training_opponent_deck(rng: Random) -> Deck:

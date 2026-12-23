@@ -36,6 +36,7 @@ from cr_agent.policy.firstlight_v4.tensors import (
 )
 
 from .duel import ROOT, engine_unavailable_reason
+from .live_conditions import Conditions
 from .ppo_core import (
     Critic,
     atomic_save,
@@ -126,6 +127,10 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--deck-mix", type=float, nargs=3, default=DEFAULTS["deck_mix"],
                         metavar=("USER", "TRAIN", "RANDOM"),
                         help="deck mix weights: USER_DECK / TRAIN_DECKS / random formal pool")
+    parser.add_argument("--account-deck", action="store_true",
+                        help="the learner always plays the account's deck (deck-mix then picks the opponent's: "
+                             "mirror / TRAIN_DECKS / random), half the time at the account's levels")
+    Conditions.add_arguments(parser)
     parser.add_argument("--vision-noise", action=argparse.BooleanOptionalAction,
                         default=DEFAULTS["vision_noise"])
     parser.add_argument("--opponent-noise", action="store_true", default=DEFAULTS["opponent_noise"])
@@ -169,6 +174,9 @@ def _build_settings(args: argparse.Namespace) -> dict:
         "bf16": args.bf16,
         "league": list(args.league),
         "deck_mix": list(args.deck_mix),
+        "account_deck": args.account_deck,
+        "live_delay": args.live_delay,
+        "live_levels": args.live_levels,
         "vision_noise": args.vision_noise,
         "opponent_noise": args.opponent_noise,
         "kl_initial": args.kl_initial,
@@ -837,6 +845,9 @@ def run(settings: dict) -> int:
                 policy = _train_policy(net, policy_opt, segments, settings, device, iteration,
                                        policy_step=policy_step)
                 policy_step = policy["policy_step"]
+                if device.type == "cuda":
+                    # The update's cached memory is idle during collection; actors need it.
+                    torch.cuda.empty_cache()
                 stage["policy"] = time.monotonic() - started
                 if policy["ratio_mean"] is not None and policy["ratio_mean"] > 0.02:
                     ratio_warning = True
@@ -957,6 +968,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--epochs, --minibatch-sequences, --sequence-length must be positive")
     if len(args.deck_mix) != 3 or any(value < 0 for value in args.deck_mix) or sum(args.deck_mix) <= 0:
         parser.error("--deck-mix must be three nonnegative weights with a positive sum")
+    conditions = Conditions.from_args(parser, args)
+    if args.account_deck and not conditions.live_levels:
+        parser.error("--account-deck needs --live-levels")
     if args.actor_device != "cpu" and not torch.cuda.is_available():
         print("[train] warning: --actor-device cuda but no CUDA device; actors will fail",
               file=sys.stderr, flush=True)
