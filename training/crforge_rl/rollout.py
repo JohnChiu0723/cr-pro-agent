@@ -29,6 +29,7 @@ from .vision_noise import VisionNoise
 EVERLIGHT = ROOT / "models/firstlight/everlight.pt"
 OPPONENTS = ("current", "everlight", "snapshot", "scripted")
 TRAIN_SEED_LIMIT = 2**30
+KING_HP_11 = 4824
 
 
 def training_seed(seed, game_id):
@@ -60,6 +61,11 @@ class CleanFeatures:
                         for name in ("hp", "max_hp", "flags", "kind", "side", "y")}
         self.hp_order = [f"own_{tower}" for tower in ("left", "right", "king")]
 
+    def level_scale(self, vector):
+        """How strong this battle's levels are next to level 11, from both king towers."""
+        maxima = [self.schema.field(vector.observations[0, side], "own_king_max_hp") for side in range(2)]
+        return sum(maxima) / (2 * KING_HP_11) if min(maxima) > 0 else 1.
+
     def __call__(self, vector, seat, info, settings):
         s = self.schema
         block = vector.fields[0]
@@ -69,6 +75,7 @@ class CleanFeatures:
         air = (cols["flags"] & s.flags["air"]) != 0
         building = (cols["flags"] & s.flags["building"]) != 0
         features, towers = [], []
+        unit = 1000 * self.level_scale(vector)
         for side in (seat, 1 - seat):
             obs = vector.observations[0, side]
             features.append(s.field(obs, "elixir") / (s.scales["elixir_scale"] * vector.max_elixir))
@@ -79,7 +86,7 @@ class CleanFeatures:
             selected = char & (cols["side"] == side)
             for category in (~air & ~building, air & ~building, building):
                 matches = selected & category
-                features.extend((np.log1p(np.count_nonzero(matches)), np.log1p(cols["hp"][matches].clip(0).sum() / 1000)))
+                features.extend((np.log1p(np.count_nonzero(matches)), np.log1p(cols["hp"][matches].clip(0).sum() / unit)))
             y = cols["y"][selected]
             norm_y = float(y.mean() / 32_000) if len(y) else .5
             features.append(norm_y if side == 0 else 1. - norm_y)
@@ -132,8 +139,12 @@ class Match:
         self.other_deck = None
         self.done = True
 
-    def reset(self, kind, snapshot, seat, seed, own_deck, other_deck, settings):
+    def reset(self, kind, snapshot, seat, seed, own_deck, other_deck, settings, levels=None, reactions=None):
+        """``levels`` and ``reactions`` are per physical seat (see live_conditions); None for neither."""
         self.kind, self.snapshot, self.seat = kind, snapshot, seat
+        self.reactions = reactions
+        self.levels = None if levels is None else [side.plain for side in levels]
+        setups = {} if levels is None else {f"setup{i}": side.setup() for i, side in enumerate(levels)}
         self.game_seed = seed
         self.own_deck = tuple(own_deck)
         self.other_deck = tuple(other_deck)
@@ -143,7 +154,7 @@ class Match:
         own_rows = self.deck_cache(self.own_deck)
         other_rows = self.deck_cache(self.other_deck)
         self.vector.reset([seed], own_rows if seat == 0 else other_rows,
-                          other_rows if seat == 0 else own_rows)
+                          other_rows if seat == 0 else own_rows, **setups)
         if self.vector.dones[0]:
             raise RuntimeError(f"crforge reset failed, seed={seed}: {self.vector.fault(0)}")
         self.seat_state = [SeatState(), SeatState()]

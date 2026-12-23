@@ -232,13 +232,18 @@ def draw_debug(image, arena, state, gesture, mode_label="DRY-RUN"):
     return canvas
 
 
-def load_detector(weights: str | None, confidence: float):
+EXTRA_DETECTOR_CONF = 0.5
+
+
+def load_detector(weights: str | None, confidence: float, extra: str | None = None):
     """指定的權重載不起來就直接停，不默默退回舊權重。"""
     if not weights:
         return None
-    from cr_agent.perception.detector import YOLODetector
+    from cr_agent.perception.detector import SupplementedDetector, YOLODetector
 
     detector = YOLODetector(weights, threshold=confidence)
+    if extra:
+        detector = SupplementedDetector(detector, YOLODetector(extra, threshold=EXTRA_DETECTOR_CONF))
     detector.load()
     return detector
 
@@ -965,7 +970,7 @@ def _run(args, mumu) -> int:
         bc_weights=None,
         pure_model=pure,
         own_deck=deck,
-        detector=load_detector(args.detector, args.detector_conf),
+        detector=load_detector(args.detector, args.detector_conf, args.extra_detector),
     )
     if decision_trace.path is not None:
         def trace_execution_failure(state, action, gesture, driver_called: bool, error: Exception) -> None:
@@ -1227,6 +1232,7 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--deck", default=None, help="自己的 8 張牌，逗號分隔。給了就用實機卡面比對，並把完整牌組交給模型。")
     parser.add_argument("--detector", default=None, help="指定單位偵測權重。不給就照 models/ 的預設順序。")
+    parser.add_argument("--extra-detector", default=None, help="補充權重：只用來認 --detector 沒學過的卡。")
     parser.add_argument("--detector-conf", type=float, default=0.35, help="配合 --detector 使用的信心門檻。")
     parser.add_argument("--arena", default="configs/arena_calibration.yaml")
     parser.add_argument("--cards", default="configs/cards.yaml")

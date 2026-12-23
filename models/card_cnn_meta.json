@@ -124,11 +124,13 @@
     "spirit_empress",
     "suspicious_bush",
     "vines",
-    "void"
+    "void",
+    "barbarian_king",
+    "minion_giant"
   ],
   "image_size": 64,
   "arch": "dsconv4",
   "val_accuracy": 1.0,
   "min_confidence": 0.1,
-  "label_name_accuracy": 0.9975124378109452
+  "label_name_accuracy": 0.9987562189054726
 }

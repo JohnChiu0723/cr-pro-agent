@@ -340,6 +340,23 @@ def source_holdout(model, classes: list[str], held: dict[str, list], device, *, 
     return report
 
 
+def warm_start(model, classes: list[str], weights: Path) -> None:
+    """接著現有權重練：舊卡的輸出列照卡名搬過來，新卡的列維持隨機起始。"""
+    import torch
+
+    old_classes = json.loads(weights.with_name("card_cnn_meta.json").read_text(encoding="utf-8"))["classes"]
+    old = torch.load(weights, map_location="cpu", weights_only=True)["state_dict"]
+    state = {key: value.clone() for key, value in model.state_dict().items()}
+    for key, value in old.items():
+        if value.ndim and value.shape[0] == len(old_classes) and state[key].shape[0] == len(classes):
+            for row, name in enumerate(old_classes):
+                if name in classes:
+                    state[key][classes.index(name)] = value[row].to(state[key].device)
+        else:
+            state[key] = value
+    model.load_state_dict(state)
+
+
 def train(
     art: dict[str, list],
     out_path: Path,
@@ -352,6 +369,7 @@ def train(
     base_meta: Path | None = None,
     held: dict[str, list] | None = None,
     device_name: str = "auto",
+    init: Path | None = None,
 ) -> dict:
     import torch
     from torch.utils.data import DataLoader
@@ -371,11 +389,13 @@ def train(
         device_name = "cuda" if torch.cuda.is_available() else "cpu"
     device = torch.device(device_name)
     model = CardSlotCNN(len(classes)).to(device)
+    if init is not None:
+        warm_start(model, classes, init)
     train_set = _CardSet(groups, copies, train=True, seed=11)
     val_set = _CardSet(groups, max(4, copies // 6), train=False, seed=29)
     train_loader = DataLoader(train_set, batch_size=batch_size, shuffle=True, num_workers=0, pin_memory=device.type == "cuda")
     val_loader = DataLoader(val_set, batch_size=batch_size, shuffle=False, num_workers=0)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=2e-3, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=2e-3 if init is None else 5e-4, weight_decay=1e-4)
     schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
     criterion = torch.nn.CrossEntropyLoss(label_smoothing=0.05)
     best = -1.0
@@ -491,6 +511,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--holdout-source", choices=("none", "cards", "extra"), default="none",
                         help="把一個來源整個留出，訓練後只拿來驗收")
     parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--init", type=Path, help="接著這份權重練（旁邊要有 card_cnn_meta.json），補新卡時用")
     parser.add_argument("--copies", type=int, default=48)
     parser.add_argument("--batch-size", type=int, default=128)
     parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
@@ -533,6 +554,7 @@ def main(argv: list[str] | None = None) -> int:
         base_meta=ROOT / args.base_meta,
         held=held,
         device_name=args.device,
+        init=args.init and ROOT / args.init,
     )
     print(f"驗證準確率 {result['val_accuracy']:.4f}", flush=True)
     print(f"已寫入 {args.out}（{result['classes']} 類，{result['device']}）", flush=True)

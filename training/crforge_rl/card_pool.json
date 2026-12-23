@@ -94,6 +94,16 @@
       "weight": 1.752335
     },
     {
+      "name": "barbarian_king",
+      "cost": 7,
+      "kind": "troop",
+      "air_unit": false,
+      "champion": true,
+      "win_condition": false,
+      "air_defense": false,
+      "weight": 2.0
+    },
+    {
       "name": "barbarians",
       "cost": 5,
       "kind": "troop",
@@ -762,6 +772,16 @@
       "win_condition": false,
       "air_defense": false,
       "weight": 1.273568
+    },
+    {
+      "name": "minion_giant",
+      "cost": 4,
+      "kind": "troop",
+      "air_unit": true,
+      "champion": false,
+      "win_condition": true,
+      "air_defense": false,
+      "weight": 0.85
     },
     {
       "name": "minion_horde",

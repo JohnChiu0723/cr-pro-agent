@@ -33,6 +33,8 @@ PART2 = ROOT / "data" / "katacr_raw" / "images" / "part2"
 SEGMENT = ROOT / "data" / "katacr_raw" / "images" / "segment"
 # KataCR 兩路相距 345 像素，本機裁圖後相距 374。
 SPRITE_SCALE = 374.0 / 345.0
+# 遊戲內示範畫面兩塔相距 412 像素，實戰 377。
+DEMO_SCALE = 377.0 / 412.0
 _TOWERS = frozenset({"tower_princess", "cannoneer", "dagger_duchess"})
 # 一次出好幾隻的牌，合成時成群貼上。
 _GROUPS = {
@@ -126,6 +128,28 @@ def load_sprites(catalog) -> dict[str, list]:
     return loaded
 
 
+def team_red(image):
+    """我方單位身上的藍色布料換成紅色，當作敵方版本。"""
+    hsv = cv2.cvtColor(image[..., :3], cv2.COLOR_BGR2HSV)
+    blue = (hsv[..., 0] > 98) & (hsv[..., 0] < 125) & (hsv[..., 1] > 90)
+    hsv[..., 0][blue] = 177
+    out = image.copy()
+    out[..., :3] = cv2.cvtColor(hsv, cv2.COLOR_HSV2BGR)
+    return out
+
+
+def load_extra_sprites(root: Path, scale: float) -> dict[str, list]:
+    """遊戲內示範影片切出的單位，都是我方；敵方一半換成紅色布料、一半維持原樣。"""
+    loaded: dict[str, list] = {}
+    for folder in sorted(path for path in root.iterdir() if path.is_dir()):
+        images = [cv2.imread(str(path), cv2.IMREAD_UNCHANGED) for path in sorted(folder.glob("*.png"))]
+        images = [_resize(synth._to_bgra(image), scale) for image in images if image is not None]
+        if images:
+            loaded[f"ally_{folder.name}"] = images
+            loaded[f"enemy_{folder.name}"] = [team_red(image) for image in images] + images
+    return loaded
+
+
 def load_bars() -> dict[str, dict[str, list]]:
     out = {}
     for kind in ("bar-level", "bar"):
@@ -158,7 +182,7 @@ def draw_badge(side: str, level: int):
     return cv2.resize(big, (size, size), interpolation=cv2.INTER_AREA)
 
 
-def compose(plate, sprites, bars, class_of, own_deck, rng: random.Random):
+def compose(plate, sprites, bars, class_of, own_deck, rng: random.Random, focus=(), focus_share: float = 0.0):
     canvas = np.clip(plate.astype(np.float32) * rng.uniform(0.92, 1.08) + rng.uniform(-6, 6), 0, 255).astype(np.uint8)
     height, width = canvas.shape[:2]
     enemy_names = [n for n in sprites if n.startswith("enemy_")]
@@ -166,7 +190,9 @@ def compose(plate, sprites, bars, class_of, own_deck, rng: random.Random):
     deck_names = [n for n in ally_names if n[5:] in own_deck]
     items = []
     for _ in range(rng.randint(2, 10)):
-        if rng.random() < 0.55:
+        if focus and rng.random() < focus_share:
+            name = rng.choice(focus)
+        elif rng.random() < 0.55:
             name = rng.choice(enemy_names)
         else:
             name = rng.choice(deck_names if deck_names and rng.random() < 0.6 else ally_names)
@@ -221,12 +247,22 @@ def compose(plate, sprites, bars, class_of, own_deck, rng: random.Random):
     return canvas, lines
 
 
-def build(out_dir: Path, raw_dirs: list[Path], *, own_deck: set[str], synth_count: int, val_ratio: float, seed: int) -> None:
+def build(out_dir: Path, raw_dirs: list[Path], *, own_deck: set[str], synth_count: int, val_ratio: float, seed: int,
+          extra_sprites: Path | None = None, extra_share: float = 0.35, base_names: Path | None = None) -> None:
     if out_dir.exists() and any(out_dir.iterdir()):
         raise FileExistsError(f"{out_dir} 已有內容，請換一個資料夾")
     catalog = load_catalog(str(ROOT / "configs" / "cards.yaml"))
     sprites = load_sprites(catalog)
-    names = extend_names(load_names(ROOT / "data" / "yolo_dataset" / "data.canonical.yaml"), sprites)
+    base = load_names(base_names or ROOT / "data" / "yolo_dataset" / "data.canonical.yaml")
+    names = extend_names(base, sprites)
+    focus: list[str] = []
+    if extra_sprites is not None:
+        # 新類別一律接在最後，舊編號不動。
+        extra = load_extra_sprites(extra_sprites, DEMO_SCALE / SPRITE_SCALE)
+        names = extend_names(names, extra)
+        for name, images in extra.items():
+            sprites[name] = [*sprites.get(name, []), *images]
+        focus = sorted(extra)
     class_of = {name: i for i, name in enumerate(names)}
     raw_names = yaml.safe_load((PART2 / "ClashRoyale_detection.yaml").read_text(encoding="utf-8"))["names"]
     for split in ("train", "real_val", "synth_val"):
@@ -256,7 +292,7 @@ def build(out_dir: Path, raw_dirs: list[Path], *, own_deck: set[str], synth_coun
     rng = random.Random(seed)
     for index in range(synth_count):
         split = "synth_val" if index < synth_count * 0.05 else "train"
-        canvas, lines = compose(rng.choice(plates), sprites, bars, class_of, own_deck, rng)
+        canvas, lines = compose(rng.choice(plates), sprites, bars, class_of, own_deck, rng, focus, extra_share)
         cv2.imwrite(str(out_dir / "images" / split / f"synth_{index:05d}.jpg"), canvas, [cv2.IMWRITE_JPEG_QUALITY, 92])
         (out_dir / "labels" / split / f"synth_{index:05d}.txt").write_text("\n".join(lines), encoding="utf-8")
         counts["synth_" + split] += 1
@@ -274,10 +310,15 @@ def main() -> int:
     parser.add_argument("--own-deck", default="")
     parser.add_argument("--synth", type=int, default=4000)
     parser.add_argument("--val-ratio", type=float, default=0.12)
+    parser.add_argument("--base-names", type=Path,
+                        help="接著訓練既有權重時，給它當時的 data.yaml；那份的類別編號不動，新類別接在最後")
+    parser.add_argument("--extra-sprites", type=Path, help="data/unit_sprites：<單位>/*.png，遊戲內示範畫面的切片")
+    parser.add_argument("--extra-share", type=float, default=0.35, help="合成畫面裡每個單位抽自新切片的機率")
     parser.add_argument("--seed", type=int, default=0)
     args = parser.parse_args()
     deck = {item.strip() for item in args.own_deck.split(",") if item.strip()}
-    build(args.out, args.raw, own_deck=deck, synth_count=args.synth, val_ratio=args.val_ratio, seed=args.seed)
+    build(args.out, args.raw, own_deck=deck, synth_count=args.synth, val_ratio=args.val_ratio, seed=args.seed,
+          extra_sprites=args.extra_sprites, extra_share=args.extra_share, base_names=args.base_names)
     return 0
 
 

@@ -2,9 +2,10 @@
 
 Rerun with the same --out, --base, --mark, --pairs and --eval-seed to resume completed
 stages. --hours is the budget for this invocation. --proposal-temperature can change
-on resume and applies to new collections; so can --opponent-mix, and --style-pairs for
-later rounds. Use one supervisor per OUT; incomplete
-attempts are kept under each round for diagnostics, not for training.
+on resume and applies to new collections. So can --live-delay and --live-levels: they
+apply to new collections and to eval-best, which decides; eval-base then stays at level 11
+without delay, so it continues the earlier rounds' series. Use one supervisor per OUT;
+incomplete attempts are kept under each round for diagnostics, not for training.
 """
 from __future__ import annotations
 
@@ -29,10 +30,9 @@ else:
 
 
 STAGE_LIMITS = {"bootstrap": 7200, "collect": 7200, "distill": 7200,
-                "fit-value": 3600, "eval-best": 2400, "eval-base": 2400,
-                "eval-styles": 2400}
-STAGE_ESTIMATES = {"distill": 60, "fit-value": 60, "eval-best": 120, "eval-base": 120,
-                   "eval-styles": 120}
+                "fit-value": 3600, "eval-best": 2400, "eval-base": 2400}
+STAGE_ESTIMATES = {"distill": 60, "fit-value": 60, "eval-best": 120, "eval-base": 120}
+PAUSE_FILE = "pause"  # Create this file in --out to stop cleanly before the next stage.
 COLLECT_GRACE = 20  # Collector's timed stop plus watchdog polling/exit overhead.
 MIN_COLLECTION = 60
 ACCEPT_WIN_RATE = .52  # About one standard error above even at 400 games.
@@ -137,7 +137,7 @@ class Supervisor:
 
         args = self.args
         cap = self.remaining() - COLLECT_GRACE
-        flags = ["--envs", args.envs, "--workers", args.workers, "--seed", number]
+        flags = ["--envs", args.envs, "--workers", args.workers, "--seed", number, *args.conditions.flags]
         if stage == "bootstrap":
             duration = args.value_minutes * 60
             if cap - self.reserve("fit-value") < duration:
@@ -145,10 +145,7 @@ class Supervisor:
             quota = 0
             flags += ["--branch-prob", 0]
         else:
-            after = ["distill", "fit-value", "eval-best", "eval-base"]
-            if args.style_pairs:
-                after.append("eval-styles")
-            duration = min(cap - self.reserve(*after),
+            duration = min(cap - self.reserve("distill", "fit-value", "eval-best", "eval-base"),
                            STAGE_LIMITS[stage] - COLLECT_GRACE)
             if duration < MIN_COLLECTION:
                 raise Pause(f"insufficient time for collection ({duration:.0f}s available)")
@@ -162,8 +159,6 @@ class Supervisor:
                       "--horizon", args.horizon, "--marks", args.mark,
                       "--proposal-temperature", args.proposal_temperature,
                       "--branch-batch", args.branch_batch]
-            if args.opponent_mix:
-                flags += ["--opponent-mix", *args.opponent_mix]
 
         attempt = self.attempt(round_dir, stage)
         staging = attempt / "data"
@@ -212,13 +207,16 @@ class Supervisor:
         from training.crforge_rl.evaluate import EVAL_SEED_START, EVAL_SEED_STOP, _summarize
 
         args = self.args
+        # Only the deciding match follows the live conditions.
+        total, conditions = ((args.pairs, args.conditions.flags) if stage == "eval-best"
+                             else (args.base_pairs or args.pairs, []))
         attempt = self.attempt(round_dir, stage)
         seed = args.eval_seed + (number - 1) * 2 * EVAL_SHARDS
         if stage == "eval-base":
             seed += EVAL_SHARDS
         if seed + EVAL_SHARDS > EVAL_SEED_STOP - EVAL_SEED_START:
             raise StageError("evaluation seed namespace exhausted")
-        quota, extra = divmod(args.pairs, EVAL_SHARDS)
+        quota, extra = divmod(total, EVAL_SHARDS)
         shards = [(attempt / f"shard-{i}.json", seed + i, quota + (i < extra))
                   for i in range(EVAL_SHARDS)]
         cancel = Event()
@@ -229,7 +227,7 @@ class Supervisor:
                                 "--weights", candidate, "--baseline", baseline, "--out", path,
                                 "--opponent", "random", "--pairs", pairs, "--seed", shard_seed,
                                 "--temperature", 1, "--condition", "clean",
-                                "--workers", 1, "--envs", args.envs, cancel=cancel)
+                                "--workers", 1, "--envs", args.envs, *conditions, cancel=cancel)
 
         with ThreadPoolExecutor(EVAL_SHARDS) as pool:
             try:
@@ -256,44 +254,9 @@ class Supervisor:
         if stage == "eval-best":
             result["accepted"] = result["win_rate"] >= ACCEPT_WIN_RATE
         atomic_json(target, report | {
-            "pairs_per_cell": args.pairs, "seed_offset": seed, "results": [result],
+            "pairs_per_cell": total, "seed_offset": seed, "results": [result],
             "shards": [{"seed_offset": s, "pairs": n} for _, s, n in shards],
         })
-        return result, False
-
-    def evaluate_styles(self, round_dir, stage, number, candidate, base):
-        """Win rate against each playing style. Informational: it never accepts or rejects."""
-        target = self.out / f"{stage}-{number}.json"
-        if target.is_file():
-            return read_json(target), True
-
-        from training.crforge_rl.evaluate import STYLE_OPPONENTS
-
-        attempt = self.attempt(round_dir, stage)
-        cancel = Event()
-
-        # The same seeds and the round-0 opponent every round keep rounds comparable.
-        def play(opponent):
-            path = attempt / f"{opponent}.json"
-            return self.watched(stage, "evaluate", path.with_suffix(".log"),
-                                "--weights", candidate, "--baseline", base, "--out", path,
-                                "--opponent", opponent, "--pairs", self.args.style_pairs,
-                                "--seed", self.args.eval_seed, "--temperature", 1,
-                                "--condition", "clean", "--workers", 1, "--envs", self.args.envs,
-                                cancel=cancel)
-
-        with ThreadPoolExecutor(EVAL_SHARDS) as pool:
-            try:
-                codes = list(pool.map(play, STYLE_OPPONENTS))
-            except KeyboardInterrupt:
-                cancel.set()
-                raise
-        paths = [attempt / f"{opponent}.json" for opponent in STYLE_OPPONENTS]
-        if any(codes) or not all(path.is_file() for path in paths):
-            raise StageError(f"codes={codes} or missing style reports; logs={attempt}")
-        result = {"pairs": self.args.style_pairs,
-                  "results": {o: read_json(p)["results"][0] for o, p in zip(STYLE_OPPONENTS, paths)}}
-        atomic_json(target, result)
         return result, False
 
     def step(self, number, stage):
@@ -325,30 +288,24 @@ class Supervisor:
         if stage in ("eval-best", "eval-base"):
             baseline = best if stage == "eval-best" else self.round_path(0) / "policy.pt"
             result, recovered = self.evaluate(round_dir, stage, number, candidate, baseline)
-            details = (f"pairs={self.args.pairs} wins={result['wins']}/{result['valid_games']} "
+            details = (f"pairs={result['games'] // 2} wins={result['wins']}/{result['valid_games']} "
                        f"win_rate={result['win_rate']:.1%}")
             if stage == "eval-best":
                 change = {"stage": "eval-base"}
                 if result["accepted"]:
                     change["best_round"] = number
                 return change, recovered, details + f" accepted={int(result['accepted'])}"
-            if self.args.style_pairs:
-                return {"stage": "eval-styles"}, recovered, details
             return {"round": number + 1, "stage": "collect"}, recovered, details
-        if stage == "eval-styles":
-            change = {"round": number + 1, "stage": "collect"}
-            if not self.args.style_pairs:  # Resumed without the flag.
-                return change, True, "skipped"
-            result, recovered = self.evaluate_styles(round_dir, stage, number, candidate,
-                                                     self.round_path(0) / "policy.pt")
-            rates = " ".join(f"{name.removeprefix('style-')}={row['win_rate']:.1%}"
-                             for name, row in result["results"].items())
-            return change, recovered, f"pairs={result['pairs']} {rates}"
         raise ValueError(f"unknown saved stage: {stage}")
 
     def run(self):
         while self.remaining() > 0:
             number, stage = self.state["round"], self.state["stage"]
+            # Stages are resumable, so the gap between two of them is the safe place to hand over the GPU.
+            if (self.out / PAUSE_FILE).exists():
+                say(self.out, f"round={number} stage={stage} paused remaining_s={self.remaining():.1f}: "
+                              f"delete {PAUSE_FILE} and rerun the same command to continue")
+                return 0
             label = f"round={number} stage={stage}"
             started = monotonic()
             try:
@@ -387,6 +344,10 @@ class Supervisor:
 
 
 def main(argv=None):
+    # Direct script invocation puts scripts/ on sys.path rather than the checkout.
+    sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+    from training.crforge_rl.live_conditions import Conditions
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--base", type=Path, required=True)
@@ -398,12 +359,10 @@ def main(argv=None):
                           ("horizon", 60), ("mark", 60), ("envs", 24), ("workers", 10),
                           ("branch-batch", 8), ("pairs", 200), ("eval-seed", 1)):
         parser.add_argument(f"--{name}", type=int, default=default)
-    parser.add_argument("--opponent-mix", nargs="*", default=[], metavar="STYLE=WEIGHT",
-                        help="opponent styles for new collections, e.g. self=5 rush=1 turtle=1 "
-                             "saver=1 scripted=2 (default: self-play only)")
-    parser.add_argument("--style-pairs", type=int, default=0,
-                        help="also measure each round against every style with this many pairs")
+    parser.add_argument("--base-pairs", type=int, help="pairs for eval-base (default: as --pairs)")
+    Conditions.add_arguments(parser)
     args = parser.parse_args(argv)
+    args.conditions = Conditions.from_args(parser, args)
     if not all(math.isfinite(v) and v > 0 for v in (args.hours, args.value_minutes)):
         parser.error("--hours and --value-minutes must be positive and finite")
     if not math.isfinite(args.proposal_temperature) or args.proposal_temperature <= 0:
@@ -412,12 +371,12 @@ def main(argv=None):
         parser.error("--value-minutes exceeds the bootstrap watchdog limit")
     if min(args.states_per_round, args.repeats, args.envs, args.workers, args.branch_batch) < 1 or args.options < 2:
         parser.error("counts must be positive and --options at least 2")
-    if args.style_pairs < 0:
-        parser.error("--style-pairs must be nonnegative")
     if not 1 <= args.mark <= args.horizon:
         parser.error("--mark must be in [1, horizon]")
     if args.pairs < EVAL_SHARDS or not 0 <= args.eval_seed <= 2**30 - 2 * EVAL_SHARDS:
         parser.error(f"require at least {EVAL_SHARDS} pairs and seed offsets within [0, 2**30)")
+    if args.base_pairs is not None and args.base_pairs < EVAL_SHARDS:
+        parser.error(f"--base-pairs must be at least {EVAL_SHARDS}")
     out, base = args.out.resolve(), args.base.resolve()
     if not base.is_file() and not (out / "state.json").is_file():
         parser.error("--base must be a local file when starting a new run")
@@ -430,8 +389,6 @@ def main(argv=None):
             parser.error("--base cannot be a managed output of this run")
     if out.is_relative_to(ROOT / "models"):
         parser.error("--out must not be in the models directory")
-    # Direct script invocation puts scripts/ on sys.path rather than the checkout.
-    sys.path[:0] = [str(ROOT), str(ROOT / "src")]
     try:
         return Supervisor(args).run()
     except KeyboardInterrupt:

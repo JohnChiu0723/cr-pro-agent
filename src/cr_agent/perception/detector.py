@@ -566,6 +566,47 @@ class TensorRTDetector(YOLODetector):
     """舊名稱。engine、onnx、pt 都走 ultralytics，不再自己綁 TensorRT。"""
 
 
+class SupplementedDetector(Detector):
+    """原模型照舊認它學過的卡，補充模型只負責原模型沒學過的卡。
+
+    兩者框到同一個東西時留信心高的：原模型遇到沒學過的單位會硬認成長得像的卡，
+    補充模型偶爾也會把騎士這類舊單位看成新卡。
+    """
+
+    def __init__(self, base: YOLODetector, extra: YOLODetector) -> None:
+        self.base, self.extra = base, extra
+        self.new_names: frozenset[str] = frozenset()
+
+    @property
+    def imgsz(self) -> int:
+        return self.base.imgsz
+
+    def load(self) -> None:
+        self.base.load()
+        self.extra.load()
+        known, wider = ({_split_name(raw, False)[0] for raw in _ordered_names(d._model.names)}
+                        for d in (self.base, self.extra))
+        self.new_names = frozenset(wider - known)
+        if not self.new_names:
+            raise ValueError(f"補充權重沒有新的卡：{self.extra.weights_path}")
+
+    def detect(self, frame) -> list[Detection]:
+        if not self.new_names:
+            self.load()
+        added = [d for d in self.extra.detect(frame) if d.name in self.new_names]
+        found = self.base.detect(frame)
+        added = [new for new in added
+                 if all(d.confidence < new.confidence for d in found if _covered(d.bbox, new.bbox))]
+        return added + [d for d in found if not any(_covered(d.bbox, new.bbox) for new in added)]
+
+
+def _covered(a, b) -> bool:
+    """較小的框有六成以上落在另一個框裡。大小差很多的重複框，IoU 看不出來。"""
+    width = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+    height = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+    return width > 0 and height > 0 and width * height >= 0.6 * min(a[2] * a[3], b[2] * b[3])
+
+
 BAR_FOOT_OFFSET_PX = 16.0
 # 血條框原本四邊各外擴 4px。等級徽章在血條左下方，再往左、往下各 28px 才蓋得住。
 TOWER_MASK_PAD_PX = 4

@@ -233,7 +233,7 @@ async function refreshState() {
   } finally { stateBusy = false; }
 }
 function renderWork() {
-  const job = activeJobs()[0] || (logPreference && Object.values(state.jobs).find(item => item.id === logPreference && item.exit)) || null;
+  const job = activeJobs()[0] || (logPreference && Object.values(state.jobs).find(item => item.id === logPreference && item.exit && !item.stopping)) || null;
   $("live-view").hidden = !job;
   $("side-data").hidden = !!job;
   sceneMode();
@@ -607,27 +607,26 @@ async function change(action, body, message) {
   if (message) notify(message);
   return result;
 }
-function playDialog(training) {
-  dialog("開始對戰",[
-    paragraph("請先在遊戲內進入訓練營或好友對戰。"),
-    paragraph("確認後，程式會真的送出觸控。"),
-    ...(training ? [paragraph("會和訓練搶顯示卡，兩邊都會變慢。",true)] : [])
-  ],"開始對戰",async () => {
-    try {await change("play",{mode:"live",confirm_training:training},"已啟動對戰。");}
-    catch (error) {
-      if (error.code !== "confirm_training") throw error;
-      playDialog(true);
-      return false;
-    }
-  });
+// 會動到 MuMu 的工作一律先確認，並寫明現在開始會影響什麼。
+async function confirmStart(action, body, title, lines, message) {
+  let warnings;
+  try { ({warnings} = await api(action,{...body,check:true})); }
+  catch (error) { notify(error.message,true); return; }
+  const show = reasons => dialog(title,[...lines.map(text => paragraph(text)),...reasons.map(text => paragraph(text,true))],
+    reasons.length ? "仍要開始" : title, async () => {
+      try { await change(action,{...body,confirm_training:reasons.length > 0},message); }
+      catch (error) {
+        if (error.code !== "confirm_training") throw error;
+        show([error.message]);
+        return false;
+      }
+    });
+  show(warnings);
 }
-$("play").onclick = () => playDialog(!!state?.training?.running);
-$("watch").onclick = async () => {
-  pending = true; controls();
-  try { await change("play",{mode:"dry-run"},"已開始，不會送出觸控。"); }
-  catch (error) { notify(error.message,true); }
-  finally { pending = false; controls(); }
-};
+$("play").onclick = () => confirmStart("play",{mode:"live"},"開始對戰",
+  ["請先在遊戲內進入訓練營或好友對戰。","確認後，程式會真的送出觸控。"],"已啟動對戰。");
+$("watch").onclick = () => confirmStart("play",{mode:"dry-run"},"開始只看不點",
+  ["程式會讀取 MuMu 畫面並顯示判斷，不會送出觸控。"],"已開始，不會送出觸控。");
 function trainDialog() {
   const field = element("input");
   Object.assign(field,{type:"number",min:"0.01",max:"168",step:"any",value:"8",required:true});
@@ -637,15 +636,13 @@ function trainDialog() {
     "開始訓練",async () => {await change("train",{hours:field.valueAsNumber},"已啟動模擬訓練。"); location.hash = "training";});
 }
 $("train").onclick = $("lobby-train").onclick = trainDialog;
-function realDialog() {
-  dialog("開始真實環境訓練",[
-    paragraph("實驗功能，尚未實機驗證。",true),
-    paragraph("請自行在 MuMu 進入訓練營，程式不會按遊戲大廳的按鈕。"),
-    paragraph("對戰中會真的送出觸控，每 5 場更新一次。"),
-    paragraph("產出的是候選模型，要驗收後才會採用。"),
-  ], "開始真實環境訓練", () => change("real-train",{},"已啟動，請自行進入訓練營。"));
-}
-$("real").onclick = $("lobby-real").onclick = realDialog;
+const startReal = () => confirmStart("real-train",{},"開始真實環境訓練",[
+  "實驗功能，尚未實機驗證。",
+  "請自行在 MuMu 進入訓練營，程式不會按遊戲大廳的按鈕。",
+  "對戰中會真的送出觸控，每 5 場更新一次。",
+  "產出的是候選模型，要驗收後才會採用。",
+],"已啟動，請自行進入訓練營。");
+$("real").onclick = $("lobby-real").onclick = startReal;
 async function stopJob(id) {
   try {await change("stop",{job:id},"已通知工作停止，正在等待收尾。");}
   catch (error) {notify(error.message,true);}
