@@ -312,6 +312,7 @@ class Engine:
         enemy_plays = collapse_swarm_plays(enemy_plays, spawn_counts)
         own_plays = collapse_swarm_plays(own_plays, spawn_counts)
         hand, nxt, elixir = self._read_hud(frame)
+        hand = only_deck_cards(hand, self.own_deck)
         towers = self._read_towers(frame, elapsed_s)
         obs = Observation(
             elapsed_s=elapsed_s,
@@ -571,6 +572,16 @@ class Engine:
             troop = "king" if "king" in name else "princess"
             towers[name] = TowerState(hp=None if hp is None else float(hp), hp_ratio=ratio, troop=troop)
         return towers
+
+
+def only_deck_cards(hand: tuple[CardSlot, ...], deck: tuple[str, ...]) -> tuple[CardSlot, ...]:
+    """已知牌組時，讀不出是哪張牌的亮格還不能出：不是補牌動畫，就是對戰已經結束的畫面。"""
+    if len(set(deck)) != 8:
+        return hand
+    return tuple(
+        slot if slot.name in deck or not (slot.name or slot.ready) else CardSlot(slot.index, None, 0, False)
+        for slot in hand
+    )
 
 
 def _bc_weights_path(weights_path: str | None):
