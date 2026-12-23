@@ -3,6 +3,7 @@ import sys
 from pathlib import Path
 from types import SimpleNamespace
 
+import cv2
 import numpy as np
 import pytest
 
@@ -12,7 +13,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import auto_battle  # noqa: E402
 from cr_agent.loop.game_recovery import PACKAGE, GameControl, RecoveryError  # noqa: E402
 from cr_agent.loop.match_nav import (  # noqa: E402
-    ACCOUNT_PATCH, PAGE_PATCHES, TAPS, Navigator, PageReader,
+    ACCOUNT_PATCH, ASSETS, CHEST_FLOOR, PAGE_PATCHES, TAPS, Navigator, PageReader,
 )
 
 
@@ -56,6 +57,24 @@ def test_waits_for_player_program_and_two_sightings():
     assert nav.step("lobby", 201, ready=True) == "battle_button"
     assert nav.step("lobby", 202, ready=True) is None
     assert nav.step("lobby", 206, ready=True) == "battle_button"
+
+
+def test_chest_is_read_by_floor_pattern_whatever_its_colour():
+    reader = PageReader()
+    image = np.full((1280, 720, 3), 30, np.uint8)
+    for i, (x0, y0, x1, y1) in enumerate(CHEST_FLOOR):
+        gray = cv2.imread(str(ASSETS / f"chest_floor_{i}.png"), cv2.IMREAD_GRAYSCALE)
+        image[y0:y1, x0:x1] = (gray[..., None] * np.array([1.5, 0.9, 0.3])).clip(0, 255)
+    assert reader.page(image) == "chest"
+    assert reader.page(np.full((1280, 720, 3), 90, np.uint8)) == "unknown"
+
+
+def test_chest_takes_many_taps_and_match_pages_do_not_need_a_player():
+    nav = Navigator("battle")
+    taps = [nav.step("chest", t, ready=False) for t in range(0, 20)]
+    assert taps.count("chest") > 5 and nav.stop_reason is None
+    nav.step("battle_result", 21, ready=False)
+    assert nav.step("battle_result", 22, ready=False) == "battle_result_ok"
 
 
 def test_gives_up_when_taps_do_nothing():

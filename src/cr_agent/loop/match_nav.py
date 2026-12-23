@@ -18,7 +18,12 @@ PAGE_PATCHES = {
     "menu": ((330, 392, 520, 440), (330, 575, 520, 625)),
     "camp_dialog": ((195, 575, 460, 620), (450, 705, 575, 775)),
     "result": ((315, 1130, 405, 1185),),
+    # 真人對戰的結算頁有「再來一場」和「確定」兩顆按鈕。
+    "battle_result": ((185, 1145, 315, 1185), (440, 1138, 505, 1178)),
 }
+# 開寶箱：底色隨等級變，地板花紋不變。實機寶箱畫面 0.66 以上，其他畫面最高 0.10。
+CHEST_FLOOR = ((0, 900, 200, 1130), (520, 900, 720, 1130))
+MIN_FLOOR = 0.45
 ACCOUNT_PATCH = (20, 255, 130, 288)
 # 平均絕對差（0-255）。用絕對差而不是正規化相關，變暗的背景頁才不會被當成大廳。
 MAX_DIFF = 18.0
@@ -30,7 +35,21 @@ TAPS = {
     "camp_item": (430, 418),
     "dialog_ok": (490, 740),
     "result_ok": (360, 1158),
+    "battle_result_ok": (472, 1160),
+    "chest": (360, 640),
 }
+# 寶箱要連點好幾下，畫面都算同一頁。
+CHEST_RETRY_S = 2.0
+CHEST_TAPS = 25
+
+
+def floor_pattern(gray):
+    """去掉底色與漸層，只留花紋。"""
+    import cv2
+
+    k = gray.astype(np.float32)
+    k = k - cv2.GaussianBlur(k, (0, 0), 12)
+    return np.clip(k / (np.median(np.abs(k)) * 3 + 1e-3), -1, 1)
 
 
 def patch_diff(image, template, box) -> float:
@@ -54,6 +73,7 @@ class PageReader:
             for page, boxes in PAGE_PATCHES.items()
         }
         self.account = _load(folder / "account.png")
+        self.floor = [floor_pattern(_load(folder / f"chest_floor_{i}.png")[..., 0]) for i in range(len(CHEST_FLOOR))]
 
     def scores(self, image_rgb) -> dict[str, float]:
         return {
@@ -63,7 +83,18 @@ class PageReader:
 
     def page(self, image_rgb) -> str:
         page, diff = min(self.scores(image_rgb).items(), key=lambda item: item[1])
-        return page if diff <= MAX_DIFF else "unknown"
+        if diff <= MAX_DIFF:
+            return page
+        return "chest" if self.floor_score(image_rgb) >= MIN_FLOOR else "unknown"
+
+    def floor_score(self, image_rgb) -> float:
+        import cv2
+
+        scores = []
+        for (x0, y0, x1, y1), known in zip(CHEST_FLOOR, self.floor):
+            seen = floor_pattern(cv2.cvtColor(image_rgb[y0:y1, x0:x1], cv2.COLOR_RGB2GRAY))
+            scores.append(float((seen * known).sum() / np.sqrt((seen**2).sum() * (known**2).sum() + 1e-6)))
+        return min(scores)
 
     def is_expected_account(self, image_rgb) -> bool:
         return patch_diff(image_rgb, self.account, ACCOUNT_PATCH) <= MAX_DIFF
@@ -104,8 +135,9 @@ class Navigator:
 
     def target(self, page: str, *, ready: bool) -> str | None:
         """ready 表示出牌程式已就緒；還沒就緒只收掉結算頁，不開新局。"""
-        if page == "result":
-            return "result_ok"
+        after_match = {"result": "result_ok", "battle_result": "battle_result_ok", "chest": "chest"}
+        if page in after_match:
+            return after_match[page]
         if not ready:
             return None
         if self.mode == "battle":
@@ -127,9 +159,9 @@ class Navigator:
             return None
         if self._seen < 2:
             return None
-        if self._tapped_at is not None and now - self._tapped_at < self.retry_s:
+        if self._tapped_at is not None and now - self._tapped_at < (CHEST_RETRY_S if page == "chest" else self.retry_s):
             return None
-        if self._taps >= self.max_retries:
+        if self._taps >= (CHEST_TAPS if page == "chest" else self.max_retries):
             self.stop_reason = f"在 {page} 點了 {self._taps} 次都沒有換頁"
             return None
         self._tapped_at = now

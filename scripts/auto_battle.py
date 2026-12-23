@@ -228,7 +228,7 @@ class AutoBattle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
         print(summarize(self.outcomes), flush=True)
 
-    def collect_result(self, timeout_s: float = 30.0) -> None:
+    def collect_result(self, timeout_s: float = 75.0) -> None:
         """最後一場打完，把結算頁收掉，停在大廳。"""
         end = self.clock() + timeout_s
         while self.clock() < end and not self.emergency():
