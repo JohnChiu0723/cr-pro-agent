@@ -175,6 +175,49 @@ class Critic(nn.Module):
         return self.body(x.float()).squeeze(-1)
 
 
+# One critic token: engine row, zone, then TOKEN_NUMBERS values, all seen from the valued seat.
+TOKEN_ZONES = ("unit", "effect", "hand", "pending")
+TOKEN_NUMBERS = 7  # own (+1) or enemy (-1), x, y, hit points, hit-point ratio, count, still deploying
+TOKEN_DIM = 2 + TOKEN_NUMBERS
+MAX_TOKENS = 48
+ENGINE_ROWS = 2048
+
+
+class UnitCritic(nn.Module):
+    """Critic that knows which units and cards are in play, not only their hit points.
+
+    Hit points alone misprice cards: a musketeer costs four elixir but has few hit points, so
+    every one played looked like a loss until it had dealt its damage. The input is the plain
+    24 features followed by MAX_TOKENS flattened tokens; row 0 marks an unused token.
+    """
+
+    input_dim = Critic.input_dim + MAX_TOKENS * TOKEN_DIM
+
+    def __init__(self, width: int = 64):
+        super().__init__()
+        self.names = nn.Embedding(ENGINE_ROWS, width, padding_idx=0)
+        nn.init.normal_(self.names.weight, std=.1)
+        with torch.no_grad():
+            self.names.weight[0] = 0.
+        self.token = nn.Sequential(nn.Linear(width + len(TOKEN_ZONES) + TOKEN_NUMBERS, 128), nn.ReLU(),
+                                   nn.Linear(128, width), nn.ReLU())
+        self.body = nn.Sequential(nn.Linear(Critic.input_dim + 2 * width, 256), nn.Tanh(),
+                                  nn.Linear(256, 128), nn.Tanh(), nn.Linear(128, 1))
+
+    def forward(self, x):
+        x = x.float()
+        plain, tokens = x[:, :Critic.input_dim], x[:, Critic.input_dim:].reshape(len(x), MAX_TOKENS, TOKEN_DIM)
+        tokens = tokens[:, :max(1, int((tokens[:, :, 0] > 0).sum(1).max()))]
+        row, own = tokens[:, :, 0].long(), tokens[:, :, 2:3]
+        zone = nn.functional.one_hot(tokens[:, :, 1].long(), len(TOKEN_ZONES)).float()
+        seen = self.token(torch.cat((self.names(row), zone, tokens[:, :, 2:]), 2)) * (row > 0)[:, :, None]
+        sides = [(seen * side).sum(1) / 4 for side in (own > 0, own < 0)]
+        return self.body(torch.cat((plain, *sides), 1)).squeeze(-1)
+
+
+CRITICS = {"plain": Critic, "units": UnitCritic}
+
+
 def atomic_save(value, target):
     target = Path(target)
     tmp = target.with_name(target.name + ".tmp")

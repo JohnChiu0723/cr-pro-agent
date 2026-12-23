@@ -39,6 +39,7 @@ from .duel import ROOT, engine_unavailable_reason
 from .inference_server import PolicyServer
 from .live_conditions import Conditions
 from .ppo_core import (
+    CRITICS,
     Critic,
     atomic_save,
     cpu_state,
@@ -100,6 +101,7 @@ KL_STOP_MULTIPLIER = 1.5
 CRITIC_BATCH = 1024
 POST_KL_SEQUENCES = 32
 TRAINER_VRAM_FRACTION = 0.5  # actors need the rest; above it Windows silently spills to slow shared memory
+SERVER_VRAM_FRACTION = 0.7  # with --actor-device server the actors use none
 CRITIC_EPOCHS = 4
 ADVANTAGE_CLIP = 5.0
 # Only parameters read by first_distribution after encoding and advance_core.
@@ -149,6 +151,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--clip", type=float, default=DEFAULTS["clip"])
     parser.add_argument("--policy-lr", type=float, default=DEFAULTS["policy_lr"])
     parser.add_argument("--critic-lr", type=float, default=DEFAULTS["critic_lr"])
+    parser.add_argument("--critic", choices=tuple(CRITICS), default="plain",
+                        help="units: the critic also sees every unit, both hands and pending plays")
     parser.add_argument("--target-kl", type=float, default=DEFAULTS["target_kl"])
     parser.add_argument("--epochs", type=int, default=DEFAULTS["epochs"])
     parser.add_argument("--minibatch-sequences", type=int, default=DEFAULTS["minibatch_sequences"])
@@ -194,6 +198,7 @@ def _build_settings(args: argparse.Namespace) -> dict:
         "clip": args.clip,
         "policy_lr": args.policy_lr,
         "critic_lr": args.critic_lr,
+        "critic": args.critic,
         "target_kl": args.target_kl,
         "epochs": args.epochs,
         "minibatch_sequences": args.minibatch_sequences,
@@ -774,11 +779,12 @@ def run(settings: dict) -> int:
         print("[train] CUDA unavailable; falling back to CPU for the trainer", file=sys.stderr, flush=True)
 
     if device.type == "cuda":
-        torch.cuda.set_per_process_memory_fraction(TRAINER_VRAM_FRACTION)
+        torch.cuda.set_per_process_memory_fraction(
+            SERVER_VRAM_FRACTION if settings["actor_device"] == "server" else TRAINER_VRAM_FRACTION)
 
     bundle = load_catalog_bundle()
     net = load_firstlight_model(settings["base"], bundle=bundle, device=device)
-    critic = Critic().to(device)
+    critic = CRITICS[settings["critic"]]().to(device)
     policy_opt = _make_policy_optimizer(net, settings)
     critic_opt = torch.optim.Adam(critic.parameters(), lr=settings["critic_lr"], eps=ADAM_EPS)
 

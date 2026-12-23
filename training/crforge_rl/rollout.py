@@ -34,7 +34,7 @@ from .decks import (
 from .duel import DECISION_TICKS, INSTALL, ROOT, TABLES, DeckRowCache, _engine_module
 from .inference_server import ask
 from .live_conditions import DELAYS, Conditions, LevelSampler, busy, give
-from .ppo_core import atomic_save, first_distribution, first_step, shaped_reward
+from .ppo_core import MAX_TOKENS, TOKEN_DIM, atomic_save, first_distribution, first_step, shaped_reward
 from .sim_policy import BatchedFirstLight, MaskStats, WAIT, encode_play, project_play
 from .sim_state import NameMap, SeatState, convert_observation
 from .vision_noise import VisionNoise
@@ -110,6 +110,55 @@ class CleanFeatures:
         crown_diff = (info[f"crowns_{seat}"] - info[f"crowns_{1 - seat}"]) / 3.
         phi = settings["crown_shaping"] * crown_diff + settings["hp_shaping"] * (towers[0] - towers[1])
         return torch.tensor(features, dtype=torch.float32), phi
+
+
+class UnitFeatures(CleanFeatures):
+    """The plain critic data followed by one token per unit, effect, hand card and pending play."""
+
+    def __init__(self, vector):
+        super().__init__(vector)
+        fields = {f["name"]: f for f in vector.metadata["fields"]["fields"]}
+        self.columns |= {name: fields[f"entity.{name}.true"]["offset"] for name in ("row", "x", "deploy_ms")}
+        self.cards = {name: fields[f"own.{name}"]["offset"]
+                      for name in ("hand.card", "pending.card", "pending.x", "pending.y")}
+
+    def __call__(self, vector, seat, info, settings):
+        plain, phi = super().__call__(vector, seat, info, settings)
+        s, block = self.schema, vector.fields[0]
+        n = int(block[self.count])
+        cols = {name: block[i:i + n] for name, i in self.columns.items()}
+        scale = 1000 * self.level_scale(vector)
+
+        def place(x, y):
+            x, y = x / s.scales["width_units"], y / s.scales["height_units"]
+            return (x, y) if seat == 0 else (1. - x, 1. - y)
+
+        tokens, effects = [], {}
+        for i in np.flatnonzero(cols["kind"] != s.kinds["tower"]):
+            own = 1. if cols["side"][i] == seat else -1.
+            row, spot = int(cols["row"][i]), place(cols["x"][i], cols["y"][i])
+            if cols["kind"][i] != s.kinds["character"]:
+                group = effects.setdefault((row, own), [0, 0., 0.])
+                group[0] += 1
+                group[1] += spot[0]
+                group[2] += spot[1]
+            elif cols["flags"][i] & s.flags["alive"]:
+                hp = max(0, int(cols["hp"][i]))
+                tokens.append((row, 0, own, *spot, hp / scale, hp / max(1, int(cols["max_hp"][i])), 1.,
+                               float(cols["deploy_ms"][i] > 0)))
+        tokens = tokens[:MAX_TOKENS - 16]
+        for side, own in ((seat, 1.), (1 - seat, -1.)):
+            def four(name, side=side):
+                return block[self.cards[name] + 4 * side:][:4]
+            tokens.extend((int(row), 2, own, 0., 0., 0., 0., 1., 0.) for row in four("hand.card") if row > 0)
+            tokens.extend((int(row), 3, own, *place(x, y), 0., 0., 1., 1.) for row, x, y in
+                          zip(four("pending.card"), four("pending.x"), four("pending.y"), strict=True) if row > 0)
+        tokens.extend((row, 1, own, x / count, y / count, 0., 0., count / 8, 0.)
+                      for (row, own), (count, x, y) in effects.items())
+        table = torch.zeros(MAX_TOKENS, TOKEN_DIM)
+        if tokens:
+            table[:len(tokens)] = torch.tensor(tokens[:MAX_TOKENS], dtype=torch.float32)
+        return torch.cat((plain, table.flatten())), phi
 
 
 @dataclass
@@ -335,7 +384,7 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
     games, fault_decks, timing = [], [], defaultdict(float)
     if deck_counts is None:
         deck_counts = Counter()
-    resolver = CleanFeatures(matches[0].vector)
+    resolver = {"plain": CleanFeatures, "units": UnitFeatures}[settings.get("critic", "plain")](matches[0].vector)
     mask_stats = MaskStats()
     counts = defaultdict(float)
     active_snapshot = snapshot_path

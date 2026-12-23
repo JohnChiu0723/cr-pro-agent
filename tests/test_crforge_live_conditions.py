@@ -197,7 +197,7 @@ def test_ppo_collection_with_the_account_deck(local_engine, tmp_path, monkeypatc
     """Every stream gets its quota, and the rewards of delayed plays add up to the change in potential."""
     import torch
 
-    from training.crforge_rl import train_ppo
+    from training.crforge_rl import ppo_core, train_ppo
 
     base = ROOT / "models/firstlight/everlight.pt"
     if not base.is_file():
@@ -206,7 +206,8 @@ def test_ppo_collection_with_the_account_deck(local_engine, tmp_path, monkeypatc
     args = train_ppo._parser().parse_args(
         ["--base", str(base), "--out", str(tmp_path), "--actors", "2", "--envs", "2", "--actor-device", where,
          "--no-bf16", "--decisions-per-actor", "320", "--no-vision-noise", "--league", "0.4", "0.3", "0.3", "0",
-         "--gamma", "1", "--account-deck", "--live-delay", "--live-levels", "1"])
+         "--gamma", "1", "--account-deck", "--live-delay", "--live-levels", "1",
+         "--critic", "units" if where == "server" else "plain"])
     settings = train_ppo._build_settings(args)
     bundle, device = train_ppo.load_catalog_bundle(), torch.device("cpu")
     net = train_ppo.load_firstlight_model(base, bundle=bundle, device=device)
@@ -244,6 +245,23 @@ def test_ppo_collection_with_the_account_deck(local_engine, tmp_path, monkeypatc
             # The reference is the same network here, so its memory must match too.
             assert train_ppo._reference_kl_tensor(segments, replayed, torch.device("cpu")).abs().max() < 1e-3
         played += sum(int((s["action"][:, 0] > 0).sum()) for s in segments)
+        if where == "server":
+            features = torch.cat([s["features"] for s in segments])
+            tokens = features[:, 24:].reshape(len(features), ppo_core.MAX_TOKENS, ppo_core.TOKEN_DIM)
+            used, zone, own = tokens[:, :, 0] > 0, tokens[:, :, 1], tokens[:, :, 2]
+            hands = [(used & (zone == 2) & (own == side)).sum(1) for side in (1, -1)]
+            assert all(3 <= int(h.max()) <= 4 for h in hands)
+            # Unit tokens agree with the plain counts, and towers are not among them.
+            count = sum(torch.expm1(features[:, i]) for i in (4, 6, 8))
+            torch.testing.assert_close((used & (zone == 0) & (own == 1)).sum(1).float(), count, atol=.01, rtol=0)
+            assert tokens[:, :, 3:5].min() >= 0 and tokens[:, :, 3:5].max() <= 1
+            # A decision ends when the card leaves the hand queue or is on its way to the board.
+            plays = [i for i, a in enumerate(torch.cat([s["action"] for s in segments])[:-1, 0]) if a > 0]
+            shown = [bool((used[i + 1] & (zone[i + 1] != 2) & (own[i + 1] == 1)).any()) for i in plays]
+            assert not plays or sum(shown) >= .8 * len(plays)
+            critic = ppo_core.UnitCritic()
+            values = critic(features)
+            assert values.shape == (len(features),) and torch.isfinite(values).all()
         if any(bool(s["done"].any()) for s in segments):
             continue
         end = stream["bootstrap"]
