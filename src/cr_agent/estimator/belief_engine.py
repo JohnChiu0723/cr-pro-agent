@@ -61,6 +61,11 @@ class BeliefEngine:
             self.elixir.observe_play(float(cost))
         self.cycle.observe_play(resolved, deployed_evolved)
 
+    def observe_unnamed(self, elapsed_s: float) -> None:
+        """對手確定出了一張牌，但認不出是哪張。牌序不動，只放寬聖水。"""
+        self.advance_to(elapsed_s)
+        self.elixir.observe_unnamed()
+
     def attribute_damage(
         self,
         elapsed_s: float,

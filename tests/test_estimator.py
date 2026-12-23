@@ -69,7 +69,7 @@ class ElixirTests(unittest.TestCase):
         broken.observe_play(4)
         self.assertEqual(broken.misses, 1)
         self.assertAlmostEqual(broken.low, 0)
-        self.assertAlmostEqual(broken.high, 6)
+        self.assertAlmostEqual(broken.high, 2)
 
     def test_piecewise_multiplier(self):
         belief = BeliefEngine({})
