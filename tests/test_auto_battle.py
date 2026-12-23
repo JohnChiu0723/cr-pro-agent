@@ -321,3 +321,16 @@ def test_child_follows_the_given_training_folder(tmp_path, extra):
 
 def test_summary_counts_draws_separately():
     assert auto_battle.summarize(["victory", "defeat", None]) == "3 場：1 勝 1 敗 1 場平手或未讀到，勝率 50%"
+
+
+def test_dense_frames_are_saved_during_the_match_only_when_asked(tmp_path):
+    def gaps(frame_s):
+        world, times = _World(["victory"]), []
+        runner = _runner(world, tmp_path / str(frame_s), 1)
+        runner.frame_s = frame_s
+        runner.record = lambda image, run_dir, seconds: times.append(seconds)
+        runner.run()
+        return [b - a for a, b in zip(times, times[1:])]
+
+    assert max(gaps(0.25)) <= 0.25 + 1e-6
+    assert min(gaps(1.0)) >= 0.5 - 1e-6
