@@ -173,3 +173,61 @@ def test_collection_under_live_conditions(local_engine, tmp_path):
     for state in states:
         assert state["valid"][state["option_mask"]].any()
         assert state["executed"][0] == state["source_actions"][state["seat"]] != WAIT
+
+
+def test_account_levels_and_opponent_cards():
+    from training.crforge_rl.decks import ACCOUNT_DECK, ACCOUNT_LEVELS, ACCOUNT_TOWER, sample_opponent_deck
+
+    sampler = LevelSampler.__new__(LevelSampler)
+    sampler.lowest = {"Common": 1, "Epic": 6}
+    rng, shifts = Random(1), set()
+    for _ in range(200):
+        own, other = sampler.sample_account(rng, ACCOUNT_LEVELS, ["Common"] * 7 + ["Epic"], tower=ACCOUNT_TOWER)
+        shift = own.tower - ACCOUNT_TOWER
+        shifts.add(shift)
+        assert own.cards == tuple(level + shift for level in ACCOUNT_LEVELS)
+        assert 0 <= other.tower - own.tower <= 2 and other.cards[7] >= 6
+    assert shifts == {0, 1, 2}
+    assert sample_opponent_deck(rng, ACCOUNT_DECK, (1, 0, 0)) == ACCOUNT_DECK
+    assert sample_opponent_deck(rng, ACCOUNT_DECK, (0, 0, 1)) != ACCOUNT_DECK
+
+
+def test_ppo_collection_with_the_account_deck(local_engine, tmp_path, monkeypatch):
+    """Every stream gets its quota, and the rewards of delayed plays add up to the change in potential."""
+    import torch
+
+    from training.crforge_rl import train_ppo
+
+    base = ROOT / "models/firstlight/everlight.pt"
+    if not base.is_file():
+        pytest.skip("local Everlight model is missing")
+    monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    args = train_ppo._parser().parse_args(
+        ["--base", str(base), "--out", str(tmp_path), "--actors", "1", "--envs", "2", "--actor-device", "cpu",
+         "--no-bf16", "--decisions-per-actor", "320", "--no-vision-noise", "--league", "0.5", "0.5", "0", "0",
+         "--gamma", "1", "--account-deck", "--live-delay", "--live-levels", "1"])
+    settings = train_ppo._build_settings(args)
+    net = train_ppo.load_firstlight_model(base, bundle=train_ppo.load_catalog_bundle(), device=torch.device("cpu"))
+    weights = tmp_path / "current.pt"
+    torch.save({name: value.clone() for name, value in net.state_dict().items()}, weights)
+    actors = train_ppo._spawn_actors(settings, tmp_path)
+    try:
+        train_ppo._wait_ready(actors, 120)
+        actors[0].conn.send((3, str(weights), [], True))
+        artifact = train_ppo._recv_results(actors, 200)[0][0]
+    finally:
+        train_ppo._shutdown(actors)
+    data = torch.load(artifact, map_location="cpu", weights_only=False)
+    assert not data["fault_decks"] and len(data["streams"]) == 2
+    played = 0
+    for stream in data["streams"]:
+        segments = stream["segments"]
+        assert [len(s["reward"]) for s in segments] == [32] * 5
+        assert all(s["initial"] is not None and s["reference"].shape[0] == 32 for s in segments)
+        played += sum(int((s["action"][:, 0] > 0).sum()) for s in segments)
+        if any(bool(s["done"].any()) for s in segments):
+            continue
+        end = stream["bootstrap"]
+        potential = settings["hp_shaping"] * float(end[1:4].mean() - end[12:15].mean())
+        assert sum(float(s["reward"].sum()) for s in segments) == pytest.approx(potential, abs=1e-4)
+    assert played
