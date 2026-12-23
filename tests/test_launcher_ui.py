@@ -1,5 +1,6 @@
 import http.client
 import json
+import os
 import shutil
 import subprocess
 import sys
@@ -104,6 +105,48 @@ def test_foreign_train_blocks_real_and_requires_confirmation(root, serve):
     assert request(server, "/api/play", {"mode": "live"}, cookie=cookie)[0] == 409
     assert request(server, "/api/real-train", {}, cookie=cookie)[0] == 409
     assert request(server, "/api/stop", {"job": "train"}, cookie=cookie)[0] == 403
+
+
+def test_mumu_jobs_name_what_they_would_disturb_before_starting(root, serve, monkeypatch):
+    app, server = serve()
+    cookie = auth(app, server)
+    started = []
+    monkeypatch.setattr(app, "launch", lambda kind, command, **_: started.append(kind) or {"kind": kind})
+    monkeypatch.setattr(ui, "mumu_clients", list)
+    ask = lambda action, body: (lambda r: (r[0], json.loads(r[2])))(request(server, action, body, cookie=cookie))
+    watch = {"mode": "dry-run"}
+    assert ask("/api/play", {**watch, "check": True}) == (200, {"warnings": []})
+
+    monkeypatch.setattr(ui, "mumu_clients", lambda: [41, 42])
+    app.processes = [(41, "python.exe scripts/record_demo.py --card void"),
+                     (43, f'train_lookahead.py --out "{root / ui.start.TRAIN_OUT}"')]
+    app.store.mkdir(parents=True, exist_ok=True)
+    hold = app.store / "mumu-hold.txt"
+    hold.write_text("錄新卡示範影片", encoding="utf-8")
+    status, result = ask("/api/play", {**watch, "check": True})
+    assert status == 200 and len(result["warnings"]) == 2 and not started
+    assert "record_demo.py、程序 42、錄新卡示範影片" in result["warnings"][0]
+    status, result = ask("/api/play", watch)
+    assert status == 409 and result["code"] == "confirm_training" and not started
+    for flag in ("check", "confirm_training"):
+        assert ask("/api/play", {**watch, flag: 1})[0] == 400
+    assert ask("/api/play", {**watch, "confirm_training": True})[0] == 200 and started == ["dry-run"]
+
+    app.processes = []
+    monkeypatch.setattr(ui, "mumu_clients", list)
+    assert ask("/api/real-train", {})[0] == 409
+    os.utime(hold, (1, 1))  # an old note no longer counts
+    assert ask("/api/real-train", {"check": True}) == (200, {"warnings": []})
+    assert ask("/api/real-train", {})[0] == 200 and started == ["dry-run", "real-train"]
+
+
+def test_mumu_clients_reads_the_task_list(monkeypatch):
+    output = '"python.exe","1234","external_renderer_ipc.dll"\n"pythonw.exe","77","external_renderer_ipc.dll"\n'
+    monkeypatch.setattr(ui.os, "name", "nt")
+    monkeypatch.setattr(ui.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, output, ""))
+    assert ui.mumu_clients() == [1234, 77]
+    monkeypatch.setattr(ui.subprocess, "run", lambda *a, **k: subprocess.CompletedProcess(a, 0, "資訊: 沒有", ""))
+    assert ui.mumu_clients() == []
 
 
 def test_wrapper_arguments():
@@ -219,6 +262,7 @@ def test_real_training_builds_candidate_only_and_blocks_other_jobs(root, serve, 
         calls.append((command,kwargs))
         return FakeProcess()
 
+    monkeypatch.setattr(ui, "mumu_clients", list)
     monkeypatch.setattr(ui.subprocess, "Popen", fake_process)
     assert request(server, "/api/real-train", {}, cookie=cookie)[0] == 200
     command, options = calls[0]
