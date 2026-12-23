@@ -63,7 +63,7 @@ def test_every_gauntlet_deck_can_be_played():
     from training.crforge_rl.decks import DEFAULT_POOL
 
     decks = [deck for opponent in arena.gauntlet(arena.MODELS / "everlight.pt") for deck in opponent.decks]
-    assert len(decks) == 13 and all(map(DEFAULT_POOL.validate, decks))
+    assert len(decks) == 12 and all(map(DEFAULT_POOL.validate, decks))
 
 
 class _Child(Thread):

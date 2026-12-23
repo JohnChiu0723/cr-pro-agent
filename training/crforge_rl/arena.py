@@ -27,7 +27,6 @@ from time import perf_counter
 import traceback
 
 from . import duel
-from .decks import TRAIN_DECKS, USER_DECK, sample_deck
 from .evaluate import _random_deck_pairs, evaluation_schedule
 from .live_conditions import Conditions, LevelSampler, busy, give
 from .styles import SCRIPTED, SELF, STYLES
@@ -37,7 +36,7 @@ ENOUGH_PAIRS = 600  # Fewer than this when time runs out: not accepted.
 MODELS = duel.ROOT / "models" / "firstlight"
 LEVEL = TOWER_LEVEL = 11
 TICKS_PER_MINUTE = 1200
-GAUNTLET_VERSION = 1
+GAUNTLET_VERSION = 2
 
 # Opponent decks per style. They match the style and are not training decks.
 STYLE_DECKS = {
@@ -60,7 +59,6 @@ STYLE_DECKS = {
         ("electro_giant", "bomber", "baby_dragon", "phoenix", "golden_knight", "cannon", "lightning", "tornado"),
     ),
 }
-HOG_DECK = TRAIN_DECKS[0]
 
 
 @dataclass(frozen=True)
@@ -74,14 +72,15 @@ class Opponent:
 
 
 def gauntlet(base: Path) -> tuple[Opponent, ...]:
-    """The fixed yardstick. Bump GAUNTLET_VERSION after any change here."""
+    """The fixed yardstick. Bump GAUNTLET_VERSION after any change here.
+
+    Round 2 won 45 of 47 games against il.pt, general.pt, hog26.pt and the rule bot,
+    so those tell versions apart too poorly to be worth their time.
+    """
     return (
+        Opponent("base", base),
         Opponent("everlight", MODELS / "everlight.pt"),
-        Opponent("human_like", MODELS / "il.pt"),
-        Opponent("general", MODELS / "general.pt"),
-        Opponent("hog_cycle", MODELS / "hog26.pt", decks=(HOG_DECK,)),
         *(Opponent(name, base, name, STYLE_DECKS[name]) for name in STYLES),
-        Opponent("rule_bot", None, SCRIPTED),
     )
 
 
@@ -468,7 +467,7 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     mode = p.add_mutually_exclusive_group(required=True)
     mode.add_argument("--versus", type=Path, help="opponent checkpoint for a head-to-head match")
-    mode.add_argument("--gauntlet", type=Path, metavar="BASE", help="play the fixed opponents; BASE drives the styles")
+    mode.add_argument("--gauntlet", type=Path, metavar="BASE", help="play the fixed opponents; BASE is one and drives the styles")
     p.add_argument("--weights", type=Path, required=True, help="candidate checkpoint")
     p.add_argument("--out", type=Path, required=True, help="JSON report")
     p.add_argument("--pairs", type=int, help="most pairs to play (default: 1200, gauntlet 60 per opponent)")
@@ -476,8 +475,8 @@ def main(argv=None):
     p.add_argument("--first-look", type=int, default=80)
     p.add_argument("--look-every", type=int, default=40)
     p.add_argument("--seed", type=int, default=0, help="offset in the evaluation seed namespace")
-    p.add_argument("--workers", type=int, default=10)
-    p.add_argument("--envs", type=int, default=24, help="battles per worker")
+    p.add_argument("--workers", type=int, default=6)
+    p.add_argument("--envs", type=int, default=48, help="battles per worker")
     p.add_argument("--minutes", type=float, help="stop playing after this long and judge what finished")
     p.add_argument("--device")
     Conditions.add_arguments(p)

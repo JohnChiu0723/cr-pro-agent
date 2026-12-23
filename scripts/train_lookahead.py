@@ -36,6 +36,7 @@ STAGE_ESTIMATES = {"distill": 60, "fit-value": 60, "eval-best": 120, "eval-base"
 PAUSE_FILE = "pause"  # Create this file in --out to stop cleanly before the next stage.
 COLLECT_GRACE = 20  # Collector's timed stop plus watchdog polling/exit overhead.
 MIN_COLLECTION = 60
+ARENA_WORKERS, ARENA_ENVS = 6, 48  # Fastest of 4x48, 6x48 and 10x24 on the RTX 4070.
 MATCH_GRACE = 180  # Arena workers leaving by themselves after its time is up.
 # Evaluation plays its games in blocks and waits for each block's last game, so
 # play a whole shard at once: no stragglers in between, and larger GPU batches.
@@ -220,7 +221,7 @@ class Supervisor:
         attempt = self.attempt(round_dir, stage)
         path = attempt / "arena.json"
         code = self.watched(stage, "arena", attempt / "arena.log", *flags, "--weights", candidate, "--out", path,
-                            "--workers", args.workers, "--envs", args.envs, "--minutes", minutes,
+                            "--workers", ARENA_WORKERS, "--envs", ARENA_ENVS, "--minutes", minutes,
                             *args.conditions.flags, limit=minutes * 60 + MATCH_GRACE)
         if code or not path.is_file():
             raise StageError(f"code={code} or missing arena report; logs={attempt}")
