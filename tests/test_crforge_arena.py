@@ -62,25 +62,17 @@ def test_schedule_mirrors_pairs_and_grows_without_changing(style):
     assert arena.schedule(me, opponent, 5, 4) != games[:10]
 
 
-def test_account_battles_differ_only_in_who_plays(monkeypatch):
-    from training.crforge_rl import decks
+def test_account_battles_differ_only_in_who_plays():
+    from training.crforge_rl.decks import ACCOUNT_DECK
 
-    account = ("minions", "skeletons", "goblin_cage", "arrows", "fireball", "giant", "musketeer", "valkyrie")
-    monkeypatch.setattr(decks, "ACCOUNT_DECK", account, raising=False)
-    monkeypatch.setattr(decks, "ACCOUNT_LEVELS", (3, 6, 5, 5, 5, 4, 5, 6), raising=False)
-    monkeypatch.setattr(decks, "ACCOUNT_TOWER", 4, raising=False)
-    monkeypatch.setattr(decks, "sample_account_opponent", lambda rng: (rng.choice(decks.TRAIN_DECKS), 4, (5,) * 8),
-                        raising=False)
     new, old, models = Path("new.pt"), Path("old.pt"), (Path("old.pt"), Path("base/sharp.pt"))
     games = arena.account_schedule(new, old, models, 16, 7)
     kinds = set()
     for mine, rival in zip(games[::2], games[1::2], strict=True):
         assert (mine.a, mine.leg, rival.a, rival.leg) == (new, 0, old, 1)
         assert replace(mine, a=old, leg=1) == rival
-        assert mine.deck == account and mine.b in models
-        assert (mine.levels is None) == mine.group.endswith("wide")
-        if mine.levels:
-            assert mine.levels[0].plain == (4, (3, 6, 5, 5, 5, 4, 5, 6)) and mine.levels[1].tower == 4
+        assert mine.deck == ACCOUNT_DECK and mine.b in models
+        assert bool(mine.other) == mine.group.endswith("wide")
         kinds.add((mine.b, mine.group, mine.seat))
     assert len(kinds) == 8  # Two models x two kinds of deck x two seats, all in every block of eight.
     assert arena.account_schedule(new, old, models, 5, 7) == games[:10]

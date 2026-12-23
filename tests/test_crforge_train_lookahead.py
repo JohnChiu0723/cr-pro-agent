@@ -73,7 +73,7 @@ class FakeChildren:
         elif kind == "arena":
             self.now += 600
             cell = dict(games=4, valid_games=4, wins=3, losses=1, draws=0, win_rate=.75, per_game=[
-                dict(pair=i // 2 + 1, result="loss" if i == 3 else "win") for i in range(4)])
+                dict(pair=i // 2 + 1, leg=i % 2, result="loss" if i == 3 else "win") for i in range(4)])
             if "--sequential" in flags:
                 cell |= dict(opponent="versus", accepted=round_number == 1, unfinished=self.unfinished)
                 report = {"results": [cell]}

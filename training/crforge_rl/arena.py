@@ -30,9 +30,9 @@ from time import perf_counter
 import traceback
 
 from . import duel
-from .decks import sample_deck
+from .decks import ACCOUNT_DECK, ACCOUNT_LEVELS, ACCOUNT_TOWER, low_arena_pool, sample_deck
 from .evaluate import _random_deck_pairs, evaluation_schedule
-from .live_conditions import Conditions, Levels, LevelSampler, busy, give
+from .live_conditions import Conditions, LevelSampler, busy, give
 from .styles import SCRIPTED, SELF, STYLES
 
 ERROR_RATE = .05
@@ -97,11 +97,10 @@ class Game:
     seat: int
     seed: int
     deck: tuple
-    other: tuple
+    other: tuple  # Empty: a deck and levels that the account could meet now, drawn from the seed.
     a: Path
     b: Path | None
     style: str = SELF  # Of ``b``.
-    levels: tuple | None = None  # Of ``a`` and ``b``; None follows the conditions.
     group: str = ""
 
 
@@ -129,23 +128,16 @@ def account_schedule(weights: Path, rival: Path, opponents, pairs: int, seed: in
     In every block of 4 x len(opponents) battles, each opponent model plays both seats
     with a deck and levels like the account's and with the usual wide range.
     """
-    from . import decks
-
-    own = Levels(decks.ACCOUNT_TOWER, tuple(decks.ACCOUNT_LEVELS))
     games = []
     for index, spec in enumerate(evaluation_schedule(2 * pairs, seed)[::2]):
         rng = random.Random(f"account-{seed}-{index}")
         turn, which = divmod(index, len(opponents))
         seat, wide = turn // 2 % 2, turn % 2
-        if wide:
-            other, levels = sample_deck(rng), None
-        else:
-            other, tower, cards = decks.sample_account_opponent(rng)
-            levels = own, Levels(tower, tuple(cards))
+        other = sample_deck(rng) if wide else ()
         opponent = opponents[which]
         group = f"{opponent.parent.name}/{opponent.stem} {'wide' if wide else 'account'}"
-        games.extend(Game(index + 1, leg, seat, spec.seed, tuple(decks.ACCOUNT_DECK), tuple(other), player, opponent,
-                          levels=levels, group=group) for leg, player in enumerate((weights, rival)))
+        games.extend(Game(index + 1, leg, seat, spec.seed, ACCOUNT_DECK, other, player, opponent, group=group)
+                     for leg, player in enumerate((weights, rival)))
     return games
 
 
@@ -277,15 +269,21 @@ def _play(args, name, games, results, stop, stack):
     any_wrapper = next(iter(loaded.values()))[0]
     matches = [Match(v, bot, any_wrapper, cache) for v in vectors]
     todo, mask_stats = iter(games), MaskStats()
-    sampler = LevelSampler(duel.TABLES) if args.conditions.live_levels else None
+    sampler = LevelSampler(duel.TABLES)
+    low_pool = low_arena_pool(sampler.lowest, cache.resolve)
     decisions, began = 0, perf_counter()
 
     def begin(match, game):
         # Both games of a pair share the seed, so the seats keep their levels and delays.
         order = (lambda a, b: (a, b)) if game.seat == 0 else (lambda a, b: (b, a))
-        levels = (args.conditions.levels(sampler, game.seed, *order(cache(game.deck), cache(game.other)))
-                  if game.levels is None else order(*game.levels))
-        match.reset("arena", None, game.seat, game.seed, game.deck, game.other, NO_NOISE,
+        if game.other:
+            other = game.other
+            levels = args.conditions.levels(sampler, game.seed, *order(cache(game.deck), cache(other)))
+        else:
+            other = low_pool.sample(random.Random(f"deck-{game.seed}"))
+            levels = order(*sampler.sample_account(random.Random(f"levels-{game.seed}"), ACCOUNT_LEVELS, cache(other),
+                                                   tower=ACCOUNT_TOWER))
+        match.reset("arena", None, game.seat, game.seed, game.deck, other, NO_NOISE,
                     levels=levels, reactions=args.conditions.reactions(game.seed))
         match.game = game
         match.tally = [{"plays": 0, "elixir_at_play": 0.} for _ in range(2)]
@@ -320,7 +318,7 @@ def _play(args, name, games, results, stop, stack):
             "opponent": name, "group": game.group, "pair": game.pair, "leg": game.leg, "seat": game.seat,
             "seed": game.seed, "result": result, "tick": info["tick"],
             "crowns": {"a": info[f"crowns_{match.seat}"], "b": info[f"crowns_{1 - match.seat}"]},
-            "decks": {"a": game.deck, "b": game.other}, "seat_levels": match.levels,
+            "decks": {"a": match.own_deck, "b": match.other_deck}, "seat_levels": match.levels,
             "a": match.tally[match.seat], "b": match.tally[1 - match.seat],
         })
 
