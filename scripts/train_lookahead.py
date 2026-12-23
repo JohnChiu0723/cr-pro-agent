@@ -341,8 +341,8 @@ def main(argv=None):
     parser.add_argument("--proposal-temperature", type=float, default=2.0,
                         help="proposal sampling temperature for collection (default: %(default)s)")
     for name, default in (("states-per-round", 4000), ("options", 8), ("repeats", 1),
-                          ("horizon", 60), ("mark", 60), ("envs", 24), ("workers", 8),
-                          ("branch-batch", 16), ("pairs", 200), ("eval-seed", 1)):
+                          ("horizon", 60), ("mark", 60), ("envs", 24), ("workers", 10),
+                          ("branch-batch", 8), ("pairs", 200), ("eval-seed", 1)):
         parser.add_argument(f"--{name}", type=int, default=default)
     args = parser.parse_args(argv)
     if not all(math.isfinite(v) and v > 0 for v in (args.hours, args.value_minutes)):
