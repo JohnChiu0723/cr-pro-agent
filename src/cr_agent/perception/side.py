@@ -245,6 +245,10 @@ class PlayClaims:
             )
         return found
 
+    def played_recently(self, side: str, name: str, elapsed_s: float, within_s: float) -> bool:
+        return any(play.side == side and play.name == name and 0.0 <= elapsed_s - play.at <= within_s
+                   for play in self._plays)
+
     def deployments(self, name: str) -> int:
         """牌序裡這張卡的出牌筆數。活不夠久的偵測軌不算。"""
         total = 0

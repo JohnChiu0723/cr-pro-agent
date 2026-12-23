@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import time
+from concurrent.futures import ThreadPoolExecutor
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 
@@ -24,7 +25,9 @@ from cr_agent.perception.hud_reader import HudReader, crop, detect_screen_state,
 from cr_agent.perception.side import PlayClaims
 from cr_agent.perception.tower_bar import TowerBarTracker
 from cr_agent.perception.tracks import DeploymentTracker
-from cr_agent.perception.own_units import allowed_names, keep_possible
+from cr_agent.perception.deploy_clock import find_enemy_clocks
+from cr_agent.perception.opponent_plays import FLYING_SPELLS, NO_CLOCK, OpponentPlays
+from cr_agent.perception.own_units import BRAWLER_READ_AS, allowed_names, keep_possible
 from cr_agent.perception.own_valkyrie import add_own_valkyries
 from cr_agent.perception.unit_tracker import UnitTracker
 from cr_agent.policy.base import Policy
@@ -50,6 +53,10 @@ BATTLE_EXIT_FRAMES = 20
 REJECT_CONFIRM_S = 1.2
 # 沒收的 (卡, 落點) 在這段時間內不再送一次。
 REJECT_BAN_S = 8.0
+# 自己放的法術這麼久以內看到同名投射物，算自己的。
+OWN_SPELL_S = 4.0
+# 同一張法術要再輪回手上才能再放，這段時間內重複看到算同一發。
+SAME_SPELL_S = 6.0
 
 
 @dataclass
@@ -64,7 +71,8 @@ class Observation:
     towers: dict = field(default_factory=dict)
     screen: str = "battle"
     projectiles: tuple[str, ...] = ()
-    enemy_plays: tuple[tuple[str, bool | None], ...] = ()
+    # 牌名 None：看到落兵時鐘，但認不出是哪張牌。
+    enemy_plays: tuple[tuple[str | None, bool | None], ...] = ()
     damages: tuple[DamageEvent, ...] = ()
     own_plays: tuple[tuple[str, bool | None], ...] = ()
     complexity: float = 0.0
@@ -120,6 +128,8 @@ class Engine:
         self.tower_bar_tracker = TowerBarTracker()
         self.unit_tracker = unit_tracker if unit_tracker is not None else UnitTracker()
         self.claims = PlayClaims()
+        self.opponent_plays = OpponentPlays()
+        self._clock_pool = ThreadPoolExecutor(1, thread_name_prefix="deploy-clock")
         self._deploy_attempts: list[dict] = []
         self._reject_until: dict[tuple, float] = {}
         self.outcome: str | None = None
@@ -138,6 +148,7 @@ class Engine:
         self.tower_bar_tracker.reset()
         self.unit_tracker.reset()
         self.claims.clear()
+        self.opponent_plays.reset()
         self._deploy_attempts.clear()
         self._reject_until.clear()
         self._spell_at.clear()
@@ -263,11 +274,16 @@ class Engine:
         detected_screen = detect_screen_state(image) if image is not None else "non_battle"
         screen = self._hold_battle(detected_screen, settlement=settlement)
         detected = time.perf_counter()
+        # 落兵時鐘和單位偵測同時找，不多花時間。別種尺寸的畫面沒有時鐘可比，照舊用單位軌計數。
+        clocks = None
+        if screen == "battle" and image is not None and getattr(image, "shape", ())[:2] == (1280, 720):
+            clocks = self._clock_pool.submit(find_enemy_clocks, image)
         if screen != "battle":
             tracked = []
             fresh: list[UnitState] = []
             self.unit_tracker.reset()
             self.claims.clear()
+            self.opponent_plays.reset()
             self._deploy_attempts.clear()
             self._reject_until.clear()
         elif isinstance(self.detector, ColorBlobUnitDetector):
@@ -292,26 +308,45 @@ class Engine:
             units = self._with_side_flips(units, image)
             self.claims.observe(units, self.unit_tracker.held, elapsed_s)
             tracked, fresh = self.tracker.update(units)
+        by_clock, flying = None, []
+        if clocks is not None:
+            by_clock = self.opponent_plays.update(
+                elapsed_s, clocks.result(), tracked, most_elixir=self.belief.elixir_interval().high
+            )
+            flying = self.opponent_plays.spells(elapsed_s, tracked)
         detect_ms = (time.perf_counter() - detected) * 1000.0
-        enemy_plays: list[tuple[str, bool | None]] = []
+        enemy_plays: list[tuple[str | None, bool | None]] = []
         projectiles: list[str] = []
         own_plays: list[tuple[str, bool | None]] = []
         for unit in fresh:
             if unit.category != "spell_projectile" or unit.side != "enemy":
                 continue
+            if by_clock is not None and unit.name in FLYING_SPELLS:
+                continue
             projectiles.append(unit.name)
+        projectiles += flying
+        # 牢籠打破後跑出來的硬漢哥布林會被認成火箭；我方剛放的法術也不是對手的。
+        projectiles = [
+            name for name in projectiles
+            if not (name == BRAWLER_READ_AS and self.opponent_plays.has_cage)
+            and not self.claims.played_recently("ally", name, elapsed_s, OWN_SPELL_S)
+        ]
         for play in self.claims.ready():
             if play.category in ("tower_troop", "spell_projectile") or not self._counts(play.name):
                 continue
             # 已經在牌序裡的出牌（自己按下的、或更早記到的）不再加一筆。
             # 偵測軌要活過最短幀數才會出現在 ready()，斷軌重連不會再進這裡。
             if play.side == "enemy" and play.from_detection:
+                if by_clock is not None and play.name not in NO_CLOCK:
+                    continue
                 enemy_plays.append((play.name, play.evolved))
             elif play.side == "ally":
                 own_plays.append((play.name, play.evolved))
         spawn_counts = self._spawn_counts()
         enemy_plays = collapse_swarm_plays(enemy_plays, spawn_counts)
         own_plays = collapse_swarm_plays(own_plays, spawn_counts)
+        for name, evolved in by_clock or ():
+            enemy_plays.append((name if name is not None and self._counts(name) else None, evolved))
         hand, nxt, elixir = self._read_hud(frame)
         hand = only_deck_cards(hand, self.own_deck)
         towers = self._read_towers(frame, elapsed_s)
@@ -342,6 +377,9 @@ class Engine:
 
     def _ingest(self, obs: Observation) -> None:
         for name, evolved in obs.enemy_plays:
+            if name is None:
+                self.belief.observe_unnamed(obs.elapsed_s)
+                continue
             self.belief.observe_card(obs.elapsed_s, name, evolved)
         for spell in obs.projectiles:
             self._note_spell(obs.elapsed_s, spell)
@@ -360,7 +398,7 @@ class Engine:
 
     def _note_spell(self, elapsed_s: float, spell: str) -> None:
         last = self._spell_at.get(spell, -999.0)
-        if elapsed_s - last < 0.5:
+        if elapsed_s - last < SAME_SPELL_S:
             return
         self._spell_at[spell] = elapsed_s
         self.belief.observe_card(elapsed_s, spell)

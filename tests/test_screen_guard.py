@@ -1,6 +1,7 @@
 import importlib.util
 import sys
 import unittest
+from unittest.mock import patch
 from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
@@ -288,10 +289,18 @@ class SideTests(unittest.TestCase):
             state = engine.tick_frame(frame, 3.0 + index * 0.1).state
             self.assertEqual(state.units[0].side, "enemy")
             kept = state.units[0].track_id
+        # 沒有落兵時鐘的單位不算出牌；看到時鐘才算一次。
+        self.assertEqual(engine.belief.cycle_state().play_log, ())
+        x, y, w, h = state.units[0].bbox
+        clock = ((x + w / 2) * 720, (y + h) * 1280)
+        with patch("cr_agent.loop.engine.find_enemy_clocks", return_value=[clock]):
+            for index in range(8):
+                script.queue.append(_giant_detection("enemy", 4.2, 22.0))
+                engine.tick_frame(frame, 3.3 + index * 0.1)
         self.assertEqual(engine.belief.cycle_state().play_log, ("giant",))
         for index in range(10):
             script.queue.append([])
-            engine.tick_frame(frame, 3.5 + index * 0.1)
+            engine.tick_frame(frame, 4.1 + index * 0.05)
         script.queue.append(_giant_detection("enemy", 4.6, 20.5))
         revived = engine.tick_frame(frame, 5.0).state
         self.assertEqual(revived.units[0].track_id, kept)
