@@ -371,7 +371,8 @@ def detect_screen_state(frame_720x1280) -> str:
 
 
 def elixir_from_image(image) -> float | None:
-    ratio = fill_ratio(column_flags(image, is_elixir_pink), max_gap=2)
+    # 選中手牌時，聖水條上會畫一個白框標出那張卡的費用；框線約 4 欄，要跨過去，否則讀到的是費用。
+    ratio = fill_ratio(column_flags(image, is_elixir_pink), max_gap=6)
     if ratio is None:
         return None
     # 量化到 0.1 費。色條本身是連續的，四捨五入只發生在最後。
