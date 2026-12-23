@@ -440,8 +440,8 @@ class Launcher:
             if sim and mode == "live" and not confirmed:
                 raise Failure(409, "實戰會和訓練搶顯示卡，兩邊都會變慢。", code="confirm_training")
             training = start.training_status(root=self.root, read_text=self.cached_text)
-            config = self.play_config(self.config(), training["best_round"])
-            return {"job": self.launch(mode, start.build_run_live_command(config, mode, root=self.root))}
+            # "best" 交給 start.py 解析，才會帶上 --follow-training、局間自動換新版。
+            return {"job": self.launch(mode, start.build_run_live_command(self.config(), mode, root=self.root))}
         if name == "train":
             hours = body["hours"]
             if not finite(hours) or not 0 < hours <= 168:
