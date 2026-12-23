@@ -160,7 +160,7 @@ class AutoBattle:
     def __init__(self, *, reader, navigator, grab, tap, screen_state, start_child, out: Path,
                  matches: int, deadline: float, match_timeout_s: float = 900.0,
                  clock=time.monotonic, sleep=time.sleep, emergency=lambda: False, save=None,
-                 recover=None, record=None, memory=lambda: (1e9, 1e9, 1e9)) -> None:
+                 recover=None, record=None, frame_s=1.0, memory=lambda: (1e9, 1e9, 1e9)) -> None:
         self.reader, self.navigator = reader, navigator
         self.grab, self.tap, self.screen_state = grab, tap, screen_state
         self.start_child, self.out = start_child, Path(out)
@@ -168,6 +168,7 @@ class AutoBattle:
         self.clock, self.sleep, self.emergency = clock, sleep, emergency
         self.save = save or (lambda image, name: None)
         self.recover = recover
+        self.frame_s = frame_s
         self.record = record or (lambda image, run_dir, seconds: None)
         self.memory = memory
         self.attempts = 0
@@ -261,7 +262,13 @@ class AutoBattle:
                         raise Stuck(self.navigator.stop_reason)
                     if name:
                         self.tap(name)
-                self.sleep(0.5)
+                # 需要密集截圖時，在兩次認頁之間多存幾張。
+                if fought and self.frame_s < 0.5:
+                    for _ in range(round(0.5 / self.frame_s)):
+                        self.sleep(self.frame_s)
+                        self.record(self.grab(), run_dir, self.clock() - started)
+                else:
+                    self.sleep(0.5)
         finally:
             clean = child.stop()
             if not clean:
@@ -311,6 +318,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--cpu", action="store_true",
                         help="出牌程式完全不用顯示卡，給訓練占滿顯存時用。反應約慢 0.1 秒。")
     parser.add_argument("--no-frames", action="store_true", help="不存對戰畫面（預設每秒存一張）。")
+    parser.add_argument("--frame-seconds", type=float, default=1.0, help="幾秒存一張對戰畫面。核對落兵時鐘用 0.25。")
     parser.add_argument("--no-recover", action="store_true", help="卡住時直接停，不重開遊戲。")
     parser.add_argument("--out", type=Path, default=None)
     return parser
@@ -321,6 +329,8 @@ def main(argv=None) -> int:
         if hasattr(stream, "reconfigure"):
             stream.reconfigure(encoding="utf-8")
     args = build_parser().parse_args(argv)
+    if not 0.1 <= args.frame_seconds <= 10:
+        build_parser().error("--frame-seconds 要在 0.1 到 10 之間")
     if args.training is not None:
         from cr_agent.policy.trained_model import read_adopted
 
@@ -350,19 +360,20 @@ def main(argv=None) -> int:
     def save(image, name):
         write_jpg(image, pages / f"{name}.jpg")
 
-    last_frame = {"second": -1}
+    last_frame = {"slot": -1}
 
     # 由這支程式存圖，不佔出牌程式的時間。
     def record(image, run_dir, seconds):
-        second = int(seconds)
-        if second == last_frame["second"]:
+        # 留一點餘裕，迴圈剛好早一點醒來時才不會整格漏掉。
+        slot = int(seconds / args.frame_seconds + 0.2)
+        if slot == last_frame["slot"]:
             return
-        last_frame["second"] = second
+        last_frame["slot"] = slot
         if shutil.disk_usage(out).free < MIN_FREE_GB * 2**30:
             return
         folder = run_dir / "frames"
         folder.mkdir(exist_ok=True)
-        write_jpg(image, folder / f"{datetime.now():%H%M%S}.jpg")
+        write_jpg(image, folder / f"{datetime.now():%H%M%S_%f}.jpg")
 
     mumu = None
     try:
@@ -393,7 +404,7 @@ def main(argv=None) -> int:
             deadline=time.monotonic() + args.hours * 3600,
             emergency=emergency_stop_requested, save=save,
             recover=None if args.no_recover else recover,
-            record=None if args.no_frames else record,
+            record=None if args.no_frames else record, frame_s=args.frame_seconds,
             memory=(lambda: (*free_memory_gb()[:2], float("inf"))) if args.cpu else free_memory_gb,
         )
         reason = runner.run()
