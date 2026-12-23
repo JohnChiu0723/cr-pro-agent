@@ -7,6 +7,7 @@ import sys
 
 import numpy as np
 import pytest
+import torch
 
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -304,3 +305,31 @@ def test_base_only_cli_writes_game_trajectories(local_engine, tmp_path):
     games = [game for shard in shards for game in shard["base_games"]]
     assert games and all(game["features"].shape[0] == 2 and game["features"].shape[2] == 24
                          for game in games)
+
+
+def test_aimed_spells_cover_the_biggest_enemy_group():
+    from types import SimpleNamespace
+
+    from training.crforge_rl.lookahead import _aimed_spells
+
+    vocab = {"fireball": 10, "arrows": 11, "zap": 12}
+    planes = torch.zeros(1, 14, 32, 18)
+    planes[0, 7, 10, 4] = 3
+    planes[0, 8, 11, 5] = 1
+    planes[0, 7, 25, 15] = 1
+    planes[0, 0, 25, 15] = 9  # own units do not attract spells
+    cards = SimpleNamespace(
+        mask=torch.tensor([[True, True, False, True]]),
+        effective_card_vocab_id=torch.tensor([[2, 10, 11, 12]]),
+        placement=torch.ones(1, 4, 32, 18, dtype=torch.bool),
+    )
+    obs = SimpleNamespace(explicit_spatial_planes=planes, candidates=cards)
+    found = _aimed_spells(obs, lambda name: vocab.get(name, 1), 2)
+    assert {c for c, _ in found} == {1, 3}
+    for _, cell in found:
+        assert (cell // 18 - 10) ** 2 + (cell % 18 - 4) ** 2 <= 2.5 ** 2
+        assert (cell // 18 - 11) ** 2 + (cell % 18 - 5) ** 2 <= 2.5 ** 2
+    assert len(_aimed_spells(obs, lambda name: vocab.get(name, 1), 1)) == 1
+    planes[0, 7:9] = 0
+    planes[0, 7, 25, 15] = 1  # a lone unit is left to the policy's own sampling
+    assert _aimed_spells(obs, lambda name: vocab.get(name, 1), 2) == []

@@ -39,6 +39,13 @@ from .styles import SCRIPTED, SELF, draw, parse_mix, restyle
 JVM_ARGS = ("-Xmx1500m", "-XX:ActiveProcessorCount=2")
 NO_SHAPING = {"crown_shaping": 0., "hp_shaping": 0.}
 NO_NOISE = {"vision_noise": False}
+# Area spells worth aiming at a group, with their radius in tiles. The base policy
+# picks an affordable Fireball about 1% of the time (even odds would be 26%), so
+# sampling from it alone almost never shows what a well-aimed one is worth.
+AIMED_SPELLS = {"fireball": 2.5, "arrows": 3.5, "zap": 2.5, "giant_snowball": 2.5, "poison": 3.5,
+                "lightning": 3.5, "rocket": 2., "earthquake": 3.5, "freeze": 3., "tornado": 5.,
+                "vines": 2.5, "void": 2.5}
+MIN_SPELL_HITS = 2
 STATES, ROWS, BRANCH_ROWS, ENCODE, INFER, SIM, VRAM, PEAK = range(8)
 
 
@@ -109,6 +116,36 @@ def _proposal_weights(logp, temperature):
     return (logp / temperature).masked_fill(logp <= torch.finfo(logp.dtype).min / 2, -torch.inf).softmax(-1)
 
 
+def _aimed_spells(obs, vocab_of, limit):
+    """Up to limit (candidate, cell) pairs that cover the most visible enemies.
+
+    A random cell among the best ones keeps the aim from being a fixed offset.
+    """
+    height, width = obs.explicit_spatial_planes.shape[-2:]
+    enemies = obs.explicit_spatial_planes[0, 7:10].float().sum(0)  # ground, air, building counts
+    where = enemies.nonzero()
+    if limit < 1 or not len(where):
+        return []
+    counts = enemies[where[:, 0], where[:, 1]]
+    y, x = torch.meshgrid(torch.arange(height), torch.arange(width), indexing="ij")
+    distance = (y[..., None] - where[:, 0]) ** 2 + (x[..., None] - where[:, 1]) ** 2
+    radii = {vocab_of(name): radius for name, radius in AIMED_SPELLS.items()}
+    found = []
+    candidates = obs.candidates
+    for c in candidates.mask[0].nonzero(as_tuple=True)[0].tolist():
+        radius = radii.get(int(candidates.effective_card_vocab_id[0, c]))
+        if radius is None or int(candidates.effective_card_vocab_id[0, c]) < 2:
+            continue
+        hits = ((distance <= radius ** 2) * counts).sum(-1)
+        hits = hits.masked_fill(~candidates.placement[0, c].bool(), -1.).flatten()
+        top = hits.max()
+        if top >= MIN_SPELL_HITS:
+            cells = (hits == top).nonzero(as_tuple=True)[0]
+            found.append((float(top), c, int(cells[torch.randint(len(cells), ())])))
+    found.sort(reverse=True)
+    return [(c, cell) for _, c, cell in found[:limit]]
+
+
 def _options(net, device, args, match, obs, initial, strategy, strategy_logp, wait_logp):
     seat, size = match.seat, args.options
     executed = [int(match.vector.actions[0, seat]), WAIT]
@@ -123,12 +160,17 @@ def _options(net, device, args, match, obs, initial, strategy, strategy_logp, wa
             policy = first_distribution(net, batch, context, action=forced)
             candidates = torch.multinomial(_proposal_weights(policy.candidate[0], temp),
                                            8 * size, replacement=True)
+            aimed = _aimed_spells(obs, match.memory[seat].adapter.vocab_of, min(args.aimed_spells, size - 2))
+            if aimed:
+                aimed = torch.tensor(aimed, device=device)
+                candidates = torch.cat((aimed[:, 0], candidates))
             chosen, inverse = candidates.unique(return_inverse=True)
             rows = torch.zeros_like(chosen)
             commands = torch.stack((torch.ones_like(chosen), chosen, rows), 1)
             cond = first_distribution(net, batch.index_select(rows), context.index_select(rows), action=commands)
             location = cond.location.index_select(0, inverse)
             cells = torch.multinomial(_proposal_weights(location, temp), 1).squeeze(1)
+            cells[:len(aimed)] = aimed[:, 1] if len(aimed) else cells[:0]
             grid = cond.grid[inverse]
             logp = policy.gate[0, 1] + policy.candidate[0, candidates] + torch.where(
                 grid, location.gather(1, cells[:, None]).squeeze(1), 0.,
@@ -488,6 +530,8 @@ def _parser():
     p.add_argument("--device", default="cuda")
     p.add_argument("--minutes", type=float)
     p.add_argument("--proposal-temperature", type=float, default=3.)
+    p.add_argument("--aimed-spells", type=int, default=2,
+                   help="options per state reserved for area spells aimed at a group of enemies (default: 2)")
     Conditions.add_arguments(p)
     return p
 
@@ -500,8 +544,8 @@ def main(argv=None):
     p = _parser()
     args = p.parse_args(argv)
     if min(args.workers, args.envs, args.repeats, args.horizon,
-           args.branch_batch, args.shard_states) < 1 or args.options < 2:
-        p.error("counts must be positive and --options at least 2")
+           args.branch_batch, args.shard_states) < 1 or args.options < 2 or args.aimed_spells < 0:
+        p.error("counts must be positive, --options at least 2 and --aimed-spells nonnegative")
     args.conditions = Conditions.from_args(p, args)
     try:
         args.opponent_mix = parse_mix(args.opponent_mix)
