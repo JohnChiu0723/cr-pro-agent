@@ -37,6 +37,7 @@ BASELINE, CHALLENGER, ERROR_RATE = .50, .52, .05
 ENOUGH_PAIRS = 600  # Fewer than this when time runs out: not accepted.
 MODELS = duel.ROOT / "models" / "firstlight"
 LEVEL = TOWER_LEVEL = 11
+TICKS_PER_MINUTE = 1200
 GAUNTLET_VERSION = 1
 
 # Opponent decks per style. They match the style and are not training decks.
@@ -402,11 +403,13 @@ def summarize(rows, seed) -> dict:
     valid = [row for row in rows if score(row) is not None]
     per_game = [dict(row, game=2 * (row["pair"] - 1) + row["leg"] + 1)
                 for row in sorted(rows, key=lambda r: (r["pair"], r["leg"]))]
+    minutes = sum(row["tick"] for row in valid) / TICKS_PER_MINUTE
     sides = {}
     for side in ("a", "b"):
         plays = sum(row[side]["plays"] for row in valid)
         sides[side] = {
-            "plays_per_game": plays / len(valid) if valid else None,
+            # Wins over an opponent that hardly plays prove nothing.
+            "plays_per_minute": plays / minutes if minutes else None,
             "elixir_at_play": sum(row[side]["elixir_at_play"] for row in valid) / plays if plays else None,
         }
     return {

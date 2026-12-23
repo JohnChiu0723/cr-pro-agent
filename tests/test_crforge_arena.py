@@ -13,7 +13,8 @@ from training.crforge_rl.live_conditions import Conditions
 
 def _row(pair, leg, result, opponent="versus"):
     side = {"plays": 2, "elixir_at_play": 10.}
-    return {"opponent": opponent, "pair": pair, "leg": leg, "result": result, "a": side, "b": side}
+    return {"opponent": opponent, "pair": pair, "leg": leg, "result": result, "tick": 2400,
+            "a": side, "b": side}
 
 
 def test_verdict_needs_evidence_and_an_observed_52_percent():
@@ -144,6 +145,12 @@ def _report(shift=0, fingerprint="same"):
                 for p in range(1, 21) for leg in range(2)]
         results.append({"opponent": name} | arena.summarize(rows, 0))
     return {"fingerprint": fingerprint, "results": results}
+
+
+def test_summary_shows_how_active_each_side_was():
+    report = arena.summarize([_row(1, 0, "win"), _row(1, 1, "draw")], 0)
+    assert (report["games"], report["wins"], report["draws"], report["win_rate"]) == (2, 1, 1, .5)
+    assert report["stats_by_side"]["b"] == {"plays_per_minute": 1., "elixir_at_play": 5.}
 
 
 def test_gauntlet_reports_compare_game_by_game():
