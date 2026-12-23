@@ -41,6 +41,8 @@ def _play(step, name, elixir=5):
 def test_parse_mix():
     assert parse_mix([]) == {}
     assert parse_mix(["self=4", "rush"]) == {"self": 4.0, "rush": 1.0}
+    with pytest.raises(ValueError):
+        parse_mix(["past=0"])
     for bad in (["nope=1"], ["rush=1", "rush=2"], ["rush=x"], ["rush=-1"], ["rush=0"], ["rush=inf"]):
         with pytest.raises(ValueError):
             parse_mix(bad)
@@ -104,7 +106,7 @@ def test_value_rows_skip_the_styled_seat():
     assert (x == 1).all() and y.tolist() == [1.0] * 3
 
 
-@pytest.mark.parametrize("style", ["rush", "scripted"])
+@pytest.mark.parametrize("style", ["rush", "scripted", "past"])
 def test_collector_records_the_style(tmp_path, style):
     from training.crforge_rl.duel import engine_unavailable_reason
 
@@ -119,7 +121,7 @@ def test_collector_records_the_style(tmp_path, style):
         [sys.executable, "-m", "training.crforge_rl.lookahead", "--weights", str(weights),
          "--out", str(out), "--workers", "1", "--states", "2", "--device", "cpu", "--envs", "2",
          "--horizon", "6", "--marks", "6", "--branch-prob", "1", "--options", "3", "--repeats", "1",
-         "--seed", "5", "--minutes", "0.9", "--opponent-mix", f"{style}=1"],
+         "--seed", "16", "--minutes", "0.9", "--opponent-mix", f"{style}=1", "--past-weights", str(weights)],
         cwd=ROOT, capture_output=True, text=True, timeout=90,
         env={**os.environ, "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"},
     )
