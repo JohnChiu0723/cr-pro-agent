@@ -51,7 +51,7 @@ from .ppo_core import (
     replay_packed,
     save_training,
 )
-from .rollout import EVERLIGHT, actor_main, autocast, process_rss, training_seed  # noqa: F401
+from .rollout import EVERLIGHT, actor_main, autocast, full_speed, process_rss, training_seed  # noqa: F401
 
 DEFAULTS = {
     "base": EVERLIGHT,
@@ -105,6 +105,7 @@ TRAINER_VRAM_FRACTION = 0.5  # actors need the rest; above it Windows silently s
 SERVER_VRAM_FRACTION = 0.7  # with --actor-device server the actors use none
 CRITIC_EPOCHS = 4
 KL_COEF_MAX = 10.0
+CRITIC_ROWS = 8192
 ADVANTAGE_CLIP = 5.0
 # Only parameters read by first_distribution after encoding and advance_core.
 DECISION_HEADS = {
@@ -383,9 +384,10 @@ def _compute_values_gae(streams: list[dict], critic: Critic, device: torch.devic
         valid = torch.cat([s["valid"] for s in segs], dim=0)
         per_stream.append((segs, features, rewards, dones, valid, stream["bootstrap"]))
         all_features.append(features)
-    cat_features = torch.cat(all_features, dim=0).to(device)
     with torch.no_grad():
-        values = critic(cat_features).detach().cpu()
+        # In parts: the unit critic needs gigabytes for a whole rollout at once.
+        values = torch.cat([critic(part.to(device)).cpu()
+                            for part in torch.cat(all_features, dim=0).split(CRITIC_ROWS)])
     bootstrap_values = []
     for _, _, _, _, _, bootstrap in per_stream:
         if bootstrap is None:
@@ -1008,6 +1010,7 @@ def run(settings: dict) -> int:
 
 
 def main(argv: list[str] | None = None) -> int:
+    full_speed()
     parser = _parser()
     args = parser.parse_args(argv)
     if not args.base.is_file():

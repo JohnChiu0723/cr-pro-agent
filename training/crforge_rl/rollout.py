@@ -2,11 +2,13 @@
 
 from collections import Counter, defaultdict
 from contextlib import ExitStack, nullcontext
+import ctypes
 from dataclasses import dataclass, fields, replace
 from itertools import count
 from pathlib import Path
 import random
 import signal
+import sys
 from time import perf_counter
 import traceback
 
@@ -62,6 +64,21 @@ def process_rss():
     except ImportError:
         return None
     return psutil.Process().memory_info().rss
+
+
+def full_speed() -> bool:
+    """Ask Windows not to move this process to the efficiency cores.
+
+    It does that to programs without a window, which made whole training rounds 1.5x slower.
+    """
+    if sys.platform != "win32":
+        return False
+    kernel = ctypes.WinDLL("kernel32")
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    kernel.SetProcessInformation.argtypes = (ctypes.c_void_p, ctypes.c_int, ctypes.c_void_p, ctypes.c_ulong)
+    # PROCESS_POWER_THROTTLING_STATE: version 1, control execution speed, throttling off.
+    state = (ctypes.c_ulong * 3)(1, 1, 0)
+    return bool(kernel.SetProcessInformation(kernel.GetCurrentProcess(), 4, state, ctypes.sizeof(state)))
 
 
 class CleanFeatures:
@@ -610,6 +627,7 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
 
 def actor_main(pipe, actor, settings, scratch):
     signal.signal(signal.SIGINT, signal.SIG_IGN)
+    full_speed()
     torch.set_num_threads(settings["actor_threads"])
     served = settings["actor_device"] == "server"
     device = torch.device("cpu" if served else settings["actor_device"])
