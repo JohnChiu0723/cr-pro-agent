@@ -7,6 +7,19 @@ from torch.nn import functional as F
 DEFAULT_PLAY_SUPPORT = .01
 
 
+def support_logp(logp, power):
+    """Log probabilities that decide support: p ** power, renormalized.
+
+    A base sharpened to temperature T puts plays it merely dislikes (most area
+    spells) at practically zero. power=T judges them by the original policy.
+    """
+    lowest = torch.finfo(logp.dtype).min
+    illegal = logp <= lowest / 2
+    tempered = (logp * power).masked_fill(illegal, lowest).log_softmax(-1).masked_fill(illegal, -torch.inf)
+    # Selecting instead of branching avoids a device sync; power 1 stays exact.
+    return torch.where(torch.as_tensor(power, device=logp.device) == 1., logp, tempered)
+
+
 def position_features(cell, grid, height, width):
     half = (width + 1) // 2
     col = cell.remainder(width)
@@ -59,15 +72,17 @@ class PlayAdapter(nn.Module):
             self.register_buffer(f"{name}_scale", torch.ones(size))
         self.register_buffer("scale", torch.tensor(1.))
         self.register_buffer("support", torch.tensor(float(support)))
+        self.register_buffer("support_power", torch.tensor(1.))
         col = torch.arange(width)
         self.register_buffer("sym_col", torch.minimum(col, width - 1 - col), persistent=False)
 
     def _load_from_state_dict(self, state_dict, prefix, *args, **kwargs):
         state_dict.setdefault(prefix + "support", self.support.new_full((), DEFAULT_PLAY_SUPPORT))
+        state_dict.setdefault(prefix + "support_power", self.support_power.new_ones(()))
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
 
     def redistribute(self, logp, delta, *, rows=None):
-        supported = logp.exp() >= self.support
+        supported = support_logp(logp, self.support_power).exp() >= self.support
         active = supported.sum(-1, keepdim=True) >= 2
         if rows is not None:
             active = active & rows[:, None]

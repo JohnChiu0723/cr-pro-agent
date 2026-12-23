@@ -23,6 +23,28 @@ def test_support_preserves_excluded_logp_and_only_redistributes_supported_mass()
     assert delta.grad[0, -1] == 0
 
 
+def test_support_power_judges_a_sharpened_play_by_the_original_policy():
+    from cr_agent.policy.firstlight_v4.play_adapter import PlayAdapter, support_logp
+
+    original = torch.tensor([[.6, .37, .03, 0.]])
+    legal = original > 0
+    sharp = (original.log() / .3).log_softmax(-1).masked_fill(~legal, torch.finfo(torch.float32).min)
+    assert sharp.exp()[0, 2] < .001
+    torch.testing.assert_close(support_logp(sharp, .3).exp(), original)
+    assert torch.equal(support_logp(sharp, 1.), sharp)
+    adapter = PlayAdapter(2, support=.01)
+    delta = torch.tensor([[0., 0., 20., 1e5]])
+    assert adapter.redistribute(sharp, delta)[0, 2] == sharp[0, 2]  # frozen without the power
+    adapter.support_power.fill_(.3)
+    out = adapter.redistribute(sharp, delta)
+    assert out[0].argmax() == 2 and out[0, 3] == sharp[0, 3]
+    torch.testing.assert_close(out.exp().sum(), torch.tensor(1.))
+    state = adapter.state_dict()
+    del state["support_power"]
+    adapter.load_state_dict(state, strict=True)
+    assert adapter.support_power == 1.
+
+
 def test_support_checkpoint_defaults_only_when_key_is_missing():
     from cr_agent.policy.firstlight_v4.play_adapter import PlayAdapter
 

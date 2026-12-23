@@ -16,7 +16,7 @@ import torch
 from cr_agent.policy.firstlight_v4.build import load_firstlight_model, preferred_device
 from cr_agent.policy.firstlight_v4.decoding import ShadowCandidateLegality, elixir_multiplier_from_match_scalars
 from cr_agent.policy.firstlight_v4.model import _distribution
-from cr_agent.policy.firstlight_v4.play_adapter import DEFAULT_PLAY_SUPPORT
+from cr_agent.policy.firstlight_v4.play_adapter import DEFAULT_PLAY_SUPPORT, support_logp
 from cr_agent.policy.firstlight_v4.tensors import (
     TARGET_GRID, concatenate_padded_tensor_records, concatenate_tensor_records,
 )
@@ -52,6 +52,15 @@ class Features:
     q: torch.Tensor
     height: int = 32
     width: int = 18
+    # Log probabilities compared with the support threshold.
+    candidate_support: torch.Tensor | None = None
+    location_support: torch.Tensor | None = None
+
+    def __post_init__(self):
+        if self.candidate_support is None:
+            self.candidate_support = self.candidate_logp
+        if self.location_support is None:
+            self.location_support = self.location_logp
 
     @cached_property
     def offsets(self):
@@ -76,7 +85,7 @@ def game_folds(games, *, seed):
 
 
 @torch.no_grad()
-def _extract_chunk(net, examples, device):
+def _extract_chunk(net, examples, device, support_power=1.):
     obs = concatenate_padded_tensor_records(tuple(ex.obs for ex in examples)).to(device)
     initial = concatenate_tensor_records(tuple(ex.initial for ex in examples)).to(device)
     counts = torch.tensor([len(ex.q) for ex in examples])
@@ -110,6 +119,8 @@ def _extract_chunk(net, examples, device):
         grid = (obs.candidates.target_mode[owner, chosen] == TARGET_GRID)[pair_device]
         candidate_logp = candidates.logits[owner, chosen][pair_device]
         location_logp = torch.where(grid, locations.logits[pair_device, safe], 0.)
+        candidate_support = support_logp(candidates.logits, support_power)[owner, chosen][pair_device]
+        location_support = torch.where(grid, support_logp(locations.logits, support_power)[pair_device, safe], 0.)
         spatial_map = enc.spatial_memory
         if net.constant_spatial_memory is not None:
             spatial_map = net.constant_spatial_memory.unsqueeze(0).expand(len(examples), -1, -1, -1)
@@ -118,18 +129,19 @@ def _extract_chunk(net, examples, device):
         "counts": counts, "pair": pair, "cell": action[:, 2].clone(), "grid": grid.cpu(),
         "dec": dec.cpu().half(), "candidate": candidate.cpu().half(), "spatial": spatial.cpu().half(),
         "candidate_logp": candidate_logp.cpu(), "location_logp": location_logp.cpu(),
+        "candidate_support": candidate_support.cpu(), "location_support": location_support.cpu(),
         "q": torch.cat([ex.q for ex in examples]),
     }
 
 
-def extract_features(net, shards, value, *, mark, device):
+def extract_features(net, shards, value, *, mark, device, support_power=1.):
     columns, games, next_pair = {}, [], 0
     last = perf_counter()
     for shard_number, (source, shard) in enumerate(shards, 1):
         examples = make_examples(((source, shard),), value, mark=mark, device="cpu", train_gate=False)
         for start in range(0, len(examples), REPLAY_CHUNK):
             chunk = examples[start:start + REPLAY_CHUNK]
-            rows = _extract_chunk(net, chunk, device)
+            rows = _extract_chunk(net, chunk, device, support_power)
             rows["pair"] += next_pair
             next_pair += len(rows["candidate"])
             for name, tensor in rows.items():
@@ -239,8 +251,8 @@ def _report(data, predictions, scales, *, support):
 
     # Match the sampled-option proxy in rep2, not the full-board decoder:
     # renormalize both policies over just the supported sampled options.
-    eligible = (data.candidate_logp.exp() >= support) & (
-        ~data.grid | (data.location_logp.exp() >= support)
+    eligible = (data.candidate_support.exp() >= support) & (
+        ~data.grid | (data.location_support.exp() >= support)
     )
     eligible &= torch.bincount(state[eligible], minlength=n)[state] >= 2
     q = data.q[eligible].double()
@@ -318,10 +330,14 @@ def main(argv=None):
     p.add_argument("--members", type=int, default=3)
     p.add_argument("--scales", type=float, nargs="+", default=[50., 100., 200.])
     p.add_argument("--support", type=float, default=DEFAULT_PLAY_SUPPORT)
+    p.add_argument("--support-power", type=float, default=1.,
+                   help="judge support by p ** power; the sharpening temperature recovers the original policy")
     p.add_argument("--cuda-memory-limit-gib", type=float, help="optional CUDA allocator cap in GiB")
     args = p.parse_args(argv)
     if min(args.epochs, args.members) < 1 or any(not 0 < v < math.inf for v in args.scales):
         p.error("epochs, members and scales must be positive; scales must be finite")
+    if not 0 < args.support_power <= 1:
+        p.error("--support-power must be in (0, 1]")
     if not 0 < args.support <= 1:
         p.error("--support must be in (0, 1]")
     if not args.weights.is_file() or not args.value.is_file():
@@ -356,7 +372,8 @@ def main(argv=None):
         with autocast(device, True):
             net.refresh_rollout_static_memory()
         value = load_value(args.value, device="cpu")
-        data = extract_features(net, iter_shards(args.data), value, mark=args.mark, device=device)
+        data = extract_features(net, iter_shards(args.data), value, mark=args.mark, device=device,
+                                support_power=args.support_power)
         print(f"[adapter] states={len(data.games)}, games={len(set(data.games))}, options={len(data.q)}",
               flush=True)
         fit = dict(device=device, epochs=args.epochs, members=args.members, seed=args.seed)
@@ -370,6 +387,7 @@ def main(argv=None):
         net.play_adapter = fit_members(data, torch.arange(len(data.games)), **fit)
         net.play_adapter.scale.fill_(scale)
         net.play_adapter.support.fill_(args.support)
+        net.play_adapter.support_power.fill_(args.support_power)
         if not all(x.isfinite().all() for x in net.play_adapter.state_dict().values()):
             raise ValueError("non-finite final adapter weights")
         out.parent.mkdir(parents=True, exist_ok=True)
@@ -377,6 +395,7 @@ def main(argv=None):
         report = {
             "weights": str(args.weights.resolve()), "mark": args.mark, "seed": args.seed, "members": args.members,
             "best_epoch": args.epochs, "selected_scale": scale, "support": args.support,
+            "support_power": args.support_power,
             "cv": {"method": "support_only_sampled_option_proxy", "folds": 5, "scales": rows,
                    "selected_scale": scale, "fallback_reason": reason},
             "epochs": [{"epoch": args.epochs, "holdout": next(row for row in rows if row["scale"] == scale)}],
