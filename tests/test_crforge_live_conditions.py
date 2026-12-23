@@ -115,3 +115,61 @@ def _exercise_levels():
         # Read from the live client at the same level on 2026-12-22.
         assert field(vector.observations[0, 0], "own_left_max_hp") == 1512
         assert field(vector.observations[0, 0], "own_king_max_hp") == 2568
+
+
+def test_evaluation_seats_look_away_and_pairs_share_their_conditions():
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from training.crforge_rl.duel import _GameSpec
+    from training.crforge_rl.evaluate import _ActorView, _DuelVector
+
+    given, seen = [], []
+    schema = SimpleNamespace(scales={"elixir_scale": 1}, field=lambda *_: 0, wait=0, first_ability=9)
+    vector = SimpleNamespace(
+        schema=schema, max_elixir=10, dones=[False, False], observations=np.zeros((2, 2, 1)),
+        masks=np.ones((2, 2, 10), bool), actions=np.zeros((2, 2), int), reset=lambda *_, **__: None,
+    )
+    vector.step = lambda: given.append(vector.actions.copy())
+    policy = SimpleNamespace(act=lambda requests, ticks: seen.append(set(requests)) or dict.fromkeys(requests, 5))
+    specs = [_GameSpec(leg, 77, 1) for leg in range(2)]
+    duel = _DuelVector(vector, specs, [((), ())] * 2, Conditions(live_delay=True))
+    view = _ActorView(policy, specs, 0, None, duel.busy)
+    duel.reset([77, 77], None, None)
+    for _ in range(12):
+        actions = view.act({key: (None, None) for key in range(4)}, ticks=dict.fromkeys(range(4), 0))
+        busy = {key for key in range(4) if duel.busy(key)}
+        assert seen[-1] == set(range(4)) - busy and all(actions[key] == WAIT for key in busy)
+        vector.actions[:] = [[actions[0], actions[1]], [actions[2], actions[3]]]
+        duel.step()
+    given = np.array(given)
+    assert (given[:, 0] == given[:, 1]).all()  # Both games of the pair.
+    assert not given[0].any() and (given == 5).any()
+
+
+def test_collection_under_live_conditions(local_engine, tmp_path):
+    import torch
+
+    weights = ROOT / "models/firstlight/everlight.pt"
+    if not weights.is_file():
+        pytest.skip("local Everlight model is missing")
+    out = tmp_path / "data"
+    run = subprocess.run(
+        [sys.executable, "-m", "training.crforge_rl.lookahead", "--weights", str(weights),
+         "--out", str(out), "--workers", "1", "--states", "2", "--device", "cpu", "--envs", "2",
+         "--horizon", "6", "--marks", "6", "--branch-prob", "1", "--options", "3", "--repeats", "1",
+         "--seed", "16", "--minutes", "3", "--deck-mix", "1", "0", "0", "--live-delay", "--live-levels", "1"],
+        cwd=ROOT, capture_output=True, text=True, timeout=220,
+        env={**os.environ, "CUDA_VISIBLE_DEVICES": "", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"},
+    )
+    assert run.returncode == 0, run.stdout + run.stderr
+    shards = [torch.load(p, weights_only=True) for p in out.glob("*.pt")]
+    assert all(s["conditions"] == {"live_delay": True, "live_levels": 1.0} for s in shards)
+    states = [s for shard in shards for s in shard["states"]]
+    assert len(states) == 2
+    for record in states + [g for shard in shards for g in shard["base_games"]]:
+        assert [len(cards) for _, cards in record["levels"]] == [8, 8]
+    for state in states:
+        assert state["valid"][state["option_mask"]].any()
+        assert state["executed"][0] == state["source_actions"][state["seat"]] != WAIT

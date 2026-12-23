@@ -363,3 +363,16 @@ def test_pause_file_stops_between_stages_and_resumes(fake, monkeypatch):
     (fake.out / train.PAUSE_FILE).unlink()
     assert fake.main() == 0
     assert read_json(fake.out / "state.json")["round"] > 1
+
+
+def test_live_conditions_reach_collection_and_the_deciding_match_only(fake):
+    fake.stop_at = 2
+    assert fake.main("--live-delay", "--live-levels", "1", "--base-pairs", "4") == 0
+    assert read_json(fake.out / "eval-best-1.json")["pairs_per_cell"] == 5
+    assert read_json(fake.out / "eval-base-1.json")["pairs_per_cell"] == 4
+    for kind, _, flags in fake.calls:
+        live = {name: value for name, value in flags.items() if name.startswith("--live")}
+        if kind == "lookahead" or (kind == "evaluate" and "eval-best" in str(flags["--out"][0])):
+            assert live == {"--live-delay": [], "--live-levels": ["1.0"]}
+        else:
+            assert not live

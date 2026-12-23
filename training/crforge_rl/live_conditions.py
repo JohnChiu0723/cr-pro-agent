@@ -12,7 +12,7 @@ import json
 from pathlib import Path
 from random import Random
 
-from .sim_policy import WAIT
+WAIT = 0  # sim_policy's, without importing torch here
 
 # Decisions (0.25 s each) from choosing a card to handing it to the game, with
 # probabilities. Measured on 22 live matches of 2026-12-22: 0.30 s median, 0.39 s
@@ -54,9 +54,13 @@ def reactions(seed) -> list[Reaction]:
     return [Reaction(Random(f"reaction-{seed}-{side}")) for side in range(2)]
 
 
+def busy(pair, side) -> bool:
+    return pair is not None and pair[side].busy
+
+
 def give(vector, pair) -> None:
     """Pass both seats' chosen actions through their hands, just before a step."""
-    for side, reaction in enumerate(pair):
+    for side, reaction in enumerate(pair or ()):
         vector.actions[0, side] = reaction(int(vector.actions[0, side]), vector.masks[0, side])
 
 
@@ -66,6 +70,10 @@ class Levels:
 
     tower: int
     cards: tuple[int, ...]
+
+    @property
+    def plain(self):
+        return self.tower, self.cards
 
     def setup(self):
         from .duel import _engine_module
@@ -129,6 +137,11 @@ class Conditions:
         if not 0 <= args.live_levels <= 1:
             parser.error("--live-levels must be between 0 and 1")
         return cls(args.live_delay, args.live_levels)
+
+    @property
+    def flags(self) -> list:
+        """The command line that asks for these conditions."""
+        return ["--live-delay"] * self.live_delay + ["--live-levels", self.live_levels] * bool(self.live_levels)
 
     def reactions(self, seed) -> list[Reaction] | None:
         return reactions(seed) if self.live_delay else None

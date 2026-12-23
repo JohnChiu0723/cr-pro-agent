@@ -2,8 +2,10 @@
 
 Rerun with the same --out, --base, --mark, --pairs and --eval-seed to resume completed
 stages. --hours is the budget for this invocation. --proposal-temperature can change
-on resume and applies to new collections. Use one supervisor per OUT; incomplete
-attempts are kept under each round for diagnostics, not for training.
+on resume and applies to new collections. So can --live-delay and --live-levels: they
+apply to new collections and to eval-best, which decides; eval-base then stays at level 11
+without delay, so it continues the earlier rounds' series. Use one supervisor per OUT;
+incomplete attempts are kept under each round for diagnostics, not for training.
 """
 from __future__ import annotations
 
@@ -135,7 +137,7 @@ class Supervisor:
 
         args = self.args
         cap = self.remaining() - COLLECT_GRACE
-        flags = ["--envs", args.envs, "--workers", args.workers, "--seed", number]
+        flags = ["--envs", args.envs, "--workers", args.workers, "--seed", number, *args.conditions.flags]
         if stage == "bootstrap":
             duration = args.value_minutes * 60
             if cap - self.reserve("fit-value") < duration:
@@ -205,13 +207,16 @@ class Supervisor:
         from training.crforge_rl.evaluate import EVAL_SEED_START, EVAL_SEED_STOP, _summarize
 
         args = self.args
+        # Only the deciding match follows the live conditions.
+        total, conditions = ((args.pairs, args.conditions.flags) if stage == "eval-best"
+                             else (args.base_pairs or args.pairs, []))
         attempt = self.attempt(round_dir, stage)
         seed = args.eval_seed + (number - 1) * 2 * EVAL_SHARDS
         if stage == "eval-base":
             seed += EVAL_SHARDS
         if seed + EVAL_SHARDS > EVAL_SEED_STOP - EVAL_SEED_START:
             raise StageError("evaluation seed namespace exhausted")
-        quota, extra = divmod(args.pairs, EVAL_SHARDS)
+        quota, extra = divmod(total, EVAL_SHARDS)
         shards = [(attempt / f"shard-{i}.json", seed + i, quota + (i < extra))
                   for i in range(EVAL_SHARDS)]
         cancel = Event()
@@ -222,7 +227,7 @@ class Supervisor:
                                 "--weights", candidate, "--baseline", baseline, "--out", path,
                                 "--opponent", "random", "--pairs", pairs, "--seed", shard_seed,
                                 "--temperature", 1, "--condition", "clean",
-                                "--workers", 1, "--envs", args.envs, cancel=cancel)
+                                "--workers", 1, "--envs", args.envs, *conditions, cancel=cancel)
 
         with ThreadPoolExecutor(EVAL_SHARDS) as pool:
             try:
@@ -249,7 +254,7 @@ class Supervisor:
         if stage == "eval-best":
             result["accepted"] = result["win_rate"] >= ACCEPT_WIN_RATE
         atomic_json(target, report | {
-            "pairs_per_cell": args.pairs, "seed_offset": seed, "results": [result],
+            "pairs_per_cell": total, "seed_offset": seed, "results": [result],
             "shards": [{"seed_offset": s, "pairs": n} for _, s, n in shards],
         })
         return result, False
@@ -283,7 +288,7 @@ class Supervisor:
         if stage in ("eval-best", "eval-base"):
             baseline = best if stage == "eval-best" else self.round_path(0) / "policy.pt"
             result, recovered = self.evaluate(round_dir, stage, number, candidate, baseline)
-            details = (f"pairs={self.args.pairs} wins={result['wins']}/{result['valid_games']} "
+            details = (f"pairs={result['games'] // 2} wins={result['wins']}/{result['valid_games']} "
                        f"win_rate={result['win_rate']:.1%}")
             if stage == "eval-best":
                 change = {"stage": "eval-base"}
@@ -339,6 +344,10 @@ class Supervisor:
 
 
 def main(argv=None):
+    # Direct script invocation puts scripts/ on sys.path rather than the checkout.
+    sys.path[:0] = [str(ROOT), str(ROOT / "src")]
+    from training.crforge_rl.live_conditions import Conditions
+
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--base", type=Path, required=True)
@@ -350,7 +359,10 @@ def main(argv=None):
                           ("horizon", 60), ("mark", 60), ("envs", 24), ("workers", 10),
                           ("branch-batch", 8), ("pairs", 200), ("eval-seed", 1)):
         parser.add_argument(f"--{name}", type=int, default=default)
+    parser.add_argument("--base-pairs", type=int, help="pairs for eval-base (default: as --pairs)")
+    Conditions.add_arguments(parser)
     args = parser.parse_args(argv)
+    args.conditions = Conditions.from_args(parser, args)
     if not all(math.isfinite(v) and v > 0 for v in (args.hours, args.value_minutes)):
         parser.error("--hours and --value-minutes must be positive and finite")
     if not math.isfinite(args.proposal_temperature) or args.proposal_temperature <= 0:
@@ -363,6 +375,8 @@ def main(argv=None):
         parser.error("--mark must be in [1, horizon]")
     if args.pairs < EVAL_SHARDS or not 0 <= args.eval_seed <= 2**30 - 2 * EVAL_SHARDS:
         parser.error(f"require at least {EVAL_SHARDS} pairs and seed offsets within [0, 2**30)")
+    if args.base_pairs is not None and args.base_pairs < EVAL_SHARDS:
+        parser.error(f"--base-pairs must be at least {EVAL_SHARDS}")
     out, base = args.out.resolve(), args.base.resolve()
     if not base.is_file() and not (out / "state.json").is_file():
         parser.error("--base must be a local file when starting a new run")
@@ -375,8 +389,6 @@ def main(argv=None):
             parser.error("--base cannot be a managed output of this run")
     if out.is_relative_to(ROOT / "models"):
         parser.error("--out must not be in the models directory")
-    # Direct script invocation puts scripts/ on sys.path rather than the checkout.
-    sys.path[:0] = [str(ROOT), str(ROOT / "src")]
     try:
         return Supervisor(args).run()
     except KeyboardInterrupt:
