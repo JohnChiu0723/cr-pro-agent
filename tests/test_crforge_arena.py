@@ -1,4 +1,5 @@
 import copy
+import json
 from queue import Queue
 from random import Random
 from threading import Event, Thread
@@ -161,6 +162,24 @@ def test_gauntlet_reports_compare_game_by_game():
     assert 0 < better["margin_95"] < .1
     with pytest.raises(ValueError, match="different opponents"):
         arena.compare(_report(), _report(fingerprint="other"))
+
+
+def test_a_gauntlet_cut_short_keeps_its_games_but_fails(monkeypatch, tmp_path):
+    weights, out = tmp_path / "policy.pt", tmp_path / "report.json"
+    weights.write_bytes(b"x")
+    rows = {"one": [_row(1, 0, "win"), _row(1, 1, "loss")], "two": [_row(1, 0, "win")]}
+    monkeypatch.setattr(arena, "gauntlet", lambda base: tuple(arena.Opponent(name, None) for name in rows))
+    monkeypatch.setattr(arena, "run", lambda opponents, args, decide: (rows, None))
+    monkeypatch.setattr(arena, "_fingerprint", lambda opponents, args: "same")
+    monkeypatch.setattr(arena.duel, "engine_unavailable_reason", lambda: None)
+    command = ["--gauntlet", str(weights), "--weights", str(weights), "--out", str(out), "--pairs", "1"]
+    assert arena.main(command) == 1
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["complete"] is False and report["mean_score"] == .5
+    rows["two"].append(_row(1, 1, "win"))
+    assert arena.main(command) == 0
+    report = json.loads(out.read_text(encoding="utf-8"))
+    assert report["complete"] is True and report["mean_score"] == .75
 
 
 def test_fingerprint_covers_the_conditions(tmp_path):

@@ -23,7 +23,6 @@ from pathlib import Path
 import queue
 import random
 import signal
-import sys
 from time import perf_counter
 import traceback
 
@@ -505,9 +504,6 @@ def main(argv=None):
     start = perf_counter()
     decide = verdict if args.sequential else None
     rows, accepted = run(opponents, args, decide=decide)
-    if args.gauntlet and any(len(rows[o.name]) < 2 * args.pairs for o in opponents):
-        print("[arena] the gauntlet ran out of time; no report written", file=sys.stderr, flush=True)
-        return 1
     results = []
     for opponent in opponents:
         cell = {"opponent": opponent.name, "opponent_weights": opponent.weights and str(opponent.weights),
@@ -526,16 +522,21 @@ def main(argv=None):
         "seconds": perf_counter() - start,
         "results": results,
     }
+    complete = True
     if args.gauntlet:
+        # Long games are the ones missing, so a partial mean is for reading only.
+        complete = report["complete"] = all(len(rows[o.name]) == 2 * args.pairs for o in opponents)
         report["fingerprint"] = _fingerprint(opponents, args)
-        report["mean_score"] = sum(sum(s) / len(s) for s in (pair_scores(rows[o.name]) for o in opponents)
-                                   if s) / len(opponents)
+        means = [sum(s) / len(s) for s in (pair_scores(rows[o.name]) for o in opponents) if s]
+        report["mean_score"] = sum(means) / len(means) if means else None
     args.out.write_text(json.dumps(report, allow_nan=False) + "\n", encoding="utf-8")
     for cell in results:
         rate = "no valid games" if cell["win_rate"] is None else f"{cell['win_rate']:.1%}"
         print(f"[arena] {cell['opponent']}: {cell['wins']}/{cell['valid_games']} {rate}", flush=True)
     print(f"[arena] {report['seconds']:.0f}s", flush=True)
-    return 0 if all(cell["valid_games"] for cell in results) else 1
+    if not complete:
+        print("[arena] the gauntlet ran out of time; the report is partial", flush=True)
+    return 0 if complete and all(cell["valid_games"] for cell in results) else 1
 
 
 if __name__ == "__main__":
