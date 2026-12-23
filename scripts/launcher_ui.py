@@ -118,6 +118,18 @@ def gpu_snapshot():
         return None
 
 
+def mumu_clients():
+    """Pids of programs that currently hold MuMu's capture and touch library."""
+    if os.name != "nt":
+        return []
+    try:
+        result = subprocess.run(["tasklist", "/M", "external_renderer_ipc.dll", "/FO", "CSV", "/NH"],
+                                capture_output=True, text=True, errors="replace", timeout=5, creationflags=NO_WINDOW)
+    except (OSError, subprocess.SubprocessError):
+        return []
+    return [int(pid) for pid in re.findall(r'^"[^"]*","(\d+)"', result.stdout, re.MULTILINE)]
+
+
 def read_increment(path, offset, limit=65536):
     try:
         with open_shared(path) as file:
@@ -301,7 +313,7 @@ class Launcher:
             detector = next((p for p in (start.DETECTOR_REL, Path("models/detector.engine"), Path("models/detector.pt"))
                              if (self.root / p).is_file()), Path("models/detector.pt"))
             policy = start.policy_weights_arg(self.play_config(config, training["best_round"]))
-            with_name = re.compile(r"(?:mumuplayer|mumuvmmheadless|mumuheadless|nemuplayer)\.exe\b", re.I)
+            with_name = re.compile(r"(?:mumuplayer|mumunxdevice|mumuvmmheadless|mumuheadless|nemuplayer)\.exe\b", re.I)
             work = {k: self.job_view(j) for k, j in self.jobs.items()}
             if own:
                 work["train"] = self.job_view(own)
@@ -354,7 +366,8 @@ class Launcher:
         if self.read_only:
             raise Failure(403, "唯讀預覽：不能啟動工作或修改設定。")
         fields = {
-            "play": {"mode", "confirm_training"}, "train": {"hours"}, "real-train": set(),
+            "play": {"mode", "confirm_training", "check"}, "train": {"hours"},
+            "real-train": {"confirm_training", "check"},
             "stop": {"job"}, "deck": {"deck"}, "settings": {"temperature", "policy_weights"},
             "spectate": {"speed", "next"}, "owned": {"card", "owned"}, "check-cards": set(),
         }
@@ -364,6 +377,23 @@ class Launcher:
             raise Failure(400, "有不認得的設定，請重新整理後再試。")
         with self.lock:
             return self._action(name, body)
+
+    def conflicts(self):
+        """Why starting something on MuMu now would disturb other work on this computer."""
+        found = []
+        scripts = {pid: re.search(r"([\w-]+\.py)\b", cmd.partition(" -- ")[2] or cmd) for pid, cmd in self.processes or []}
+        users = [scripts[pid][1] if scripts.get(pid) else f"程序 {pid}" for pid in mumu_clients()]
+        hold = self.store / "mumu-hold.txt"  # 其他工作可以把用途寫在這裡，30 分鐘內有效
+        try:
+            if time.time() - hold.stat().st_mtime < 1800:
+                users.append(hold.read_text(encoding="utf-8-sig", errors="replace").strip()[:80] or "其他工作")
+        except OSError:
+            pass
+        if users:
+            found.append(f"MuMu 正在使用中：{'、'.join(users)}。現在開始會互相干擾。")
+        if self.trainer() or self.active("train"):
+            found.append("模擬訓練正在用顯示卡，現在開始兩邊都會變慢。")
+        return found
 
     def _action(self, name, body):
         if name == "deck":
@@ -431,14 +461,19 @@ class Launcher:
         play = self.active("live", "dry-run") or any(RUN_LIVE.search(line) for _, line in self.processes or [])
         if real:
             raise Failure(409, "真實環境訓練正在進行，請先停止再試。")
+        check, confirmed = body.get("check", False), body.get("confirm_training", False)
+        if type(check) is not bool or type(confirmed) is not bool:
+            raise ValueError("確認欄位不正確。")
         if name == "play":
-            mode, confirmed = body["mode"], body.get("confirm_training", False)
-            if mode not in ("live", "dry-run") or type(confirmed) is not bool:
+            mode = body["mode"]
+            if mode not in ("live", "dry-run"):
                 raise ValueError("請選擇開戰或只看不點。")
             if play:
                 raise Failure(409, "已有一個對戰工作，請先停止再試。")
-            if sim and mode == "live" and not confirmed:
-                raise Failure(409, "實戰會和訓練搶顯示卡，兩邊都會變慢。", code="confirm_training")
+            if check:
+                return {"warnings": self.conflicts()}
+            if not confirmed and (warnings := self.conflicts()):
+                raise Failure(409, "".join(warnings), code="confirm_training")
             training = start.training_status(root=self.root, read_text=self.cached_text)
             config = self.play_config(self.config(), training["best_round"])
             return {"job": self.launch(mode, start.build_run_live_command(config, mode, root=self.root))}
@@ -451,6 +486,10 @@ class Launcher:
             return {"job": self.launch(name, start.build_train_command(hours, out=self.base))}
         if sim or play or any(SIM_TRAIN.search(line) for _, line in self.processes or []):
             raise Failure(409, "請先停止模擬訓練或對戰，再開始真實環境訓練。")
+        if check:
+            return {"warnings": self.conflicts()}
+        if not confirmed and (warnings := self.conflicts()):
+            raise Failure(409, "".join(warnings), code="confirm_training")
         job_id = self.new_id(name)
         out = Path("runs/real_training") / job_id
         cmd = start.python_command() + [

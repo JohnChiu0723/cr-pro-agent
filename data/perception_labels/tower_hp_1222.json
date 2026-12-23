@@ -1,0 +1,380 @@
+[
+{
+"match": 16,
+"frame": 2088,
+"tower": "ally_left",
+"hp": 290,
+"max_hp": 1512
+},
+{
+"match": 16,
+"frame": 1124,
+"tower": "ally_left",
+"hp": 537,
+"max_hp": 1512
+},
+{
+"match": 16,
+"frame": 1059,
+"tower": "ally_left",
+"hp": 737,
+"max_hp": 1512
+},
+{
+"match": 16,
+"frame": 988,
+"tower": "ally_left",
+"hp": 1222,
+"max_hp": 1512
+},
+{
+"match": 18,
+"frame": 605,
+"tower": "ally_left",
+"hp": 391,
+"max_hp": 1512
+},
+{
+"match": 18,
+"frame": 551,
+"tower": "ally_left",
+"hp": 809,
+"max_hp": 1512
+},
+{
+"match": 20,
+"frame": 521,
+"tower": "ally_left",
+"hp": 205,
+"max_hp": 1512
+},
+{
+"match": 21,
+"frame": 629,
+"tower": "ally_left",
+"hp": 675,
+"max_hp": 1512
+},
+{
+"match": 21,
+"frame": 535,
+"tower": "ally_left",
+"hp": 1193,
+"max_hp": 1512
+},
+{
+"match": 14,
+"frame": 1,
+"tower": "ally_right",
+"hp": 1512,
+"max_hp": 1512
+},
+{
+"match": 16,
+"frame": 3956,
+"tower": "ally_right",
+"hp": 775,
+"max_hp": 1512
+},
+{
+"match": 18,
+"frame": 2357,
+"tower": "ally_right",
+"hp": 608,
+"max_hp": 1512
+},
+{
+"match": 18,
+"frame": 2355,
+"tower": "ally_right",
+"hp": 821,
+"max_hp": 1512
+},
+{
+"match": 18,
+"frame": 1815,
+"tower": "ally_right",
+"hp": 935,
+"max_hp": 1512
+},
+{
+"match": 18,
+"frame": 1055,
+"tower": "ally_right",
+"hp": 1359,
+"max_hp": 1512
+},
+{
+"match": 18,
+"frame": 1,
+"tower": "ally_right",
+"hp": 1512,
+"max_hp": 1512
+},
+{
+"match": 20,
+"frame": 1,
+"tower": "ally_right",
+"hp": 1512,
+"max_hp": 1512
+},
+{
+"match": 21,
+"frame": 1,
+"tower": "ally_right",
+"hp": 1512,
+"max_hp": 1512
+},
+{
+"match": 12,
+"frame": 3122,
+"tower": "ally_king",
+"hp": 33,
+"max_hp": 2568
+},
+{
+"match": 12,
+"frame": 2586,
+"tower": "ally_king",
+"hp": 1645,
+"max_hp": 2568
+},
+{
+"match": 12,
+"frame": 2535,
+"tower": "ally_king",
+"hp": 1897,
+"max_hp": 2568
+},
+{
+"match": 12,
+"frame": 2434,
+"tower": "ally_king",
+"hp": 2438,
+"max_hp": 2568
+},
+{
+"match": 14,
+"frame": 3941,
+"tower": "ally_king",
+"hp": 1131,
+"max_hp": 2568
+},
+{
+"match": 14,
+"frame": 3736,
+"tower": "ally_king",
+"hp": 1412,
+"max_hp": 2568
+},
+{
+"match": 14,
+"frame": 3671,
+"tower": "ally_king",
+"hp": 1583,
+"max_hp": 2568
+},
+{
+"match": 16,
+"frame": 2153,
+"tower": "ally_king",
+"hp": 2568,
+"max_hp": 2568
+},
+{
+"match": 20,
+"frame": 1260,
+"tower": "ally_king",
+"hp": 2430,
+"max_hp": 2568
+},
+{
+"match": 14,
+"frame": 1954,
+"tower": "enemy_left",
+"hp": 31,
+"max_hp": 1512
+},
+{
+"match": 14,
+"frame": 1,
+"tower": "enemy_left",
+"hp": 1512,
+"max_hp": 1512
+},
+{
+"match": 18,
+"frame": 2357,
+"tower": "enemy_left",
+"hp": 1512,
+"max_hp": 1512
+},
+{
+"match": 18,
+"frame": 1,
+"tower": "enemy_left",
+"hp": 1512,
+"max_hp": 1512
+},
+{
+"match": 20,
+"frame": 1836,
+"tower": "enemy_left",
+"hp": 189,
+"max_hp": 1512
+},
+{
+"match": 20,
+"frame": 1782,
+"tower": "enemy_left",
+"hp": 687,
+"max_hp": 1512
+},
+{
+"match": 20,
+"frame": 1755,
+"tower": "enemy_left",
+"hp": 1190,
+"max_hp": 1512
+},
+{
+"match": 20,
+"frame": 1,
+"tower": "enemy_left",
+"hp": 1512,
+"max_hp": 1512
+},
+{
+"match": 21,
+"frame": 1,
+"tower": "enemy_left",
+"hp": 1512,
+"max_hp": 1512
+},
+{
+"match": 12,
+"frame": 1,
+"tower": "enemy_right",
+"hp": 1512,
+"max_hp": 1512
+},
+{
+"match": 14,
+"frame": 1,
+"tower": "enemy_right",
+"hp": 1512,
+"max_hp": 1512
+},
+{
+"match": 18,
+"frame": 2406,
+"tower": "enemy_right",
+"hp": 1512,
+"max_hp": 1512
+},
+{
+"match": 18,
+"frame": 1,
+"tower": "enemy_right",
+"hp": 1512,
+"max_hp": 1512
+},
+{
+"match": 20,
+"frame": 2662,
+"tower": "enemy_right",
+"hp": 342,
+"max_hp": 1512
+},
+{
+"match": 20,
+"frame": 2652,
+"tower": "enemy_right",
+"hp": 386,
+"max_hp": 1512
+},
+{
+"match": 20,
+"frame": 2619,
+"tower": "enemy_right",
+"hp": 637,
+"max_hp": 1512
+},
+{
+"match": 20,
+"frame": 1,
+"tower": "enemy_right",
+"hp": 1512,
+"max_hp": 1512
+},
+{
+"match": 21,
+"frame": 1,
+"tower": "enemy_right",
+"hp": 1512,
+"max_hp": 1512
+},
+{
+"match": 14,
+"frame": 1978,
+"tower": "enemy_king",
+"hp": 2568,
+"max_hp": 2568
+},
+{
+"match": 16,
+"frame": 3392,
+"tower": "enemy_king",
+"hp": 2568,
+"max_hp": 2568
+},
+{
+"match": 20,
+"frame": 2816,
+"tower": "enemy_king",
+"hp": 93,
+"max_hp": 2568
+},
+{
+"match": 20,
+"frame": 2771,
+"tower": "enemy_king",
+"hp": 1052,
+"max_hp": 2568
+},
+{
+"match": 20,
+"frame": 2766,
+"tower": "enemy_king",
+"hp": 1224,
+"max_hp": 2568
+},
+{
+"match": 20,
+"frame": 2734,
+"tower": "enemy_king",
+"hp": 1924,
+"max_hp": 2568
+},
+{
+"match": 20,
+"frame": 2668,
+"tower": "enemy_king",
+"hp": 2138,
+"max_hp": 2568
+},
+{
+"match": 20,
+"frame": 2016,
+"tower": "enemy_king",
+"hp": 2482,
+"max_hp": 2568
+},
+{
+"match": 20,
+"frame": 1889,
+"tower": "enemy_king",
+"hp": 2568,
+"max_hp": 2568
+}
+]
