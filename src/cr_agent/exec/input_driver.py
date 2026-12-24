@@ -9,6 +9,7 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 from contextlib import suppress
 from ctypes import wintypes
@@ -888,15 +889,69 @@ class EmergencyStop:
         return True
 
 
-def _stop_signal() -> str | None:
-    if sys.platform != "win32":
-        return None
-    user32 = ctypes.windll.user32
-    if user32.GetAsyncKeyState(0x7B) & 0x8000:
-        return "F12"
+CORNER = (0, 0)
+CORNER_POLL_S = 0.005
+# 真的把滑鼠移到角落，路上會經過別的位置；遠端桌面連線時是一下子跳過去。
+PATH_WINDOW_S = 1.0
+MIN_PATH_POINTS = 2
+
+
+class CornerWatch:
+    """游標是不是被移到左上角。直接跳到角落的不算，會印出來。"""
+
+    def __init__(self, log=lambda text: print(text, flush=True)) -> None:
+        self._log = log
+        self._path: list[tuple[float, tuple[int, int]]] = []
+        self._last: tuple[int, int] | None = None
+        self.held = False
+
+    def feed(self, point: tuple[int, int], now: float) -> None:
+        if point == self._last:
+            return
+        previous, self._last = self._last, point
+        if point != CORNER:
+            self.held = False
+            if previous is not None:
+                self._path = [item for item in self._path if now - item[0] <= PATH_WINDOW_S]
+                self._path.append((now, point))
+            return
+        moved = {item[1] for item in self._path if now - item[0] <= PATH_WINDOW_S}
+        self.held = len(moved) >= MIN_PATH_POINTS
+        stamp = time.strftime("%H:%M:%S")
+        verdict = "算緊急停止" if self.held else "是直接跳過去的，不算緊急停止"
+        self._log(f"{stamp} 游標從 {previous} 到主螢幕左上角，前 1 秒經過 {len(moved)} 個位置，{verdict}")
+
+
+_corner_watch = CornerWatch()
+_corner_thread: threading.Thread | None = None
+
+
+def _cursor() -> tuple[int, int] | None:
     point = wintypes.POINT()
     # 桌面鎖定或切換時會失敗，座標留在 (0, 0)，不能當成使用者移到角落。
-    if user32.GetCursorPos(ctypes.byref(point)) and point.x == 0 and point.y == 0:
+    if ctypes.windll.user32.GetCursorPos(ctypes.byref(point)):
+        return point.x, point.y
+    return None
+
+
+def _watch_corner() -> None:
+    while True:
+        point = _cursor()
+        if point is not None:
+            _corner_watch.feed(point, time.monotonic())
+        time.sleep(CORNER_POLL_S)
+
+
+def _stop_signal() -> str | None:
+    global _corner_thread
+    if sys.platform != "win32":
+        return None
+    if _corner_thread is None:
+        _corner_thread = threading.Thread(target=_watch_corner, name="corner-watch", daemon=True)
+        _corner_thread.start()
+    if ctypes.windll.user32.GetAsyncKeyState(0x7B) & 0x8000:
+        return "F12"
+    if _corner_watch.held and _cursor() == CORNER:
         return "游標停在主螢幕左上角"
     return None
 
@@ -905,7 +960,7 @@ _emergency_stop = EmergencyStop(_stop_signal)
 
 
 def emergency_stop_requested() -> bool:
-    """使用者按住 F12，或把游標停在主螢幕左上角 (0, 0) 約 1 秒。"""
+    """使用者按住 F12，或把滑鼠移到主螢幕左上角 (0, 0) 停約 1 秒。"""
     return _emergency_stop()
 
 

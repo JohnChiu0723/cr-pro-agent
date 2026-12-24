@@ -137,3 +137,25 @@ def test_hut_behind_the_clock_is_named_even_when_only_its_goblins_are_detected()
         return clock_at(t, 1.0, x, y, building), [unit("spear_goblins", 7, x + 40, y)] if t >= 1.2 else []
 
     assert play(scene) == ["goblin_hut"]
+
+
+def test_skeletons_from_a_tombstone_do_not_name_the_bomber_played_beside_it():
+    def scene(t):
+        units = [unit("tombstone", 1, 340, 505)]
+        if t >= 1.0:
+            units += [unit("skeletons", 10 + i, 300 + 8 * i, 505) for i in range(4)]
+        if t >= 1.2:
+            units.append(unit("bomber", 20, 300, 505))
+        return clock_at(t, 1.0) if t >= 1.0 else [], units
+
+    assert play(scene) == ["bomber"]
+
+
+def test_skeletons_played_alone_still_count_after_a_tombstone():
+    def scene(t):
+        units = [unit("tombstone", 1, 340, 505)]
+        if t >= 1.0:
+            units += [unit("skeletons", 10 + i, 300 + 8 * i, 505) for i in range(3)]
+        return clock_at(t, 1.0) if t >= 1.0 else [], units
+
+    assert play(scene) == ["skeletons"]
