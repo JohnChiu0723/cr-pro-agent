@@ -292,7 +292,7 @@ class SideTests(unittest.TestCase):
         # 沒有落兵時鐘的單位不算出牌；看到時鐘才算一次。
         self.assertEqual(engine.belief.cycle_state().play_log, ())
         x, y, w, h = state.units[0].bbox
-        clock = ((x + w / 2) * 720, (y + h) * 1280)
+        clock = ((x + w / 2) * 720, (y + h) * 1280, None)
         with patch("cr_agent.loop.engine.find_enemy_clocks", return_value=[clock]):
             for index in range(8):
                 script.queue.append(_giant_detection("enemy", 4.2, 22.0))

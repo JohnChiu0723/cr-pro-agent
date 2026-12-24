@@ -3,6 +3,8 @@
 每次出兵或蓋建築都有，約停 1.5 秒；小屋、墓碑、女巫生出來的兵和法術沒有。
 所以它能分辨「真的出了一張牌」和「場上多看到一隻兵」。我方的是藍色，不收。
 圖示大小固定，用金色外圈比對，再看裡面是不是紅色。
+
+偵測模型常認不出對手的小屋、牢籠和墓碑，只看到旁邊生出來的兵，所以另外比對時鐘後面的建築。
 """
 
 from __future__ import annotations
@@ -21,6 +23,12 @@ MAX_RMS_COARSE, MAX_RMS = 37.0, 37.0
 # 鐘面只有紅、白灰和指針三種顏色。剛出現時幾乎全白，還分不出敵我，等看到紅色再算。
 MIN_RED, MIN_FACE = 0.03, 0.6
 SAME_CLOCK_PX = 24
+BUILDINGS = TEMPLATE.parent / "enemy_buildings"
+# 各樣板左上角相對圓心的位置（像素），和比對時允許的上下、左右位移。落地時會彈一下。
+BUILDING_OFFSET = {"goblin_hut": (-44, -76), "goblin_cage": (-42, -66), "tombstone": (-34, -66)}
+SLACK_UP, SLACK_DOWN, SLACK_X = 24, 8, 5
+# 十場錄影裡，不是建築的最高 0.41。
+MIN_BUILDING = 0.5
 
 
 @lru_cache(maxsize=1)
@@ -39,8 +47,38 @@ def _template():
     return full.astype(np.float32), ring, half.astype(np.float32), half_ring, radius <= FACE
 
 
-def find_enemy_clocks(rgb) -> list[tuple[float, float]]:
-    """回傳每個紅色時鐘的圓心像素座標。"""
+@lru_cache(maxsize=1)
+def _buildings():
+    import cv2
+
+    found = {name: cv2.imread(str(BUILDINGS / f"{name}.png"), cv2.IMREAD_COLOR) for name in BUILDING_OFFSET}
+    missing = [name for name, image in found.items() if image is None]
+    if missing:
+        raise FileNotFoundError(f"找不到建築樣板：{missing}（{BUILDINGS}）")
+    return found
+
+
+def building_behind(rgb, x: float, y: float) -> str | None:
+    """時鐘後面是哪一種建築；不是認得的建築就回傳 None。"""
+    import cv2
+    import numpy as np
+
+    best = (MIN_BUILDING, None)
+    for name, template in _buildings().items():
+        dx, dy = BUILDING_OFFSET[name]
+        height, width = template.shape[:2]
+        left, top = int(x) + dx - SLACK_X, int(y) + dy - SLACK_UP
+        right, bottom = left + width + 2 * SLACK_X, top + height + SLACK_UP + SLACK_DOWN
+        patch = np.ascontiguousarray(rgb[max(0, top):bottom, max(0, left):right, 2::-1])
+        if patch.shape[0] < height or patch.shape[1] < width:
+            continue
+        score = float(cv2.matchTemplate(patch, template, cv2.TM_CCOEFF_NORMED).max())
+        best = max(best, (score, name), key=lambda item: item[0])
+    return best[1]
+
+
+def find_enemy_clocks(rgb) -> list[tuple[float, float, str | None]]:
+    """回傳每個紅色時鐘的圓心像素座標，和它後面的建築（沒有就是 None）。"""
     import cv2
     import numpy as np
 
@@ -55,7 +93,7 @@ def find_enemy_clocks(rgb) -> list[tuple[float, float]]:
     mask = cv2.merge([half_ring] * 3)
     cost = cv2.matchTemplate(small, half, cv2.TM_SQDIFF, mask=mask)
     limit = MAX_RMS_COARSE**2 * float(mask.sum())
-    found: list[tuple[float, float]] = []
+    found: list[tuple[float, float, str | None]] = []
     height, width = full.shape[:2]
     weight = ring[:, :, None]
     for _ in range(12):
@@ -81,6 +119,6 @@ def find_enemy_clocks(rgb) -> list[tuple[float, float]]:
         if is_red.mean() < MIN_RED or (is_red | is_white).mean() < MIN_FACE:
             continue
         x, y = x0 + best[1] + CENTRE[0], y0 + best[2] + CENTRE[1]
-        if all(abs(x - fx) > SAME_CLOCK_PX or abs(y - fy) > SAME_CLOCK_PX for fx, fy in found):
-            found.append((float(x), float(y)))
+        if all(abs(x - fx) > SAME_CLOCK_PX or abs(y - fy) > SAME_CLOCK_PX for fx, fy, _ in found):
+            found.append((float(x), float(y), building_behind(rgb, x, y)))
     return found

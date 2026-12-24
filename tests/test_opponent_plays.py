@@ -26,15 +26,16 @@ def play(scene, seconds=6.0):
     return found
 
 
-def clock_at(t, start, x=300.0, y=505.0):
-    return [(x, y)] if start <= t < start + 1.4 else []
+def clock_at(t, start, x=300.0, y=505.0, building=None):
+    return [(x, y, building)] if start <= t < start + 1.4 else []
 
 
 def test_red_clock_is_found_where_it_is_and_the_blue_one_is_not():
     image = np.full((1280, 720, 3), (222, 170, 95), dtype=np.uint8)
     patch = cv2.cvtColor(cv2.imread(str(FIXTURES / "enemy_clock.png")), cv2.COLOR_BGR2RGB)
     image[600:720, 300:420] = patch
-    ((x, y),) = find_enemy_clocks(image)
+    ((x, y, building),) = find_enemy_clocks(image)
+    assert building is None
     assert abs(x - 360) <= 2 and abs(y - 660) <= 2
     red = (image[:, :, 0].astype(int) - image[:, :, 1] > 110) & (image[:, :, 0] > 170)
     image[red] = (110, 200, 255)
@@ -124,3 +125,15 @@ def test_only_spells_flying_down_from_the_opponent_count():
     assert fly("arrows", [25, 22, 18, 12, 9]) == ["arrows"]
     assert fly("arrows", [9, 14, 20, 24]) == []
     assert fly("rocket", [13, 13, 12.5, 13], side="enemy") == []  # 塔倒時飛出的皇冠
+
+
+def test_hut_behind_the_clock_is_named_even_when_only_its_goblins_are_detected():
+    image = np.full((1280, 720, 3), (222, 170, 95), dtype=np.uint8)
+    image[500:640, 300:440] = cv2.cvtColor(cv2.imread(str(FIXTURES / "enemy_goblin_hut.png")), cv2.COLOR_BGR2RGB)
+    ((x, y, building),) = find_enemy_clocks(image)
+    assert building == "goblin_hut"
+
+    def scene(t):
+        return clock_at(t, 1.0, x, y, building), [unit("spear_goblins", 7, x + 40, y)] if t >= 1.2 else []
+
+    assert play(scene) == ["goblin_hut"]
