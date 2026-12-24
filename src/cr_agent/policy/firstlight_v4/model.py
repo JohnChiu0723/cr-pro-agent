@@ -630,6 +630,12 @@ class UniversalCardPolicyV4(nn.Module):
             attended = attended * 0.0
         return self.decoder_norm(base + attended)
 
+    def gate_logits(self, batch: UniversalSemanticBatchV4, context: PolicyContextV4) -> Tensor:
+        logits = self.gate_head(context.policy_context)
+        if self.play_adapter is None:
+            return logits
+        return self.play_adapter.advise_gate(batch, context.encoded, logits)
+
     def candidate_logits(self, decoder_context: Tensor, candidate_memory: Tensor) -> Tensor:
         # Pointer logits are computed in fp32 even under autocast.
         with torch.autocast(device_type=decoder_context.device.type, enabled=False):
@@ -643,11 +649,12 @@ class UniversalCardPolicyV4(nn.Module):
         if self.play_adapter is None:
             return _distribution(logits, mask=mask, temperature=temperature, validate=validate)
         base = _distribution(logits, mask=mask, temperature=1., validate=validate)
-        delta = self.play_adapter.card(dec, memory)
-        return self._adapt_play_distribution(base, delta, mask, temperature, validate)
+        logp = self.play_adapter.redistribute(base.logits, self.play_adapter.card(dec, memory))
+        logp = self.play_adapter.advise_card(logp, memory)
+        return self._corrected_distribution(base, logp, mask, temperature, validate)
 
-    def _adapt_play_distribution(self, base, delta, mask, temperature, validate, *, rows=None):
-        logp = self.play_adapter.redistribute(base.logits, delta, rows=rows)
+    @staticmethod
+    def _corrected_distribution(base, logp, mask, temperature, validate):
         if temperature != 1.:
             return _distribution(logp, mask=mask, temperature=temperature, validate=validate)
         # The corrected log probabilities are already normalized. A second
@@ -686,7 +693,9 @@ class UniversalCardPolicyV4(nn.Module):
             if self.constant_spatial_memory is not None:
                 spatial = self.constant_spatial_memory.unsqueeze(0).expand(dec.shape[0], -1, -1, -1)
             delta = self.play_adapter.location(dec, candidate, spatial).flatten(1)
-            base = self._adapt_play_distribution(base, delta, mask, temperature, validate, rows=grid)
+            logp = self.play_adapter.redistribute(base.logits, delta, rows=grid)
+            logp = self.play_adapter.advise_tile(logp, spatial, grid)
+            base = self._corrected_distribution(base, logp, mask, temperature, validate)
         return base, keys
 
     def _target_feature(self, keys: Tensor, target_cell: Tensor, grid: Tensor) -> Tensor:
@@ -765,7 +774,7 @@ class UniversalCardPolicyV4(nn.Module):
             allowed_delay_bins=self._inference_delay_offset_mask if forced_actions is None else None,
         )
         initial_legal = shadow.candidate_mask()
-        gate_logits = self.gate_head(context.policy_context)
+        gate_logits = self.gate_logits(batch, context)
         gate_mask = torch.stack(
             (torch.ones(batch_size, dtype=torch.bool, device=device), initial_legal.any(dim=-1)), dim=-1
         )
@@ -1151,7 +1160,7 @@ class UniversalCardPolicyV4(nn.Module):
             (torch.ones(batch_size, dtype=torch.bool, device=device), initial_legal.any(dim=-1)), dim=-1
         )
         gate_distribution = _distribution(
-            self.gate_head(context.policy_context), mask=gate_mask, temperature=gate_temperature, validate=validate
+            self.gate_logits(batch, context), mask=gate_mask, temperature=gate_temperature, validate=validate
         )
         if validate and torch.any(~gate_mask.gather(1, actions.gate[:, None])[:, 0]):
             raise ValueError("stored gate choice is illegal")

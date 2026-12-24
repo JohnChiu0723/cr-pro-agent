@@ -66,7 +66,8 @@ class NameMap:
             seen.add(key)
             key = self.aliases[key]
         resolved = resolve_card_name(key)
-        if key in self.cards:
+        # What comes out of a goblin cage is no card. Live play reports it by this name too.
+        if key in self.cards or key == "goblin_brawler":
             return key
         return resolved if resolved in self.cards else None
 

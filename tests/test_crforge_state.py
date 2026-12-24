@@ -399,3 +399,8 @@ def _exercise_card_pool_engine():
         for name in DEFAULT_POOL.names:
             row = cache.resolve(name)
             assert isinstance(row, str) and row
+
+
+def test_what_leaves_a_goblin_cage_is_seen_under_its_live_name():
+    names = NameMap({"vocabulary": {"names": ("GoblinBrawler", "Giant")}})
+    assert names.resolve(0) == "goblin_brawler" and names.resolve(1) == "giant"

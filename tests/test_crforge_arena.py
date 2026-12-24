@@ -79,6 +79,9 @@ def test_account_battles_differ_only_in_who_plays():
     live = [game for game in arena.account_schedule(new, old, models, 200, 7, live_decks=1.) if game.live]
     assert len(live) == 200 and all(game.group.endswith("live") and not game.other for game in live)
     assert {game.style for game in live} == {"self", "push_left", "push_right"}
+    third = arena.account_schedule(new, old, models, 16, 7, also=[Path("more.pt")])
+    assert [game for game in third if game.leg < 2] == games
+    assert [replace(game, a=old, leg=1) for game in third[2::3]] == games[1::2]
 
 
 def test_gains_compare_the_two_versions_battle_by_battle():
@@ -87,6 +90,7 @@ def test_gains_compare_the_two_versions_battle_by_battle():
     assert arena.pair_gains(rows) == [1., 0.]
     found = arena.gains(rows)
     assert (found["all"]["pairs"], found["all"]["mean"], found["x"]["mean"], found["y"]["mean"]) == (2, .5, 1., 0.)
+    assert arena.gains([*rows, _row(1, 2, "loss", group="x"), _row(2, 2, "win", group="y")]) == found  # A third version changes nothing.
     better = [1., 0., 0., 0., 0., 0., 0., -1., 1., 0.] * 50  # Ten points more than the rival.
     assert arena.verdict(better, arena.SAME_BATTLES) is True
     assert arena.verdict([1., 0., -1., 0.] * 400, arena.SAME_BATTLES) is False
@@ -203,7 +207,7 @@ def test_a_gauntlet_cut_short_keeps_its_games_but_fails(monkeypatch, tmp_path):
     weights.write_bytes(b"x")
     rows = {"one": [_row(1, 0, "win"), _row(1, 1, "loss")], "two": [_row(1, 0, "win")]}
     monkeypatch.setattr(arena, "gauntlet", lambda base: tuple(arena.Opponent(name, None) for name in rows))
-    monkeypatch.setattr(arena, "run", lambda schedules, args, decide: (rows, None))
+    monkeypatch.setattr(arena, "run", lambda schedules, args, decide, legs: (rows, None))
     monkeypatch.setattr(arena, "_fingerprint", lambda opponents, args: "same")
     monkeypatch.setattr(arena.duel, "engine_unavailable_reason", lambda: None)
     command = ["--gauntlet", str(weights), "--weights", str(weights), "--out", str(out), "--pairs", "1"]
@@ -220,7 +224,7 @@ def test_fingerprint_covers_the_conditions(tmp_path):
     if not (arena.duel.TABLES / "build.properties").is_file():
         pytest.skip("local crforge tables are missing")
     opponents = (arena.Opponent("bot", None, "scripted"),)
-    marks = {arena._fingerprint(opponents, SimpleNamespace(pairs=2, seed=0, conditions=conditions))
+    marks = {arena._fingerprint(opponents, SimpleNamespace(pairs=2, seed=0, conditions=conditions, live_noise=False))
              for conditions in (Conditions(), Conditions(live_delay=True), Conditions(live_levels=1.))}
     assert len(marks) == 3
 

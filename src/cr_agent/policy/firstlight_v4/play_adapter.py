@@ -4,6 +4,8 @@ import torch
 from torch import nn
 from torch.nn import functional as F
 
+from .advice import Advice
+
 DEFAULT_PLAY_SUPPORT = .01
 
 
@@ -52,7 +54,7 @@ class _Member(nn.Module):
 
 class PlayAdapter(nn.Module):
     def __init__(self, dec_dim, candidate_dim=256, spatial_dim=128, height=32, width=18, members=3,
-                 support=DEFAULT_PLAY_SUPPORT):
+                 support=DEFAULT_PLAY_SUPPORT, advice=()):
         super().__init__()
         if min(dec_dim, candidate_dim, spatial_dim, height, width, members) < 1:
             raise ValueError("play adapter dimensions and member count must be positive")
@@ -60,6 +62,9 @@ class PlayAdapter(nn.Module):
             raise ValueError("play adapter support must be in (0, 1]")
         self.settings = dict(dec_dim=dec_dim, candidate_dim=candidate_dim, spatial_dim=spatial_dim,
                              height=height, width=width, members=members)
+        self.advice = nn.ModuleList()  # Later corrections see the result of the earlier ones.
+        for settings in advice:
+            self.add_advice(Advice(**settings))
         self.height = height
         self.width = width
         self.candidate_dim = candidate_dim
@@ -80,6 +85,25 @@ class PlayAdapter(nn.Module):
         state_dict.setdefault(prefix + "support", self.support.new_full((), DEFAULT_PLAY_SUPPORT))
         state_dict.setdefault(prefix + "support_power", self.support_power.new_ones(()))
         super()._load_from_state_dict(state_dict, prefix, *args, **kwargs)
+
+    def add_advice(self, advice):
+        self.advice.append(advice)
+        self.settings["advice"] = [dict(each.settings) for each in self.advice]
+
+    def advise_gate(self, batch, encoded, logits):
+        for advice in self.advice:
+            logits = advice.gate(batch, encoded, logits)
+        return logits
+
+    def advise_card(self, logp, memory):
+        for advice in self.advice:
+            logp = advice.card(logp, memory)
+        return logp
+
+    def advise_tile(self, logp, spatial, rows):
+        for advice in self.advice:
+            logp = advice.tile(logp, spatial, rows)
+        return logp
 
     def redistribute(self, logp, delta, *, rows=None):
         supported = support_logp(logp, self.support_power).exp() >= self.support

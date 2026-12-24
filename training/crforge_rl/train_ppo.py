@@ -35,9 +35,11 @@ from cr_agent.policy.firstlight_v4.tensors import (
     concatenate_tensor_records,
 )
 
+from .decks import ACCOUNT_DECK
 from .duel import ROOT, engine_unavailable_reason
 from .inference_server import PolicyServer
 from .live_conditions import Conditions
+from .pool import Recorder, round_record
 from .ppo_core import (
     CRITICS,
     Critic,
@@ -49,6 +51,7 @@ from .ppo_core import (
     policy_objective,
     reference_kl,
     replay_packed,
+    save_critic,
     save_training,
 )
 from .rollout import EVERLIGHT, actor_main, autocast, full_speed, process_rss, training_seed  # noqa: F401
@@ -120,6 +123,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--base", type=Path, default=DEFAULTS["base"])
     parser.add_argument("--anchor", type=Path,
                         help="policy the KL weight holds the learner to, if not --base (server mode only)")
+    parser.add_argument("--pool", type=Path, metavar="POLICY",
+                        help="do not train a policy: play this one, record every iteration in out/pool for "
+                             "advise.py and train only the critic (server mode, account deck and --resume only)")
     parser.add_argument("--explore", nargs=2, type=float, metavar=("CARD", "TILE"),
                         help="flatten the learner's choice of card and tile while training; "
                              "the saved policy is not flattened (server mode only)")
@@ -187,6 +193,7 @@ def _build_settings(args: argparse.Namespace) -> dict:
     settings = {
         "base": str(args.base.resolve()),
         "anchor": str(args.anchor.resolve()) if args.anchor else None,
+        "pool": str(args.pool.resolve()) if args.pool else None,
         "explore": args.explore,
         "opponent_styles": parse_mix(args.opponent_styles),
         "trainable": args.trainable,
@@ -317,8 +324,12 @@ def _policy_server(net, settings: dict, bundle, device: torch.device) -> PolicyS
         return model
 
     anchor = settings.get("anchor")
+    recorder = None
+    if settings["pool"]:
+        anchor, names = None, bundle["name_to_vocab"]
+        recorder = Recorder(settings["actors"] * settings["envs"], [int(names[card]) for card in ACCOUNT_DECK], device)
     return PolicyServer(net, fixed(settings["base"]), settings, device, autocast, load_snapshot,
-                        anchor=fixed(anchor) if anchor else None)
+                        anchor=fixed(anchor) if anchor else None, recorder=recorder)
 
 
 def _wait_ready(actors: list[_Actor], timeout: float) -> None:
@@ -828,7 +839,8 @@ def run(settings: dict) -> int:
             SERVER_VRAM_FRACTION if settings["actor_device"] == "server" else TRAINER_VRAM_FRACTION)
 
     bundle = load_catalog_bundle()
-    net = load_firstlight_model(settings["base"], bundle=bundle, device=device)
+    pool = settings["pool"]
+    net = load_firstlight_model(pool or settings["base"], bundle=bundle, device=device)
     critic = CRITICS[settings["critic"]]().to(device)
     policy_opt = _make_policy_optimizer(net, settings)
     critic_opt = torch.optim.Adam(critic.parameters(), lr=settings["critic_lr"], eps=ADAM_EPS)
@@ -837,7 +849,7 @@ def run(settings: dict) -> int:
     policy_step = 0
     kl_coef = settings["kl_initial"] if settings["kl_target"] > 0 else None
     if settings["resume"] and (out / "latest.pt").is_file():
-        payload = load_training(out / "latest.pt", net, critic, policy_opt, critic_opt,
+        payload = load_training(out / "latest.pt", None if pool else net, critic, None if pool else policy_opt, critic_opt,
                                 expected_base=settings["base"], expected_trainable=settings["trainable"])
         start_iteration = payload["iteration"] + 1
         policy_step = int(payload.get("policy_step", 0))
@@ -872,7 +884,7 @@ def run(settings: dict) -> int:
             stage = {}
             _prune_snapshots(out)
             snapshots = _snapshot_list(out)
-            record_policy = iteration >= settings["critic_warmup"]
+            record_policy = iteration >= settings["critic_warmup"] and not pool
             atomic_save(cpu_state(net), current_path)
             collect_start = time.monotonic()
             if server is not None:
@@ -908,6 +920,13 @@ def run(settings: dict) -> int:
              adv_clip_fraction, adv_norm_std, gate_prob, entropy_mean) = (
                 _compute_values_gae(streams, critic, device, settings))
             stage["gae"] = time.monotonic() - started
+            if pool:
+                started = time.monotonic()
+                (out / "pool").mkdir(exist_ok=True)
+                atomic_save(round_record(streams, server.recorder.take())
+                            | {"policy": pool, "deck": server.recorder.deck.tolist(), "iteration": iteration},
+                            out / "pool" / f"round-{iteration}.pt")
+                stage["pool"] = time.monotonic() - started
 
             started = time.monotonic()
             critic_loss = _train_critic(critic, critic_opt, critic_x, critic_y, settings, device)
@@ -933,13 +952,16 @@ def run(settings: dict) -> int:
                           file=sys.stderr, flush=True)
 
             started = time.monotonic()
-            save_training(out / "latest.pt", net, critic, policy_opt, critic_opt,
-                          iteration, settings, export=out / "policy.pt", policy_step=policy_step,
-                          kl_coef=kl_coef)
+            if pool:
+                save_critic(out / "latest.pt", critic, critic_opt, iteration)
+            else:
+                save_training(out / "latest.pt", net, critic, policy_opt, critic_opt,
+                              iteration, settings, export=out / "policy.pt", policy_step=policy_step,
+                              kl_coef=kl_coef)
             stage["save"] = time.monotonic() - started
 
             started = time.monotonic()
-            if settings["snapshot_every"] and (iteration + 1) % settings["snapshot_every"] == 0:
+            if not pool and settings["snapshot_every"] and (iteration + 1) % settings["snapshot_every"] == 0:
                 snap_path = out / f"snapshot-{iteration}.pt"
                 atomic_save({"model_state_dict": cpu_state(net)}, snap_path)
                 _prune_snapshots(out)
@@ -1021,9 +1043,10 @@ def run(settings: dict) -> int:
         interrupted = True
         print("[train] interrupted; saving checkpoint before exit", file=sys.stderr, flush=True)
         try:
-            save_training(out / "latest.pt", net, critic, policy_opt, critic_opt,
-                          iteration, settings, export=out / "policy.pt", policy_step=policy_step,
-                          kl_coef=kl_coef)
+            if not pool:
+                save_training(out / "latest.pt", net, critic, policy_opt, critic_opt,
+                              iteration, settings, export=out / "policy.pt", policy_step=policy_step,
+                              kl_coef=kl_coef)
         except Exception as exc:  # noqa: BLE001
             print(f"[train] checkpoint on interrupt failed: {exc}", file=sys.stderr, flush=True)
     finally:
@@ -1042,6 +1065,9 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"--base must be a local file: {args.base}")
     if args.anchor and (not args.anchor.is_file() or args.actor_device != "server"):
         parser.error("--anchor must be a local file and needs --actor-device server")
+    if args.pool and not (args.pool.is_file() and args.resume and args.account_deck and args.actor_device == "server"
+                          and args.out and (args.out / "latest.pt").is_file()):
+        parser.error("--pool needs a local file, --resume with a checkpoint, --account-deck and --actor-device server")
     if (args.explore or args.opponent_styles) and args.actor_device != "server":
         parser.error("--explore and --opponent-styles need --actor-device server")
     if {SCRIPTED, PAST} & parse_mix(args.opponent_styles).keys():
