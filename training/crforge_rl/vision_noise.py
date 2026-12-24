@@ -36,7 +36,9 @@ class NoiseConfig:
     unit_hp_missing_prob: float = 0.12
     enemy_elixir_drift_std_per_sqrt_second: float = 0.11
     enemy_elixir_max_bias: float = 1.8
-    enemy_elixir_min_bias: float | None = None  # None: as far below as above
+    # Live play charges an opponent's card only once it is recognized, up to this many seconds late, or never.
+    enemy_play_delay_s: float = 0.
+    enemy_play_lapse_prob: float = 0.
     hand_slot_missing_prob: float = 0.015
     tower_hp_std_ratio: float = 0.009
 
@@ -47,12 +49,14 @@ class NoiseConfig:
         A recognized unit drops out of 0.6% of frames, far less than the defaults assume, but
         about one played unit in eight was never recognized as itself near where it was put
         (minions 7 of 60, giant 6 of 48, knight 6 of 51, musketeer 0 of 45; archers and
-        mini P.E.K.K.A. were worse). The opponent's elixir, checked by hand in three matches,
-        was 0.9 to 1.7 off on average and mostly too high, because a missed play is never charged.
+        mini P.E.K.K.A. were worse). The opponent's elixir, checked by hand in three matches, was off
+        by 0.5, 0.8 and 1.4 on average, always too high: a play is charged 0 to 2 seconds late, and
+        now and then one is missed. These settings give 1.0, and 73% within 0.3 against 76% live.
         """
         return cls(unit_miss_prob=.004, burst_start_prob=.001, unit_label_error_prob=.002,
                    unit_lost_prob=.06, unit_mistaken_prob=.08, unit_hp_missing_prob=.02,
-                   enemy_elixir_drift_std_per_sqrt_second=.25, enemy_elixir_min_bias=-1., enemy_elixir_max_bias=3.)
+                   enemy_elixir_drift_std_per_sqrt_second=0, enemy_elixir_max_bias=0,
+                   enemy_play_delay_s=2., enemy_play_lapse_prob=.02)
 
     @classmethod
     def disabled(cls) -> NoiseConfig:
@@ -67,17 +71,16 @@ class NoiseConfig:
         probabilities = (
             self.unit_miss_prob, self.burst_start_prob, self.unit_label_error_prob,
             self.unit_hp_missing_prob, self.hand_slot_missing_prob, self.unit_lost_prob, self.unit_mistaken_prob,
+            self.enemy_play_lapse_prob,
         )
         scales = (
             self.position_std_tiles, self.enemy_elixir_drift_std_per_sqrt_second,
-            self.enemy_elixir_max_bias, self.tower_hp_std_ratio,
+            self.enemy_elixir_max_bias, self.tower_hp_std_ratio, self.enemy_play_delay_s,
         )
         if not all(0 <= value <= 1 for value in probabilities):
             raise ValueError("noise probabilities must be in [0, 1]")
         if not all(isfinite(value) and value >= 0 for value in scales):
             raise ValueError("noise scales must be finite and nonnegative")
-        if self.enemy_elixir_min_bias is not None and not -10 <= self.enemy_elixir_min_bias <= 0:
-            raise ValueError("the lowest elixir bias must be between -10 and 0")
         if (
             not isinstance(self.burst_min_frames, int) or not isinstance(self.burst_max_frames, int)
             or not 2 <= self.burst_min_frames <= self.burst_max_frames
@@ -106,6 +109,8 @@ class VisionNoise:
         self._fate: dict[tuple[str, int], str | None] = {}  # a lasting error: "" unseen, or the wrong name
         self._last_elapsed: float | None = None
         self._elixir_bias = 0.0
+        self._enemy_elixir: float | None = None
+        self._uncharged: list[tuple[float, float]] = []  # when an opponent's play is charged, and its cost
         self._confusions = {
             label: tuple(other for other in group if other != label)
             for group in config.confusion_groups for label in group
@@ -155,6 +160,24 @@ class VisionNoise:
             visible.append(replace(unit, x=x, y=y, name=name, hp_ratio=hp))
         return tuple(visible)
 
+    def _late_charges(self, elixir: float, elapsed: float) -> float:
+        """How much the opponent still seems to have from plays that were not charged (yet)."""
+        config, before = self.config, self._enemy_elixir
+        self._enemy_elixir = elixir
+        self._uncharged = [(due, cost) for due, cost in self._uncharged if due > elapsed]
+        if before is not None and before - elixir > .5:
+            lapse = self._rng.random() < config.enemy_play_lapse_prob
+            due = float("inf") if lapse else elapsed + self._rng.uniform(0, config.enemy_play_delay_s)
+            if due > elapsed:
+                self._uncharged.append((due, before - elixir))
+        # The estimate stops at ten elixir, so the true value catches up with it there.
+        room = 10 - elixir - sum(cost for due, cost in self._uncharged if due != float("inf"))
+        for i, (due, cost) in enumerate(self._uncharged):
+            if due == float("inf"):
+                self._uncharged[i] = (due, _clamp(cost, 0, max(0., room)))
+                room -= self._uncharged[i][1]
+        return sum(cost for _, cost in self._uncharged)
+
     def _tower(self, tower: TowerState) -> TowerState:
         std = self.config.tower_hp_std_ratio
         hp, ratio = tower.hp, tower.hp_ratio
@@ -178,16 +201,17 @@ class VisionNoise:
             if dt and config.enemy_elixir_drift_std_per_sqrt_second:
                 self._elixir_bias = _clamp(
                     self._elixir_bias + rng.gauss(0, config.enemy_elixir_drift_std_per_sqrt_second * sqrt(dt)),
-                    -config.enemy_elixir_max_bias if config.enemy_elixir_min_bias is None
-                    else config.enemy_elixir_min_bias, config.enemy_elixir_max_bias,
+                    -config.enemy_elixir_max_bias, config.enemy_elixir_max_bias,
                 )
         self._last_elapsed = elapsed
         interval = state.opponent_elixir
         # Saturating a completely unknown interval would invent information.
         if (interval.low, interval.high) != (0, 10):
+            error = self._elixir_bias
+            if config.enemy_play_delay_s or config.enemy_play_lapse_prob:
+                error += self._late_charges(interval.high, elapsed)
             interval = replace(
-                interval, low=_clamp(interval.low + self._elixir_bias, 0, 10),
-                high=_clamp(interval.high + self._elixir_bias, 0, 10),
+                interval, low=_clamp(interval.low + error, 0, 10), high=_clamp(interval.high + error, 0, 10),
             )
         hand = tuple(
             CardSlot(slot.index, None, 0, False)

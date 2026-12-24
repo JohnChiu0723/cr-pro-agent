@@ -300,3 +300,23 @@ def test_ppo_collection_with_the_account_deck(local_engine, tmp_path, monkeypatc
         potential = settings["hp_shaping"] * float(own.mean() - other.mean()) + settings["crown_shaping"] * crowns / 3
         assert sum(float(s["reward"].sum()) for s in segments) == pytest.approx(potential, abs=1e-4)
     assert played
+
+
+def test_an_opponents_play_is_charged_late_or_never():
+    from training.crforge_rl.vision_noise import NoiseConfig, VisionNoise
+
+    def errors(**settings):
+        noise = VisionNoise(1, replace(NoiseConfig.disabled(), **settings))
+        elixir, out = 8., []
+        for tick in range(200):
+            elapsed = tick / 4
+            elixir = min(10., elixir + .25 / 2.8) - (4 if tick == 20 else 0)
+            out.append(noise._late_charges(elixir, elapsed))
+        return out
+
+    late = errors(enemy_play_delay_s=2.)
+    assert max(late) == pytest.approx(4, abs=.1)
+    assert late[19] == 0 and not any(late[29:])
+    never = errors(enemy_play_lapse_prob=1.)
+    assert never[60] == pytest.approx(min(4, 10 - (8 + 20 * .25 / 2.8 - 4 + 40 * .25 / 2.8)), abs=.2)
+    assert never[-1] == 0  # both stand at ten elixir
