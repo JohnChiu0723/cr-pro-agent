@@ -30,10 +30,10 @@ from time import perf_counter
 import traceback
 
 from . import duel
-from .decks import ACCOUNT_DECK, ACCOUNT_KING, ACCOUNT_LEVELS, ACCOUNT_TOWER, low_arena_pool, sample_deck
+from .decks import ACCOUNT_DECK, ACCOUNT_KING, ACCOUNT_LEVELS, ACCOUNT_TOWER, LivePool, low_arena_pool, sample_deck
 from .evaluate import _random_deck_pairs, evaluation_schedule
-from .live_conditions import Conditions, LevelSampler, busy, give
-from .styles import SCRIPTED, SELF, STYLES
+from .live_conditions import GAPS, LIVE_GAPS, Conditions, LevelSampler, busy, give
+from .styles import PUSHES, SCRIPTED, SELF, STYLES
 
 ERROR_RATE = .05
 ENOUGH_PAIRS = 600  # Fewer than this when time runs out: not accepted.
@@ -102,6 +102,7 @@ class Game:
     b: Path | None
     style: str = SELF  # Of ``b``.
     group: str = ""
+    live: bool = False  # ``other`` is drawn from the cards of live opponents.
 
 
 def schedule(weights: Path, opponent: Opponent, pairs: int, seed: int) -> list[Game]:
@@ -122,11 +123,13 @@ def schedule(weights: Path, opponent: Opponent, pairs: int, seed: int) -> list[G
     return games
 
 
-def account_schedule(weights: Path, rival: Path, opponents, pairs: int, seed: int) -> list[Game]:
+def account_schedule(weights: Path, rival: Path, opponents, pairs: int, seed: int, live_decks: float = 0.) -> list[Game]:
     """Battles with the account's deck, each played by ``weights`` and then by ``rival``.
 
     In every block of 4 x len(opponents) battles, each opponent model plays both seats
-    with a deck and levels like the account's and with the usual wide range.
+    with a deck and levels like the account's and with the usual wide range. A share
+    ``live_decks`` of the first kind is like the live matches: the opponent carries the
+    cards seen there and in half of them opens with a push at one bridge.
     """
     games = []
     for index, spec in enumerate(evaluation_schedule(2 * pairs, seed)[::2]):
@@ -135,8 +138,10 @@ def account_schedule(weights: Path, rival: Path, opponents, pairs: int, seed: in
         seat, wide = turn // 2 % 2, turn % 2
         other = sample_deck(rng) if wide else ()
         opponent = opponents[which]
-        group = f"{opponent.parent.name}/{opponent.stem} {'wide' if wide else 'account'}"
-        games.extend(Game(index + 1, leg, seat, spec.seed, ACCOUNT_DECK, other, player, opponent, group=group)
+        live = not wide and rng.random() < live_decks
+        style = rng.choice((SELF, SELF, *PUSHES)) if live else SELF
+        group = f"{opponent.parent.name}/{opponent.stem} {'wide' if wide else 'live' if live else 'account'}"
+        games.extend(Game(index + 1, leg, seat, spec.seed, ACCOUNT_DECK, other, player, opponent, style, group, live)
                      for leg, player in enumerate((weights, rival)))
     return games
 
@@ -271,6 +276,7 @@ def _play(args, name, games, results, stop, stack):
     todo, mask_stats = iter(games), MaskStats()
     sampler = LevelSampler(duel.TABLES)
     low_pool = low_arena_pool(sampler.lowest, cache.resolve)
+    live_pool = LivePool(low_pool)
     decisions, began = 0, perf_counter()
 
     def begin(match, game):
@@ -280,9 +286,10 @@ def _play(args, name, games, results, stop, stack):
             other = game.other
             levels = args.conditions.levels(sampler, game.seed, *order(cache(game.deck), cache(other)))
         else:
-            other = low_pool.sample(random.Random(f"deck-{game.seed}"))
+            other = (live_pool if game.live else low_pool).sample(random.Random(f"deck-{game.seed}"))
             levels = order(*sampler.sample_account(random.Random(f"levels-{game.seed}"), ACCOUNT_LEVELS, cache(other),
-                                                   tower=ACCOUNT_TOWER, king=ACCOUNT_KING))
+                                                   tower=ACCOUNT_TOWER, king=ACCOUNT_KING,
+                                                   gaps=LIVE_GAPS if game.live else GAPS))
         match.reset("arena", None, game.seat, game.seed, game.deck, other, NO_NOISE,
                     levels=levels, reactions=args.conditions.reactions(game.seed))
         match.game = game
@@ -597,7 +604,8 @@ def main(argv=None):
 
     start = perf_counter()
     if args.account:
-        schedules = {"account": account_schedule(args.weights, needed[0], needed[1:], args.pairs, args.seed)}
+        schedules = {"account": account_schedule(args.weights, needed[0], needed[1:], args.pairs, args.seed,
+                                                 args.conditions.live_decks)}
         values, criterion = pair_gains, SAME_BATTLES
     else:
         schedules = {o.name: schedule(args.weights, o, args.pairs, args.seed) for o in opponents}

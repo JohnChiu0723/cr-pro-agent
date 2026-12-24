@@ -27,6 +27,7 @@ from .decks import (
     ACCOUNT_LEVELS,
     ACCOUNT_TOWER,
     DEFAULT_DECK_MIX,
+    LivePool,
     MIRROR_CHANCE,
     TRAIN_DECKS,
     USER_DECK,
@@ -36,7 +37,7 @@ from .decks import (
 )
 from .duel import DECISION_TICKS, INSTALL, ROOT, TABLES, DeckRowCache, _engine_module
 from .inference_server import ask
-from .live_conditions import Conditions, LevelSampler, busy, give
+from .live_conditions import GAPS, LIVE_GAPS, Conditions, LevelSampler, busy, give
 from .ppo_core import MAX_TOKENS, TOKEN_DIM, atomic_save, first_distribution, first_step, shaped_reward
 from .sim_policy import BatchedFirstLight, MaskStats, WAIT, encode_play, project_play
 from .styles import SELF, draw
@@ -363,14 +364,16 @@ def _new_game(match, kind, snapshot, seed, rng, settings, deck_counts, extras):
     deck_mix = settings.get("deck_mix", DEFAULT_DECK_MIX)
     if not settings.get("account_deck"):
         own, other = sample_matchup(rng, deck_mix, deck_counts, MIRROR_CHANCE)
-        account = False
+        account = live = False
     else:
         # Half the battles are at the account's own levels, where only cards that exist
         # that low can appear; the rest cover every card and level.
         account = rng.random() < ACCOUNT_LEVEL_SHARE
-        own = ACCOUNT_DECK
+        own, live = ACCOUNT_DECK, False
         if account and rng.random() >= deck_mix[0] / sum(deck_mix):
-            other = extras["low_pool"].sample(rng, deck_counts)
+            share = extras["conditions"].live_decks
+            live = bool(share) and rng.random() < share
+            other = extras["live_pool" if live else "low_pool"].sample(rng, deck_counts)
         else:
             other = own if account else sample_opponent_deck(rng, own, deck_mix, deck_counts)
     deck_counts.update(own)
@@ -382,7 +385,8 @@ def _new_game(match, kind, snapshot, seed, rng, settings, deck_counts, extras):
         rows = [match.deck_cache(deck) for deck in ((own, other) if seat == 0 else (other, own))]
         if account and conditions.live_levels:
             pair = extras["levels"].sample_account(random.Random(f"levels-{seed}"), ACCOUNT_LEVELS, rows[1 - seat],
-                                                   tower=ACCOUNT_TOWER, king=ACCOUNT_KING)
+                                                   tower=ACCOUNT_TOWER, king=ACCOUNT_KING,
+                                                   gaps=LIVE_GAPS if live else GAPS)
             levels = pair if seat == 0 else pair[::-1]
         else:
             levels = conditions.levels(extras["levels"], seed, *rows)
@@ -676,10 +680,11 @@ def actor_main(pipe, actor, settings, scratch):
                 sampler, cache = LevelSampler(TABLES), matches[0].deck_cache
                 extras = {
                     "conditions": Conditions(settings["live_delay"], settings["live_levels"],
-                                             tuple(settings.get("delay_mix") or ())),
+                                             tuple(settings.get("delay_mix") or ()), settings.get("live_decks") or 0.),
                     "levels": sampler,
                     "low_pool": low_arena_pool(sampler.lowest, cache.resolve),
                 }
+                extras["live_pool"] = LivePool(extras["low_pool"])
             pipe.send(("ready", None))
             while (cmd := pipe.recv()) != "stop":
                 iteration, weightfile, snapshots, record_policy = cmd

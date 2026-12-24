@@ -189,7 +189,7 @@ def test_collection_under_live_conditions(local_engine, tmp_path):
     )
     assert run.returncode == 0, run.stdout + run.stderr
     shards = [torch.load(p, weights_only=True) for p in out.glob("*.pt")]
-    assert all(s["conditions"] == {"live_delay": True, "live_levels": 1.0, "delay_mix": ()} for s in shards)
+    assert all(s["conditions"] == {"live_delay": True, "live_levels": 1.0, "delay_mix": (), "live_decks": 0.0} for s in shards)
     states = [s for shard in shards for s in shard["states"]]
     assert len(states) == 2
     for record in states + [g for shard in shards for g in shard["base_games"]]:
@@ -217,6 +217,24 @@ def test_account_levels_and_opponent_cards():
     assert sample_opponent_deck(rng, ACCOUNT_DECK, (0, 0, 1)) != ACCOUNT_DECK
 
 
+def test_live_decks_repeat_the_cards_and_level_lead_of_live_opponents():
+    from training.crforge_rl.decks import ACCOUNT_DECK, ACCOUNT_LEVELS, LIVE_CARDS, LIVE_MATCHES, LivePool
+    from training.crforge_rl.live_conditions import LIVE_GAPS, LevelSampler
+
+    rng, pool = Random(5), LivePool(LIVE_CARDS)
+    decks = [pool.sample(rng) for _ in range(2000)]
+    assert all(len(set(deck)) == 8 for deck in decks)
+    for card in ("mini_pekka", "bomber", "musketeer", "zap"):
+        assert abs(sum(card in deck for deck in decks) / 2000 - LIVE_CARDS[card] / LIVE_MATCHES) < .05
+    assert "zap" not in LivePool({"mini_pekka", "minions"}).shares
+
+    sampler = LevelSampler.__new__(LevelSampler)
+    sampler.lowest = dict.fromkeys(ACCOUNT_DECK, 1)
+    draw = lambda gaps: [b.tower - a.tower for a, b in (sampler.sample_account(
+        Random(i), ACCOUNT_LEVELS, ACCOUNT_DECK, tower=2, king=4, **gaps) for i in range(400))]
+    assert set(draw({})) == {1, 2, 3} and set(draw({"gaps": LIVE_GAPS})) == {2, 3, 4}
+
+
 @pytest.mark.parametrize("where", ["cpu", "server", "anchor"])
 def test_ppo_collection_with_the_account_deck(local_engine, tmp_path, monkeypatch, where):
     """Every stream gets its quota, and the rewards of delayed plays add up to the change in potential."""
@@ -233,7 +251,7 @@ def test_ppo_collection_with_the_account_deck(local_engine, tmp_path, monkeypatc
         ["--base", str(base), "--out", str(tmp_path), "--actors", "2", "--envs", "2", "--actor-device", where,
          "--no-bf16", "--decisions-per-actor", "320", "--no-vision-noise", "--league", "0.4", "0.3", "0.3", "0",
          "--gamma", "1", "--account-deck", "--live-delay", "--live-levels", "1",
-         "--critic", "units" if where == "server" else "plain", *(["--anchor", str(base), "--explore", "2", "3", "--opponent-styles", "rush=1", "--see-levels",
+         "--critic", "units" if where == "server" else "plain", *(["--anchor", str(base), "--explore", "2", "3", "--opponent-styles", "rush=1", "push=1", "--see-levels", "--live-decks", "1",
             "--delay-mix", "0.1", "0.6", "0.3"] if anchored else [])])
     settings = train_ppo._build_settings(args)
     bundle, device = train_ppo.load_catalog_bundle(), torch.device("cpu")

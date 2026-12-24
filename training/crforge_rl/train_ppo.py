@@ -205,6 +205,7 @@ def _build_settings(args: argparse.Namespace) -> dict:
         "live_delay": args.live_delay,
         "live_levels": args.live_levels,
         "delay_mix": args.delay_mix,
+        "live_decks": args.live_decks,
         "see_levels": args.see_levels,
         "live_noise": args.live_noise,
         "vision_noise": args.vision_noise,

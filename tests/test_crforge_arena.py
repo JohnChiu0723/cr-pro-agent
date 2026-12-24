@@ -76,6 +76,9 @@ def test_account_battles_differ_only_in_who_plays():
         kinds.add((mine.b, mine.group, mine.seat))
     assert len(kinds) == 8  # Two models x two kinds of deck x two seats, all in every block of eight.
     assert arena.account_schedule(new, old, models, 5, 7) == games[:10]
+    live = [game for game in arena.account_schedule(new, old, models, 200, 7, live_decks=1.) if game.live]
+    assert len(live) == 200 and all(game.group.endswith("live") and not game.other for game in live)
+    assert {game.style for game in live} == {"self", "push_left", "push_right"}
 
 
 def test_gains_compare_the_two_versions_battle_by_battle():

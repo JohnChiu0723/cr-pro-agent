@@ -20,6 +20,9 @@ WAIT = 0  # sim_policy's, without importing torch here
 # gesture, so it neither looks nor thinks until the card is down.
 DELAYS = ((1, .70), (2, .25), (3, .05))
 MAX_LEVEL = 16
+# How often the opponent's towers are 1, 2, 3, 4 levels above the account's. LIVE_GAPS is
+# from 45 live matches up to 2026-12-24 afternoon: 14, 19 and 12 times 2, 3 and 4 levels.
+GAPS, LIVE_GAPS = (.2, .55, .25, 0.), (0., .3, .4, .3)
 
 
 class Reaction:
@@ -102,7 +105,8 @@ class LevelSampler:
                        for table in ("spells_characters", "spells_buildings", "spells_other")
                        for name, row in rows(table).items() if row["columns"].get("Rarity") in lowest}
 
-    def sample_account(self, rng: Random, own_levels, other_rows, *, tower: int, king: int) -> tuple[Levels, Levels]:
+    def sample_account(self, rng: Random, own_levels, other_rows, *, tower: int, king: int,
+                       gaps=GAPS) -> tuple[Levels, Levels]:
         """The account's own card levels, now or after some upgrades. Returns (own, other).
 
         In 15 live matches up to 2026-12-24 its princess towers were level 2 and the
@@ -110,7 +114,7 @@ class LevelSampler:
         """
         ahead = rng.choices((0, 1, 2), (.5, .3, .2))[0]
         own = Levels(tower + ahead, tuple(min(level + ahead, MAX_LEVEL) for level in own_levels), king + ahead)
-        other = min(own.tower + rng.choices((1, 2, 3), (.2, .55, .25))[0], MAX_LEVEL)
+        other = min(own.tower + rng.choices((1, 2, 3, 4), gaps)[0], MAX_LEVEL)
         cards = tuple(_clamp(other + rng.choices((-1, 0, 1), (.3, .5, .2))[0], self.lowest[card], MAX_LEVEL)
                       for card in other_rows)
         return own, Levels(other, cards)
@@ -143,6 +147,7 @@ class Conditions:
     live_delay: bool = False
     live_levels: float = 0.
     delay_mix: tuple[float, ...] = ()  # weights of 1, 2, ... decisions; empty means DELAYS
+    live_decks: float = 0.  # share of the account-level battles against decks like the live ones
 
     @staticmethod
     def add_arguments(parser) -> None:
@@ -152,6 +157,9 @@ class Conditions:
                             help="with --live-delay: how often a card takes 1, 2, ... decisions to come down")
         parser.add_argument("--live-levels", type=float, default=0., metavar="SHARE",
                             help="share of games with uneven, sampled levels (default: 0, everything level 11)")
+        parser.add_argument("--live-decks", type=float, default=0., metavar="SHARE",
+                            help="share of the battles at the account's levels where the opponent carries the cards, "
+                                 "and has the level lead, seen in live matches")
 
     @classmethod
     def from_args(cls, parser, args) -> Conditions:
@@ -159,7 +167,9 @@ class Conditions:
             parser.error("--live-levels must be between 0 and 1")
         if args.delay_mix and (not args.live_delay or min(args.delay_mix) < 0 or not sum(args.delay_mix)):
             parser.error("--delay-mix needs --live-delay and nonnegative weights")
-        return cls(args.live_delay, args.live_levels, tuple(args.delay_mix))
+        if not 0 <= args.live_decks <= 1 or args.live_decks and not args.live_levels:
+            parser.error("--live-decks must be between 0 and 1 and needs --live-levels")
+        return cls(args.live_delay, args.live_levels, tuple(args.delay_mix), args.live_decks)
 
     @property
     def delays(self) -> tuple:
@@ -169,7 +179,8 @@ class Conditions:
     def flags(self) -> list:
         """The command line that asks for these conditions."""
         return (["--live-delay"] * self.live_delay + ["--live-levels", self.live_levels] * bool(self.live_levels)
-                + ["--delay-mix", *self.delay_mix] * bool(self.delay_mix))
+                + ["--delay-mix", *self.delay_mix] * bool(self.delay_mix)
+                + ["--live-decks", self.live_decks] * bool(self.live_decks))
 
     def reactions(self, seed) -> list[Reaction] | None:
         return reactions(seed, self.delays) if self.live_delay else None
