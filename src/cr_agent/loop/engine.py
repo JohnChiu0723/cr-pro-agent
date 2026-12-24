@@ -444,9 +444,13 @@ class Engine:
         stats = None if self.catalog is None or not name else self.catalog.get(name)
         if stats is None or stats.kind == "spell" or (stats.spawn_count > 1 and name in SPAWNS):
             return ()
+        building = stats.kind == "building"
+        if building:
+            # 建築占 3x3 格，放在最邊邊時遊戲會往場內移。
+            x, y = min(max(x, 1.5), 16.5), max(y, 1.5)
         return tuple(
             UnitState(
-                name=name, category="building" if stats.kind == "building" else "unit", side="ally",
+                name=name, category="building" if building else "unit", side="ally",
                 x=x + dx, y=y + dy, hp_ratio=1.0, air=stats.air,
             )
             for dx, dy in LANDING_SPOTS.get(stats.spawn_count, ())

@@ -96,6 +96,14 @@ def test_trophy_road_needs_the_whole_page_not_just_the_ok_button():
     assert nav.step("trophy_road", 1, ready=False) == "trophy_road_ok"
 
 
+def test_event_news_is_closed_with_its_cross():
+    nav = Navigator("battle")
+    assert nav.step("news", 0, ready=False) is None
+    assert nav.step("news", 1, ready=False) == "news_close"
+    (x0, y0, x1, y1), (x, y) = PAGE_PATCHES["news"][0], TAPS["news_close"]
+    assert x0 < x < x1 and y0 < y < y1
+
+
 def test_gives_up_when_taps_do_nothing():
     nav = Navigator("battle")
     for t in range(0, 100, 5):

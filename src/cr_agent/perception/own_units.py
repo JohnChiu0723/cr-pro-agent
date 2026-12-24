@@ -73,5 +73,12 @@ def keep_possible(units: list[UnitState], deck: Iterable[str], tracked: Iterable
             if BRAWLER not in allowed or unit.name not in OWN_BRAWLER_READ_AS:
                 continue
             unit = replace(unit, name=BRAWLER, category="unit", air=False)
+        # 偵測器常對同一隻硬漢哥布林給兩個框（哥布林和火箭，或兩個哥布林）；一個牢籠只會跑出一隻。
+        if unit.side == "ally" and unit.name == BRAWLER and any(
+            other.side == "ally" and other.name == BRAWLER
+            and (other.x - unit.x) ** 2 + (other.y - unit.y) ** 2 <= SAME_UNIT_TILES**2
+            for other in kept
+        ):
+            continue
         kept.append(unit)
     return kept

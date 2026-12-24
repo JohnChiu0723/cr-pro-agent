@@ -13,7 +13,7 @@ from cr_agent.estimator.belief_engine import BeliefEngine
 from cr_agent.estimator.card_cycle import empty_cycle
 from cr_agent.loop.engine import Engine
 from cr_agent.perception.detector import MockDetector
-from cr_agent.perception.hud_reader import ELIXIR_BAR_ROI, ELIXIR_ICON_ROI
+from cr_agent.perception.hud_reader import ELIXIR_BAR_ROI, ELIXIR_ICON_ROI, PANEL_EDGE_ROI
 from cr_agent.policy.base import WaitPolicy
 from cr_agent.policy.bc_policy import BCPolicy, build_net, collate_features, featurize
 from cr_agent.policy.reward import RewardWeights, counter_clears, damage_spell_whiff, own_leaked_elixir, step_reward
@@ -59,6 +59,8 @@ def _battle_image():
 
     image = np.zeros((1280, 720, 3), dtype=np.uint8)
     image[ELIXIR_ICON_ROI[1] : ELIXIR_ICON_ROI[3], ELIXIR_ICON_ROI[0] : ELIXIR_ICON_ROI[2]] = (230, 40, 180)
+    left, top, right, bottom = PANEL_EDGE_ROI
+    image[top:bottom, left:right] = (20, 90, 180)
     left, top, right, bottom = ELIXIR_BAR_ROI
     split = left + (right - left) // 3
     image[top:bottom, left:split] = (230, 40, 180)

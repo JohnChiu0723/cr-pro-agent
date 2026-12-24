@@ -18,6 +18,11 @@ SHOWS_BY_S = 0.8
 SAME_ELIXIR = 0.5
 # 牌放下 1 秒後落地，再過 1 秒才開始走。
 LANDS_S, WALKS_S = 1.0, 2.0
+# 單隻的牌剛開始走時偵測器常漏看一小段。64 場實戰裡，放下 2 到 3.5 秒間看不到的幾乎都還活著；
+# 成群的小兵有一半是真的死了，不多留；建築另外看樣子，也不多留。
+ALONE_S = 3.5
+# 開始走之後，最快的單位每秒走這麼多格。
+FASTEST = 2.0
 # 離落點這麼近的同名單位，就是這張牌（格）。
 SAME_SPOT = 2.0
 # 建築不會動：記下部署時上半部的樣子，之後同一處還是那樣，就代表還在。
@@ -108,18 +113,21 @@ class JustPlayed:
             building = play.units[0].category == "building"
             if building and play.taken and age >= LOOK_AFTER_S and image is not None and to_screen is not None:
                 self._look(now, play, image, to_screen)
-            standing = age <= WALKS_S or (building and play.look is not None and now - play.alike_at <= BUILDING_GONE_S)
+            standing = age <= (ALONE_S if len(play.units) == 1 and not building else WALKS_S) or (building and play.look is not None and now - play.alike_at <= BUILDING_GONE_S)
             if not standing:
                 continue
             kept.append(play)
             if not play.taken or age < LANDS_S:
                 continue
             missing = list(play.units)
+            reach = SAME_SPOT + FASTEST * max(0.0, age - WALKS_S)
             for unit in seen:
                 if missing and unit.side == "ally" and unit.name == missing[0].name:
                     nearest = min(missing, key=lambda other: hypot(other.x - unit.x, other.y - unit.y))
-                    if hypot(nearest.x - unit.x, nearest.y - unit.y) <= SAME_SPOT:
+                    if hypot(nearest.x - unit.x, nearest.y - unit.y) <= reach:
                         missing.remove(nearest)
+                        if len(play.units) == 1 and not building:
+                            play.units = (replace(nearest, x=unit.x, y=unit.y),)
             added += missing
         self._placed = kept
         return tuple(added)

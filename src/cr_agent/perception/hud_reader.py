@@ -85,6 +85,10 @@ def is_ready(image, *, threshold: float = 0.25) -> bool:
 # 720×1280 對戰畫面底部的聖水條與左側聖水滴圖示。
 ELIXIR_BAR_ROI = (160, 1252, 719, 1262)
 ELIXIR_ICON_ROI = (145, 1232, 178, 1270)
+# 對戰中，手牌區最左邊這一條一定是藍色面板。1,679 張實戰畫面全是整條藍色；開寶箱的彩光會湊出
+# 聖水滴和聖水條的顏色，這裡卻是紫色。
+PANEL_EDGE_ROI = (4, 1180, 26, 1262)
+PANEL_EDGE_MIN = 0.5
 # 對戰中這裡是藍色手牌托盤。三冠結算會把托盤換成草地。
 HAND_TRAY_ROI = (150, 1060, 700, 1200)
 # 結算中央那排皇冠，以及右側皇冠計分。
@@ -347,8 +351,20 @@ def _elixir_drop_pixel(red: int, green: int, blue: int) -> bool:
     return is_elixir_pink(red, green, blue) and blue > green
 
 
+def _on_panel(image) -> bool:
+    import numpy as np
+
+    rgb = as_rgb_array(crop(image, PANEL_EDGE_ROI))
+    if rgb is None or rgb.size == 0:
+        return False
+    red, green, blue = np.moveaxis(rgb[:, :, :3].astype(np.int16), -1, 0)
+    # 紫色的紅比綠多，面板的藍相反。
+    panel = (blue > 90) & (blue > red + 50) & (blue > green + 15) & (green > red - 5)
+    return float(panel.mean()) >= PANEL_EDGE_MIN
+
+
 def detect_screen_state(frame_720x1280, settlement: bool | None = None) -> str:
-    """底部同時有聖水滴圖示和聖水條槽，才是實際對戰。否則是結算、寶箱或大廳。
+    """底部同時有聖水滴圖示、聖水條槽和藍色面板，才是實際對戰。否則是結算、寶箱或大廳。
 
     槽的比例含洋紅、還沒灌到的深藍，以及槽內 V > 200 的高亮度白光。
     三冠、獎盃結算即使聖水條還在，也算 non_battle。
@@ -367,7 +383,7 @@ def detect_screen_state(frame_720x1280, settlement: bool | None = None) -> str:
         return "non_battle"  # 結算/獎盃/動畫（非完整結算）→ 停手，不猜勝負
     bar = _fraction(crop(image, ELIXIR_BAR_ROI), _slot_pixel)
     icon = _fraction(crop(image, ELIXIR_ICON_ROI), _elixir_drop_pixel)
-    battle = bar >= 0.72 and icon >= 0.28
+    battle = bar >= 0.72 and icon >= 0.28 and _on_panel(image)
     return "battle" if battle else "non_battle"
 
 

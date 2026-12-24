@@ -58,6 +58,14 @@ def test_the_opponents_brawler_is_a_unit_not_a_rocket():
     assert [(item.name, item.category) for item in seen] == [("goblin_brawler", "unit"), ("rocket", "spell_projectile")]
 
 
+def test_two_boxes_on_our_brawler_are_one_unit():
+    boxes = [unit("goblins", "ally", px=300), unit("goblins", "ally", px=312), unit("rocket", "ally", px=306)]
+    assert sides(keep_possible(boxes, DECK)) == [("ally", "goblin_brawler")]
+    # 兩個牢籠各跑出一隻，離得遠就都算。
+    far = [unit("goblins", "ally", px=100), unit("goblins", "ally", px=500)]
+    assert sides(keep_possible(far, DECK)) == [("ally", "goblin_brawler")] * 2
+
+
 def test_our_brawler_is_read_as_goblins():
     seen = unit("goblins", "ally")
     assert sides(keep_possible([seen], DECK)) == [("ally", "goblin_brawler")]

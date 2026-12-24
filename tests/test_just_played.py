@@ -131,14 +131,24 @@ def test_our_card_is_on_the_field_as_soon_as_it_lands():
     assert played.unseen(10.9, ()) == ()
     assert played.unseen(11.0, ()) == (giant_at(),)
     assert played.landed(11.0) == [giant_at()]
-    assert played.unseen(12.1, ()) == ()  # 開始走了，交給偵測器
+    assert played.unseen(13.4, ()) == (giant_at(),)  # 剛開始走，偵測器常漏看
+    assert played.unseen(13.6, ()) == ()
+    trio = play(tuple(giant_at(x, name="minions") for x in (3.0, 3.5, 4.0)))
+    assert len(trio.unseen(11.9, ())) == 3
+    assert trio.unseen(12.1, ()) == ()  # 成群的小兵可能已經死了，交給偵測器
 
 
 def test_a_unit_the_detector_sees_is_not_added_twice():
     played = play((giant_at(),))
     assert played.unseen(11.2, (giant_at(3.7, 12.1),)) == ()
     far, enemy = giant_at(14.5, 12.5), replace(giant_at(), side="enemy")
-    assert played.unseen(11.2, (far, enemy)) == (giant_at(),)
+    assert played.unseen(11.2, (far, enemy)) == (giant_at(3.7, 12.1),)
+
+
+def test_a_unit_that_walked_off_is_missed_where_it_was_last_seen():
+    played = play((giant_at(),))
+    assert played.unseen(13.0, (giant_at(3.5, 15.5),)) == ()
+    assert played.unseen(13.3, ()) == (giant_at(3.5, 15.5),)
 
 
 def test_only_the_missing_ones_of_a_group_are_added():
@@ -183,6 +193,7 @@ def test_the_engine_shows_the_card_it_just_played():
     assert [(unit.name, unit.side, unit.x, unit.y) for unit in shown] == [("giant", "ally", 3.5, 12.0)]
     assert [round(unit.y, 2) for unit in engine._landing("minions", 3.5, 12.0)] == [12.58, 11.71, 11.71]
     assert engine._landing("fireball", 3.5, 12.0) == engine._landing("three_musketeers", 3.5, 12.0) == ()
+    assert [(unit.x, unit.y) for unit in engine._landing("goblin_cage", 17.5, 1.5)] == [(16.5, 1.5)]
 
 
 def test_the_engine_knows_where_to_look_for_our_valkyrie():
