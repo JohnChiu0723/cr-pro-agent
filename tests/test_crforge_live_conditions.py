@@ -102,6 +102,25 @@ def test_units_linger_after_they_are_gone():
     assert noise._units((), 1.5) == ()
 
 
+def test_only_the_named_own_cards_are_hard_to_see():
+    from cr_agent.state.schemas import UnitState
+    from training.crforge_rl.vision_noise import NoiseConfig, VisionNoise
+
+    units = tuple(UnitState(name=name, category="unit", side=side, x=5., y=5., hp_ratio=1., track_id=i)
+                  for i, (name, side) in enumerate([("valkyrie", "ally"), ("valkyrie", "enemy"), ("giant", "ally")] * 300))
+    noise = VisionNoise(4, replace(NoiseConfig.disabled(), own_unseen=(("valkyrie", .2, 2.),)))
+
+    def seen(elapsed):
+        found = [(u.name, u.side) for u in noise._units(units, elapsed)]
+        assert found.count(("valkyrie", "enemy")) == found.count(("giant", "ally")) == 300
+        return found.count(("valkyrie", "ally"))
+
+    assert seen(0.) == 0
+    assert 125 <= seen(2.) <= 180  # 63% of the 240 that are seen at all
+    assert 220 <= seen(60.) <= 260
+    assert VisionNoise(4, NoiseConfig.disabled())._units(units, 0.) == units
+
+
 def test_lasting_errors_stay_with_the_unit():
     from cr_agent.state.schemas import UnitState
     from training.crforge_rl.vision_noise import NoiseConfig, VisionNoise
