@@ -997,6 +997,7 @@ def _run(args, mumu) -> int:
             )
 
         engine.on_execution_failure = trace_execution_failure
+    engine.card_level = None if trained is None else trained.card_level
     match_clock = MatchClock(SETTLE_TIMEOUT_S)
     last_print = time.perf_counter()
     fps_origin = last_print
@@ -1048,6 +1049,7 @@ def _run(args, mumu) -> int:
                 if swapped is not None:
                     trained, firstlight = swapped
                     policy = replace_firstlight(engine, firstlight)
+                    engine.card_level = trained.card_level
                     if trace_policy is not None:
                         firstlight.trace_enabled = True
                         trace_policy = firstlight

@@ -21,6 +21,7 @@ class TrainedModel:
     round: int
     path: Path
     win_rate: float | None = None  # 驗收時對前一個採用版本的勝率
+    card_level: float | None = None  # 訓練時看得到塔等級的版本才有：自己 8 張牌的平均等級
 
 
 def read_adopted(out: str | Path) -> TrainedModel | None:
@@ -40,7 +41,15 @@ def read_adopted(out: str | Path) -> TrainedModel | None:
         win_rate = float(report["results"][0]["win_rate"])
     except (OSError, ValueError, KeyError, TypeError, IndexError):
         win_rate = None
-    return TrainedModel(number, path, win_rate)
+    # view.json 的 card_levels：沒有這個檔，代表這一版訓練時塔一律是 11 級。壞掉就不用這一版，免得餵錯。
+    view, card_level = path.with_name("view.json"), None
+    if view.is_file():
+        try:
+            levels = json.loads(view.read_text(encoding="utf-8"))["card_levels"]
+            card_level = sum(levels) / len(levels)
+        except (OSError, ValueError, KeyError, TypeError, ZeroDivisionError):
+            return None
+    return TrainedModel(number, path, win_rate, card_level)
 
 
 def training_for(deck, general: str | Path, special: str | Path | None) -> Path:

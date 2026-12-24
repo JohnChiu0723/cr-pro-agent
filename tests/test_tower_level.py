@@ -7,7 +7,7 @@ import pytest
 from cr_agent.perception.tower_level import WINDOWS, TowerLevels, read_level
 
 # Badges cut from four live matches; none of these pictures was used to make the digits.
-SHEET = cv2.imread(str(Path(__file__).parent / "fixtures/tower_levels.png"))
+SHEET = cv2.imread(str(Path(__file__).parent / "fixtures/tower_levels.png"))[:, :, ::-1].copy()  # RGB, like live frames
 LEVELS = (4, 5, 2, 2)
 
 

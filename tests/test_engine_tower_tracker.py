@@ -31,6 +31,24 @@ def _half_ally_left():
     return image
 
 
+def test_tower_health_follows_the_level_only_for_a_model_that_sees_it():
+    import cv2
+    from pathlib import Path
+    from cr_agent.perception.tower_level import WINDOWS
+
+    badge = cv2.imread(str(Path(__file__).parent / "fixtures/tower_levels.png"))[:, 88:132, ::-1]  # a level 2
+    image = _half_ally_left()
+    x, y = WINDOWS["ally_right"][:2]
+    image[y:y + 44, x:x + 44] = badge
+    engine, plain = _engine(), estimate_tower_abs_hp(41 / 80, "ally_left", 11)
+    hp = lambda t: engine._read_towers(SimpleNamespace(image=image), t)["ally_left"].hp
+    assert [hp(i / 4) for i in range(6)] == [plain] * 6
+    engine.card_level = 5.0
+    assert [hp(2 + i / 4) for i in range(6)][-1] == pytest.approx(plain * 1.1 ** -3)
+    engine.reset_match()
+    assert hp(9.0) == plain
+
+
 def test_engine_reads_synthetic_half_health_tower_and_reset_clears_tracker():
     engine = _engine()
     towers = engine._read_towers(SimpleNamespace(image=_half_ally_left()), 1.0)

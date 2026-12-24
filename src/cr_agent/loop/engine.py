@@ -24,6 +24,7 @@ from cr_agent.perception.hp_reader import (
 from cr_agent.perception.hud_reader import HudReader, crop, detect_screen_state, is_settlement_screen
 from cr_agent.perception.side import PlayClaims
 from cr_agent.perception.tower_bar import TowerBarTracker
+from cr_agent.perception.tower_level import TowerLevels
 from cr_agent.perception.tracks import DeploymentTracker
 from cr_agent.perception.deploy_clock import find_enemy_clocks
 from cr_agent.perception.opponent_plays import FLYING_SPELLS, NO_CLOCK, OpponentPlays
@@ -126,6 +127,9 @@ class Engine:
         self.on_execution_failure: Callable[[GameState, ActionCommand, Gesture | None, bool, Exception], None] | None = None
         self.tracker = tracker or DeploymentTracker()
         self.tower_bar_tracker = TowerBarTracker()
+        # 自己 8 張牌的平均等級。有值代表目前的模型訓練時看得到塔的等級；None 時一律當 11 級。
+        self.card_level: float | None = None
+        self.tower_levels = TowerLevels()
         self.unit_tracker = unit_tracker if unit_tracker is not None else UnitTracker()
         self.claims = PlayClaims()
         self.opponent_plays = OpponentPlays()
@@ -146,6 +150,7 @@ class Engine:
         self.belief.reset()
         self.tracker = DeploymentTracker()
         self.tower_bar_tracker.reset()
+        self.tower_levels = TowerLevels()
         self.unit_tracker.reset()
         self.claims.clear()
         self.opponent_plays.reset()
@@ -583,6 +588,15 @@ class Engine:
             return {}
         return {name: card.spawn_count for name, card in self.catalog.cards.items()}
 
+    def _tower_scales(self, image) -> dict[str, float]:
+        """塔血的等級倍率，以自己卡牌的平均等級當 11 級，和訓練時的算法相同。讀不到等級就不調。"""
+        scales = {"ally": 1.0, "enemy": 1.0}
+        if self.card_level is not None and isinstance(image, np.ndarray) and image.dtype == np.uint8:
+            for side, level in zip(scales, self.tower_levels.update(image), strict=True):
+                if level is not None:
+                    scales[side] = 1.1 ** (level - self.card_level)
+        return scales
+
     def _read_towers(self, frame, elapsed_s: float) -> dict[str, TowerState]:
         if self.calibration is None:
             return {}
@@ -594,11 +608,12 @@ class Engine:
         tracked_ratios = None
         if isinstance(image, np.ndarray) and image.shape == (1280, 720, 3) and image.dtype == np.uint8:
             tracked_ratios = self.tower_bar_tracker.update(float(elapsed_s), image)
+        scales = self._tower_scales(image)
         for name, roi in self.calibration.tower_rois.items():
             if tracked_ratios is not None:
                 ratio = tracked_ratios.get(name)
                 # hp uses calibration.tower_level intentionally: model and TacticalGuard damage are calculated at that level.
-                hp = None if ratio is None else float(estimate_tower_abs_hp(ratio, name, level))
+                hp = None if ratio is None else scales[name.split("_")[0]] * estimate_tower_abs_hp(ratio, name, level)
             else:
                 patch = crop(image, roi)
                 ratio = hp_ratio(patch)

@@ -61,6 +61,16 @@ def test_only_the_adopted_round_is_used(tmp_path):
     assert read_adopted(tmp_path) is None
 
 
+def test_a_version_says_whether_it_sees_tower_levels(tmp_path):
+    _adopt(tmp_path, 2)
+    assert read_adopted(tmp_path).card_level is None
+    view = tmp_path / "round-2" / "view.json"
+    view.write_text(json.dumps({"card_levels": [3, 6, 5, 5, 5, 6, 5, 6]}))
+    assert read_adopted(tmp_path).card_level == pytest.approx(5.125)
+    view.write_text("{half")
+    assert read_adopted(tmp_path) is None
+
+
 def _wait(follower, now):
     for _ in range(200):
         found = follower.poll(now)
