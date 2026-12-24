@@ -220,7 +220,7 @@ def test_fingerprint_covers_the_conditions(tmp_path):
     if not (arena.duel.TABLES / "build.properties").is_file():
         pytest.skip("local crforge tables are missing")
     opponents = (arena.Opponent("bot", None, "scripted"),)
-    marks = {arena._fingerprint(opponents, SimpleNamespace(pairs=2, seed=0, conditions=conditions))
+    marks = {arena._fingerprint(opponents, SimpleNamespace(pairs=2, seed=0, conditions=conditions, live_noise=False))
              for conditions in (Conditions(), Conditions(live_delay=True), Conditions(live_levels=1.))}
     assert len(marks) == 3
 

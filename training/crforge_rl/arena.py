@@ -17,7 +17,7 @@ from __future__ import annotations
 import argparse
 from collections import Counter
 from contextlib import ExitStack
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 import hashlib
 import json
 import math
@@ -103,6 +103,8 @@ class Game:
     style: str = SELF  # Of ``b``.
     group: str = ""
     live: bool = False  # ``other`` is drawn from the cards of live opponents.
+    levels: tuple | None = None  # Fixed Levels of ``a`` and ``b``; None draws them from the seed.
+    noise: tuple = (False, False)  # Whether ``a`` and ``b`` see the board with live recognition errors.
 
 
 def schedule(weights: Path, opponent: Opponent, pairs: int, seed: int) -> list[Game]:
@@ -257,7 +259,8 @@ def _play(args, name, games, results, stop, stack):
     import numpy as np
     import torch
 
-    from .lookahead import JVM_ARGS, NO_NOISE, _terminal
+    from .exam import restyle as exam_restyle
+    from .lookahead import JVM_ARGS, _terminal
     from .rollout import Match, _commands, _infer
     from .sim_policy import MaskStats, WAIT
     from .styles import restyle
@@ -282,7 +285,9 @@ def _play(args, name, games, results, stop, stack):
     def begin(match, game):
         # Both games of a pair share the seed, so the seats keep their levels and delays.
         order = (lambda a, b: (a, b)) if game.seat == 0 else (lambda a, b: (b, a))
-        if game.other:
+        if game.levels:
+            other, levels = game.other, order(*game.levels)
+        elif game.other:
             other = game.other
             levels = args.conditions.levels(sampler, game.seed, *order(cache(game.deck), cache(other)))
         else:
@@ -290,8 +295,12 @@ def _play(args, name, games, results, stop, stack):
             levels = order(*sampler.sample_account(random.Random(f"levels-{game.seed}"), ACCOUNT_LEVELS, cache(other),
                                                    tower=ACCOUNT_TOWER, king=ACCOUNT_KING,
                                                    gaps=LIVE_GAPS if game.live else GAPS))
-        match.reset("arena", None, game.seat, game.seed, game.deck, other, NO_NOISE,
+        view = {"vision_noise": any(game.noise), "opponent_noise": game.noise[1], "live_noise": True, "see_levels": True}
+        match.reset("arena", None, game.seat, game.seed, game.deck, other, view,
                     levels=levels, reactions=args.conditions.reactions(game.seed))
+        for side, path in enumerate(order(game.a, game.b)):
+            if path not in args.see_levels:
+                match.tower_scales[side] = (1., 1.)  # This version learned with every tower at level 11.
         match.game = game
         match.tally = [{"plays": 0, "elixir_at_play": 0.} for _ in range(2)]
         match.players = order(_Player(*loaded[game.a], SELF),
@@ -310,7 +319,8 @@ def _play(args, name, games, results, stop, stack):
         step = _infer(wrapper.net, wrapper.device, rows, bf16=True)
         styles = [player.style for player in players]
         if any(style != SELF for style in styles):
-            step = restyle(step, torch.cat([obs.match_scalars for _, _, obs in rows]), styles)
+            scalars = torch.cat([obs.match_scalars for _, _, obs in rows])
+            step = exam_restyle(restyle(step, scalars, styles), scalars, styles)
         _commands(rows, step, mask_stats)
 
     def finish(match, info, valid):
@@ -367,6 +377,14 @@ def _play(args, name, games, results, stop, stack):
     return decisions / (perf_counter() - began)
 
 
+def sees_levels(paths, named=()) -> frozenset:
+    """The checkpoints that learned with the towers' real levels in view.
+
+    An adopted one has a view.json next to it, as in live play; ``named`` lists others.
+    """
+    return frozenset(path for path in paths if path in named or path.with_name("view.json").is_file())
+
+
 def _worker(args, name, games, seed, results, stop):
     try:
         signal.signal(signal.SIGINT, signal.SIG_IGN)
@@ -385,8 +403,9 @@ def _worker(args, name, games, seed, results, stop):
 def _tasks(schedules, args):
     """Split the work: one schedule across all workers, or one schedule per worker."""
     share = max(1, args.workers // len(schedules))
-    return [(name, [g for g in games if (g.pair - 1) % share == worker])
-            for name, games in schedules.items() for worker in range(min(share, args.pairs))]
+    tasks = [(name, [g for g in games if (g.pair - 1) % share == worker])
+             for name, games in schedules.items() for worker in range(share)]
+    return [(name, games) for name, games in tasks if games]
 
 
 def run(schedules, args, *, decide=None):
@@ -546,7 +565,7 @@ def _fingerprint(opponents, args) -> str:
     """Identify everything about a gauntlet except the candidate."""
     engine = (duel.TABLES / "build.properties").read_text(encoding="utf-8", errors="replace")
     parts = [GAUNTLET_VERSION, args.pairs, args.seed, LEVEL, TOWER_LEVEL, duel.DECISION_TICKS, engine,
-             asdict(args.conditions),
+             asdict(args.conditions), args.live_noise,
              [(o.name, o.weights and _digest(o.weights), o.style, o.decks, o.style in STYLES and asdict(STYLES[o.style]))
               for o in opponents]]
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
@@ -573,6 +592,10 @@ def main(argv=None):
     p.add_argument("--envs", type=int, default=48, help="battles per worker")
     p.add_argument("--minutes", type=float, help="stop playing after this long and judge what finished")
     p.add_argument("--device")
+    p.add_argument("--live-noise", action="store_true",
+                   help="our versions see the board with the recognition errors measured in live matches")
+    p.add_argument("--see-levels", type=Path, nargs="+", default=[], metavar="CHECKPOINT",
+                   help="which of the checkpoints learned to see tower levels, besides those next to a view.json")
     Conditions.add_arguments(p)
     args = p.parse_args(argv)
     args.conditions = Conditions.from_args(p, args)
@@ -597,6 +620,10 @@ def main(argv=None):
     for path in (args.weights, *needed):
         if not path.is_file():
             p.error(f"weights not found: {path}")
+    named = {path.resolve() for path in args.see_levels}
+    if not named <= {args.weights, *needed}:
+        p.error("--see-levels names a checkpoint that does not play")
+    args.see_levels = sees_levels((args.weights, *needed), named)
     if not args.out.parent.is_dir() or args.out.suffix != ".json":
         p.error("--out must be a .json file in an existing directory")
     if reason := duel.engine_unavailable_reason():
@@ -610,6 +637,10 @@ def main(argv=None):
     else:
         schedules = {o.name: schedule(args.weights, o, args.pairs, args.seed) for o in opponents}
         values, criterion = pair_scores, HEAD_TO_HEAD
+
+    if args.live_noise:
+        noise = (True, bool(args.versus))  # The other opponents stand for people, who recognize every card.
+        schedules = {name: [replace(game, noise=noise) for game in games] for name, games in schedules.items()}
 
     def decide(rows, *, final=False):
         return verdict(values(rows), criterion, final=final)
@@ -632,7 +663,8 @@ def main(argv=None):
     report = {
         "weights": str(args.weights), "weights_sha256": _digest(args.weights), "pairs_per_cell": args.pairs,
         "seed_offset": args.seed, "workers": args.workers, "envs_per_worker": args.envs, "level": LEVEL,
-        "tower_level": TOWER_LEVEL, "conditions": asdict(args.conditions), "decision_ticks": duel.DECISION_TICKS,
+        "tower_level": TOWER_LEVEL, "conditions": asdict(args.conditions) | {"live_noise": args.live_noise},
+        "sees_levels": sorted(map(str, args.see_levels)), "decision_ticks": duel.DECISION_TICKS,
         "seconds": perf_counter() - start,
         "results": results,
     }
