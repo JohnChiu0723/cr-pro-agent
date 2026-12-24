@@ -226,19 +226,17 @@ def _empty_pad_templates_gray():
     return pads if all(pad.min() != pad.max() for pad in pads) else None
 
 
-def _band_fractions(image):
-    top = crop(image, SETTLE_TOP_ROI)
-    bot = crop(image, SETTLE_BOTTOM_ROI)
-    top_warm = _hue_count(top, _crown_pink)
-    top_blue = _hue_count(top, _tray_blue)
-    bot_warm = _hue_count(bot, _crown_pink)
-    bot_blue = _hue_count(bot, _tray_blue)
-    top_area = (SETTLE_TOP_ROI[2] - SETTLE_TOP_ROI[0]) * (SETTLE_TOP_ROI[3] - SETTLE_TOP_ROI[1])
-    bot_area = (SETTLE_BOTTOM_ROI[2] - SETTLE_BOTTOM_ROI[0]) * (SETTLE_BOTTOM_ROI[3] - SETTLE_BOTTOM_ROI[1])
-    return (
-        top_warm / top_area, top_blue / top_area,
-        bot_warm / bot_area, bot_blue / bot_area,
-    )
+def _band_colour(image, roi) -> str | None:
+    """這條色帶是 'red'、'blue'，還是都不是。"""
+    rgb = as_rgb_array(crop(image, roi))
+    if rgb is None:
+        return None
+    channels = hsv_channels(rgb)
+    area = (roi[2] - roi[0]) * (roi[3] - roi[1])
+    warm, blue = _crown_pink(*channels).sum() / area, _tray_blue(*channels).sum() / area
+    if warm >= BAND_MAIN_MIN and blue <= BAND_OTHER_MAX:
+        return "red"
+    return "blue" if blue >= BAND_MAIN_MIN and warm <= BAND_OTHER_MAX else None
 
 
 def settlement_orientation(frame_720x1280) -> str | None:
@@ -249,16 +247,11 @@ def settlement_orientation(frame_720x1280) -> str | None:
     image = _frame_image(frame_720x1280)
     if image is None:
         return None
-    tw, tb, bw, bb = _band_fractions(image)
-    red_top = tw >= BAND_MAIN_MIN and tb <= BAND_OTHER_MAX
-    blue_bottom = bb >= BAND_MAIN_MIN and bw <= BAND_OTHER_MAX
-    blue_top = tb >= BAND_MAIN_MIN and tw <= BAND_OTHER_MAX
-    red_bottom = bw >= BAND_MAIN_MIN and bb <= BAND_OTHER_MAX
-    if red_top and blue_bottom:
-        return "top_red"
-    if blue_top and red_bottom:
-        return "top_blue"
-    return None
+    top = _band_colour(image, SETTLE_TOP_ROI)
+    # 對戰中每一幀都會走到這裡，上面那條不像就不用再看下面。
+    if top is None or _band_colour(image, SETTLE_BOTTOM_ROI) != {"red": "blue", "blue": "red"}[top]:
+        return None
+    return f"top_{top}"
 
 
 def is_full_settlement(frame_720x1280) -> bool:
@@ -354,12 +347,13 @@ def _elixir_drop_pixel(red: int, green: int, blue: int) -> bool:
     return is_elixir_pink(red, green, blue) and blue > green
 
 
-def detect_screen_state(frame_720x1280) -> str:
+def detect_screen_state(frame_720x1280, settlement: bool | None = None) -> str:
     """底部同時有聖水滴圖示和聖水條槽，才是實際對戰。否則是結算、寶箱或大廳。
 
     槽的比例含洋紅、還沒灌到的深藍，以及槽內 V > 200 的高亮度白光。
     三冠、獎盃結算即使聖水條還在，也算 non_battle。
     勝負只來自完整結算（色帶俱在）＋皇冠數不等；大廳/VS/皇冠動畫/平手/遮擋一律不猜。
+    settlement 是同一張畫面的 is_settlement_screen，已經算過就傳進來。
     """
     image = _frame_image(frame_720x1280)
     if image is None:
@@ -369,7 +363,7 @@ def detect_screen_state(frame_720x1280) -> str:
         if outcome in ("victory", "defeat"):
             return outcome
         return "non_battle"  # 完整結算但皇冠數不清/平手 → 保留未知
-    if is_settlement_screen(image):
+    if is_settlement_screen(image) if settlement is None else settlement:
         return "non_battle"  # 結算/獎盃/動畫（非完整結算）→ 停手，不猜勝負
     bar = _fraction(crop(image, ELIXIR_BAR_ROI), _slot_pixel)
     icon = _fraction(crop(image, ELIXIR_ICON_ROI), _elixir_drop_pixel)
@@ -378,12 +372,51 @@ def detect_screen_state(frame_720x1280) -> str:
 
 
 def elixir_from_image(image) -> float | None:
+    """聖水條 0..10。粉紅色是整滴，後面那段淺藍色是還沒滿的那一滴。"""
+    # 裁圖下半會碰到「最多：10」的粉紅色字，低於 2 滴時會被當成聖水，只看上面四成。
+    image = None if image is None else image[:max(1, round(len(image) * 0.4))]
+    pink = column_flags(image, is_elixir_pink)
+    # 白色的聖水數字蓋在第一滴上，斷口很寬。第一滴的右端是粉紅色，就代表整滴都是。
+    first = len(pink) // 10
+    if first >= 10 and all(pink[first - 10:first - 2]):
+        pink[:first] = [True] * first
     # 選中手牌時，聖水條上會畫一個白框標出那張卡的費用；框線約 4 欄，要跨過去，否則讀到的是費用。
-    ratio = fill_ratio(column_flags(image, is_elixir_pink), max_gap=6)
-    if ratio is None:
+    whole = fill_ratio(pink, max_gap=6)
+    # 滿格時中間會蓋上「聖水已滿」四個字，斷口很寬；最右邊也是粉紅色就是滿的。
+    if first >= 10 and sum(pink[-first // 2:]) >= first // 4:
+        whole = 1.0
+    part = _partial_elixir(image, whole or 0.0)
+    if whole is None and not part:
         return None
     # 量化到 0.1 費。色條本身是連續的，四捨五入只發生在最後。
-    return round(ratio * 10.0 * 10.0) / 10.0
+    return round(((whole or 0.0) + part) * 10.0 * 10.0) / 10.0
+
+
+def _partial_elixir(image, whole: float) -> float:
+    """粉紅色後面緊接著的淺藍色有多長，以整條為 1。最多一滴。"""
+    import numpy as np
+
+    rgb = as_rgb_array(image)
+    if rgb is None or rgb.shape[1] < 100:
+        return 0.0
+    # 淺藍約 (56, 70, 150)，快滿時會亮到 (150, 160, 255)；空的深藍約 (4, 50, 118)。
+    red, green, blue = np.median(rgb[:, :, :3].astype(np.int16), axis=0).T
+    light = (red >= 28) & (red < 180) & (green < 180) & (blue >= 128) & (blue - red >= 50)
+    width = light.size
+    start = int(round(whole * width))
+    if start < width // 20:
+        # 不到 1 滴：左邊是聖水滴的邊緣，不是聖水；數字 0 也蓋在這一段上。
+        first = np.flatnonzero(light[: width // 10 + 2])
+        return 0.0 if not first.size else min(0.1, (int(first[-1]) + 1) / width) - whole
+    end, gap = start, 0
+    for index in range(start, min(width, start + width // 10 + 2)):
+        if light[index]:
+            end, gap = index + 1, 0
+        else:
+            gap += 1
+            if gap > 6:
+                break
+    return min(0.1, (end - start) / width)
 
 
 def default_card_cnn_path() -> Path:

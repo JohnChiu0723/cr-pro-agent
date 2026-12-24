@@ -33,3 +33,17 @@ def test_whole_elixir_reads_as_itself(elixir):
 @pytest.mark.parametrize("elixir, cost", [(5, 3), (9, 3), (10, 5), (7, 1)])
 def test_the_selected_cards_cost_outline_is_not_the_elixir(elixir, cost):
     assert _read(elixir, cost) == elixir
+
+
+def test_real_bars_read_to_a_tenth():
+    """數字蓋在第一滴上、「最多：10」的字、費用白框、「聖水已滿」都不能讓讀數跑掉。"""
+    import cv2
+
+    strips = cv2.imread(str(ROOT / "tests/fixtures/elixir_strips.png"))[:, :, ::-1]
+    roi = load_arena(str(ROOT / "configs/arena_calibration.yaml")).elixir_roi
+    read = []
+    for top in range(0, len(strips), 50):
+        image = np.zeros((1280, 720, 3), np.uint8)
+        image[1225:1275, 150:710] = strips[top:top + 50]
+        read.append(elixir_from_image(crop(image, roi)))
+    assert read == [0.9, 1.4, 1.2, 8.1, 10.0]

@@ -10,8 +10,8 @@ from dataclasses import dataclass, field, replace
 import numpy as np
 
 from cr_agent.estimator.belief_engine import BeliefEngine
-from cr_agent.estimator.clock import multiplier
-from cr_agent.exec.humanizer import Gesture, Humanizer
+from cr_agent.estimator.clock import elixir_per_second, multiplier
+from cr_agent.exec.humanizer import Gesture, Humanizer, after_waiting
 from cr_agent.perception.badge import badge_side
 from cr_agent.perception.detector import ColorBlobUnitDetector, Detection, Detector, select_detector
 from cr_agent.perception.hp_reader import (
@@ -28,11 +28,12 @@ from cr_agent.perception.tower_level import TowerLevels
 from cr_agent.perception.tracks import DeploymentTracker
 from cr_agent.perception.deploy_clock import find_enemy_clocks
 from cr_agent.perception.opponent_plays import FLYING_SPELLS, NO_CLOCK, OpponentPlays
-from cr_agent.perception.own_units import BRAWLER_READ_AS, allowed_names, keep_possible
-from cr_agent.perception.own_valkyrie import add_own_valkyries
+from cr_agent.perception.own_units import BRAWLER_READ_AS, SPAWNS, allowed_names, keep_possible
+from cr_agent.perception.own_valkyrie import BODY_H, NAME as VALKYRIE, find_own_valkyries, with_own_valkyries
 from cr_agent.perception.unit_tracker import UnitTracker
 from cr_agent.policy.base import Policy
 from cr_agent.policy.rule_policy import MIN_DEPLOY_Y
+from cr_agent.loop.just_played import JustPlayed
 from cr_agent.estimator.opponent_elixir import collapse_swarm_plays
 from cr_agent.state.schemas import (
     ActionCommand,
@@ -56,6 +57,8 @@ REJECT_CONFIRM_S = 1.2
 REJECT_BAN_S = 8.0
 # 自己放的法術這麼久以內看到同名投射物，算自己的。
 OWN_SPELL_S = 4.0
+# 一次出幾隻的牌，落地時各站在離落點多遠（格）。和模擬相同。
+LANDING_SPOTS = {1: ((0.0, 0.0),), 3: ((0.0, 0.58), (-0.5, -0.29), (0.5, -0.29))}
 # 同一張法術要再輪回手上才能再放，這段時間內重複看到算同一發。
 SAME_SPELL_S = 6.0
 
@@ -138,9 +141,11 @@ class Engine:
         self.unit_tracker = unit_tracker if unit_tracker is not None else UnitTracker()
         self.claims = PlayClaims()
         self.opponent_plays = OpponentPlays()
-        self._clock_pool = ThreadPoolExecutor(1, thread_name_prefix="deploy-clock")
+        self._side_pool = ThreadPoolExecutor(1, thread_name_prefix="side-reads")
         self._deploy_attempts: list[dict] = []
         self._reject_until: dict[tuple, float] = {}
+        self.just_played = JustPlayed()
+        self._seen_at: float | None = None  # 目前這張畫面是什麼時候擷取的
         self.outcome: str | None = None
         self._spell_at: dict[str, float] = {}
         self._screen = "non_battle"
@@ -161,6 +166,7 @@ class Engine:
         self.opponent_plays.reset()
         self._deploy_attempts.clear()
         self._reject_until.clear()
+        self.just_played.clear()
         self._spell_at.clear()
         self.outcome = None
         self._screen = "non_battle"
@@ -174,6 +180,7 @@ class Engine:
 
     def tick_observation(self, obs: Observation) -> TickResult:
         started = time.perf_counter()
+        seen_at, self._seen_at = started if self._seen_at is None else self._seen_at, None
         if obs.screen != "battle":
             # 結算、寶箱、大廳沒有可出的牌。不記單位，也不把策略的出牌送出去。
             reset = getattr(self.policy, "reset_match", None)
@@ -181,6 +188,7 @@ class Engine:
                 reset()
             self._deploy_attempts.clear()
             self._reject_until.clear()
+            self.just_played.clear()
             quiet = Observation(
                 elapsed_s=obs.elapsed_s,
                 own_elixir=obs.own_elixir,
@@ -201,6 +209,10 @@ class Engine:
                 {"ingest": ingest_ms, "decide": 0.0, "execute": 0.0},
             )
         self._ingest(obs)
+        self._review_deploys(obs)
+        regen = elixir_per_second(multiplier(self.belief.elapsed))
+        elixir, hand = self.just_played.correct(obs.elapsed_s, obs.own_elixir, obs.hand, regen)
+        obs = replace(obs, own_elixir=elixir, hand=hand)
         ingest_ms = (time.perf_counter() - started) * 1000.0
         state = self._state_from(obs)
         decided = time.perf_counter()
@@ -232,7 +244,15 @@ class Engine:
                 gesture = self._gesture(state, action, obs)
                 if gesture is not None and self.execute and self.driver is not None:
                     driver_called = True
+                    gesture = after_waiting(gesture, time.perf_counter() - seen_at)
                     self.driver.send(gesture, pace=self.pace)
+                    card, waited = state.hand[int(action.card_slot)], time.perf_counter() - seen_at
+                    self.just_played.note(
+                        obs.elapsed_s + waited,
+                        card,
+                        min(10.0, state.own_elixir + regen * waited),
+                        self._landing(card.name, float(action.target_x), float(action.target_y)),
+                    )
             except Exception as error:
                 if self.on_execution_failure is not None:
                     try:
@@ -280,14 +300,19 @@ class Engine:
 
     def tick_frame(self, frame, elapsed_s: float, *, overtime: bool = False) -> TickResult:
         image = None if frame is None else getattr(frame, "image", None)
+        self._seen_at = time.perf_counter() - float(getattr(frame, "grab_s", 0.0) or 0.0)
         settlement = is_settlement_screen(image) if image is not None else False
-        detected_screen = detect_screen_state(image) if image is not None else "non_battle"
+        detected_screen = detect_screen_state(image, settlement) if image is not None else "non_battle"
         screen = self._hold_battle(detected_screen, settlement=settlement)
         detected = time.perf_counter()
-        # 落兵時鐘和單位偵測同時找，不多花時間。別種尺寸的畫面沒有時鐘可比，照舊用單位軌計數。
-        clocks = None
+        # 落兵時鐘、手牌聖水和我方瓦基麗，都和單位偵測同時讀，不多花時間。
+        # 別種尺寸的畫面沒有時鐘可比，照舊用單位軌計數。
+        clocks = valkyries = None
         if screen == "battle" and image is not None and getattr(image, "shape", ())[:2] == (1280, 720):
-            clocks = self._clock_pool.submit(find_enemy_clocks, image)
+            clocks = self._side_pool.submit(find_enemy_clocks, image)
+            if VALKYRIE in self.own_deck:
+                valkyries = self._side_pool.submit(find_own_valkyries, image, self._own_valkyries(elapsed_s))
+        reading = self._side_pool.submit(self._read_hud, frame)
         if screen != "battle":
             tracked = []
             fresh: list[UnitState] = []
@@ -305,7 +330,9 @@ class Engine:
             self.claims.observe(units, self.unit_tracker.held, elapsed_s)
             tracked, fresh = self.tracker.update(units)
         else:
-            detections = add_own_valkyries(self.detector.detect(frame), image, self.own_deck)
+            detections = self.detector.detect(frame)
+            if valkyries is not None:
+                detections = with_own_valkyries(detections, valkyries.result())
             units = self.unit_tracker.update(
                 keep_possible(
                     [self._unit_from_detection(frame, det) for det in detections],
@@ -357,7 +384,7 @@ class Engine:
         own_plays = collapse_swarm_plays(own_plays, spawn_counts)
         for name, evolved in by_clock or ():
             enemy_plays.append((name if name is not None and self._counts(name) else None, evolved))
-        hand, nxt, elixir = self._read_hud(frame)
+        hand, nxt, elixir = reading.result()
         hand = only_deck_cards(hand, self.own_deck)
         towers = self._read_towers(frame, elapsed_s)
         obs = Observation(
@@ -366,7 +393,7 @@ class Engine:
             hand=hand,
             overtime=overtime,
             next_card=nxt,
-            units=() if screen != "battle" else tuple(tracked),
+            units=() if screen != "battle" else self._on_field(elapsed_s, tracked, image),
             towers={} if screen != "battle" else towers,
             screen=screen,
             projectiles=() if screen != "battle" else tuple(projectiles),
@@ -378,6 +405,40 @@ class Engine:
         grab_s = 0.0 if frame is None else float(getattr(frame, "grab_s", 0.0) or 0.0)
         result.timings_ms["cap"] = grab_s * 1000.0
         return result
+
+    def _on_field(self, elapsed_s: float, tracked: list[UnitState], image) -> tuple[UnitState, ...]:
+        """給模型看的單位：死掉的不能一直留著，自己剛放下的不能等偵測器認到才算。"""
+        gone = {(unit.name, unit.x, unit.y) for unit in self.unit_tracker.gone}
+        units = tuple(unit for unit in tracked if (unit.name, unit.x, unit.y) not in gone)
+        to_screen = None if self.calibration is None else self.calibration.arena_to_screen
+        return units + self.just_played.unseen(elapsed_s, units, image, to_screen)
+
+    def _landing(self, name: str | None, x: float, y: float) -> tuple[UnitState, ...]:
+        """這張牌落地時場上多出來的單位。法術、成群的牌和出來的單位另有名字的牌，交給偵測器。"""
+        stats = None if self.catalog is None or not name else self.catalog.get(name)
+        if stats is None or stats.kind == "spell" or (stats.spawn_count > 1 and name in SPAWNS):
+            return ()
+        return tuple(
+            UnitState(
+                name=name, category="building" if stats.kind == "building" else "unit", side="ally",
+                x=x + dx, y=y + dy, hp_ratio=1.0, air=stats.air,
+            )
+            for dx, dy in LANDING_SPOTS.get(stats.spawn_count, ())
+        )
+
+    def _own_valkyries(self, elapsed_s: float) -> list[tuple[float, float]]:
+        """我方瓦基麗應該在畫面哪裡（頭頂的像素），包含剛落地和剛漏看的。"""
+        spots = [
+            ((unit.bbox[0] + unit.bbox[2] / 2) * 720, unit.bbox[1] * 1280)
+            for unit in self.unit_tracker.units
+            if unit.name == VALKYRIE and unit.side == "ally" and unit.bbox is not None
+        ]
+        if self.calibration is not None:
+            for unit in self.just_played.landed(elapsed_s):
+                if unit.name == VALKYRIE:
+                    px, py = self.calibration.arena_to_screen(unit.x, unit.y)
+                    spots.append((px, py - BODY_H))
+        return spots
 
     def _counts(self, name: str) -> bool:
         if self.catalog is None:
@@ -493,10 +554,11 @@ class Engine:
             reason=action.reason,
         )
 
-    def _review_deploys(self, state: GameState) -> None:
-        now = float(state.elapsed_s)
-        elixir = float(state.own_elixir)
-        names = {slot.name for slot in state.hand if slot.name}
+    def _review_deploys(self, seen: Observation) -> None:
+        """要看畫面上真的讀到的聖水和手牌，不是先扣過的。"""
+        now = float(seen.elapsed_s)
+        elixir = float(seen.own_elixir)
+        names = {slot.name for slot in seen.hand if slot.name}
         kept: list[dict] = []
         for attempt in self._deploy_attempts:
             if now - float(attempt["t"]) < REJECT_CONFIRM_S:
@@ -515,7 +577,6 @@ class Engine:
 
     def _play_or_hold(self, state: GameState, action: ActionCommand) -> ActionCommand:
         """落點先離開國王塔。聖水沒扣的同一張卡、同一格，短期內不再送。"""
-        self._review_deploys(state)
         if action.kind != "play" or action.card_slot is None or action.target_y is None:
             return action
         sunk = _on_own_king(action)

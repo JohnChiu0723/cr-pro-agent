@@ -2,11 +2,15 @@
 
 灰階（聖水不足）的卡面最容易認錯，所以只有亮著的牌能投票。每張牌第一次穩定出現時
 就把裁片留作模板；湊滿 8 張後改用 LiveCardClassifier，灰階也能照模板認。
+
+看過 8 張要等 25 到 75 秒，但模型訓練時一開局就知道自己的整副牌。所以先當作和上次同一副，
+穩定看到牌組外的卡才推翻。
 """
 
 from __future__ import annotations
 
 from collections import Counter
+from collections.abc import Iterable
 from pathlib import Path
 
 from cr_agent.perception.hp_reader import as_rgb_array
@@ -23,13 +27,14 @@ RELEARN_VOTES = 24
 
 
 class AutoDeckClassifier(CardClassifier):
-    def __init__(self, fallback: CardClassifier, folder: str | Path = LIVE_FOLDER) -> None:
+    def __init__(self, fallback: CardClassifier, folder: str | Path = LIVE_FOLDER,
+                 last_deck: Iterable[str] = ()) -> None:
         self.fallback = fallback
         names = sorted(path.stem for path in Path(folder).glob("*.png"))
         self.known = LiveCardClassifier(names, CardClassifier(), folder)
         # 大廳和配對畫面沒有手牌，照樣學會湊出 8 張假的牌。由主迴圈在戰鬥外關掉。
         self.learning = True
-        self.deck: tuple[str, ...] = ()
+        self.deck: tuple[str, ...] = tuple(sorted(last_deck))
         self._locked: LiveCardClassifier | None = None
         self._votes: Counter[str] = Counter()
         self._outsiders: Counter[str] = Counter()
@@ -68,6 +73,8 @@ class AutoDeckClassifier(CardClassifier):
         self._votes[name] += 1
         if self._votes[name] == VOTES:
             self._crops[name] = as_rgb_array(image).copy()
+            if name not in self.deck:
+                self.deck = ()
         if len(self._crops) < 8:
             return
         self.deck = tuple(sorted(self._crops))

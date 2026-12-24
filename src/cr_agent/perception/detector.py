@@ -299,6 +299,7 @@ class YOLODetector(Detector):
         self._graph_key = None
         self._static_in = None
         self._static_out = None
+        self._cpu_session = None  # False 代表試過、用不了
 
     def inference_settings(self) -> tuple[object, bool]:
         # .pt 強制 RTX 上的 PyTorch CUDA FP16，避免落到 CPU onnx。
@@ -453,7 +454,9 @@ class YOLODetector(Detector):
         return predictor.postprocess(preds, tensor, [bgr])
 
     def _forward(self, predictor, tensor):
-        if not self._graphs_enabled or not getattr(tensor, "is_cuda", False):
+        if not getattr(tensor, "is_cuda", False):
+            return self._forward_on_cpu(predictor, tensor)
+        if not self._graphs_enabled:
             return predictor.inference(tensor)
         key = (tuple(int(v) for v in tensor.shape), str(tensor.dtype), str(tensor.device))
         if self._graph_key != key:
@@ -469,6 +472,25 @@ class YOLODetector(Detector):
             self._reuse_error = exc
             return predictor.inference(tensor)
         return self._static_out
+
+    def _forward_on_cpu(self, predictor, tensor):
+        import os
+
+        weights = str(self.weights_path)
+        if self._cpu_session is None:
+            self._cpu_session = False
+            if weights.lower().endswith(".pt") and os.path.isfile(weights):
+                try:
+                    from cr_agent.perception.cpu_onnx import CpuSession
+
+                    self._cpu_session = CpuSession(weights, tuple(tensor.shape))
+                except Exception as exc:
+                    # 少了套件或轉檔失敗時照舊用 PyTorch，只是比較慢。
+                    self._reuse_error = exc
+                    print(f"偵測模型沒辦法改用 ONNX Runtime，照舊用 PyTorch：{exc}", flush=True)
+        if self._cpu_session and self._cpu_session.shape == tuple(tensor.shape):
+            return self._cpu_session(tensor)
+        return predictor.inference(tensor)
 
     def _capture_graph(self, predictor, tensor) -> None:
         import torch

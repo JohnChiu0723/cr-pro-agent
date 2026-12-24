@@ -952,7 +952,10 @@ def _run(args, mumu) -> int:
         trace_policy.trace_enabled = True
     belief = BeliefEngine(catalog.costs(), catalog.evo_map(), catalog.crown_table())
     classifier = build_card_classifier(root / "assets" / "cards")
-    hand_reader = LiveCardClassifier(deck, classifier) if deck else AutoDeckClassifier(classifier)
+    hand_reader = (
+        LiveCardClassifier(deck, classifier) if deck
+        else AutoDeckClassifier(classifier, last_deck=read_last_deck(last_deck))
+    )
     hud = HudReader(catalog, hand_reader)
     pure = resolve_pure_model(
         "firstlight" if type(policy).__name__ == "FirstLightPolicy" else args.policy,
@@ -985,7 +988,7 @@ def _run(args, mumu) -> int:
         pace=live,
         bc_weights=None,
         pure_model=pure,
-        own_deck=deck,
+        own_deck=deck or hand_reader.deck,
         detector=load_detector(args.detector, args.detector_conf, args.extra_detector),
     )
     if decision_trace.path is not None:

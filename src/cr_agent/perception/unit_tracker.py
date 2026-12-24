@@ -77,6 +77,19 @@ class UnitTracker:
     def units(self) -> list[UnitState]:
         return [track.unit for track in self._tracks]
 
+    @property
+    def gone(self) -> list[UnitState]:
+        """多半已經不在場上的單位。軌還留著，好讓同一隻再出現時接得上，但不該再給模型看。
+
+        12 場實戰裡，看過兩次以上的單位漏看 1 幀，約五成五會再出現；漏看 2 幀剩三成五。
+        只看過一次的多半是認錯的特效，飛行中的法術則是已經落地，漏看 1 幀都只剩兩成。
+        """
+        return [
+            track.unit
+            for track in self._tracks
+            if track.missing > (1 if track.hits > 1 and track.unit.category != "spell_projectile" else 0)
+        ]
+
     def reset(self) -> None:
         self._tracks.clear()
         self.confidences.clear()
