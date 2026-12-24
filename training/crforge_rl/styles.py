@@ -18,7 +18,8 @@ from cr_agent.policy.firstlight_v4.config import MATCH_SCALAR_NAMES
 GRID_WIDTH, OWN_ROWS = 18, 15
 SPELL_ROW = 28  # Only spells may target the enemy's back rows.
 ELIXIR = MATCH_SCALAR_NAMES.index("own_elixir_over_10")
-SELF, SCRIPTED, PAST = "self", "scripted", "past"
+REMAINING, MATCH_S = MATCH_SCALAR_NAMES.index("remaining_time_over_300000ms"), 300.0
+SELF, SCRIPTED, PAST, PUSH = "self", "scripted", "past", "push"
 
 
 @dataclass(frozen=True)
@@ -43,7 +44,14 @@ STYLES = {
     # Holds back until the bar is nearly full, so it always has an answer ready.
     "saver": Style(gate_bias=1.0, save_until=8.0),
 }
-NAMES = (SELF, PAST, *STYLES, SCRIPTED)
+# How real opponents opened 30 live matches: three quarters of their cards in the first 25
+# seconds went to the front row, one after another in the same lane, the first at 13 seconds
+# (half of them between 11 and 18). After that these seats play like the policy. The value is
+# the lane's middle column; "push" in a mix draws the lane.
+PUSHES = {"push_left": 3, "push_right": 14}
+PUSH_FROM_S, PUSH_UNTIL_S = 8.0, 28.0
+PUSH_CHANCE = 0.08  # per decision, of playing an affordable card
+NAMES = (SELF, PAST, *STYLES, PUSH, SCRIPTED)
 
 
 def parse_mix(items) -> dict[str, float]:
@@ -69,16 +77,18 @@ def draw(rng: Random, mix: dict[str, float]) -> str:
     """Draw a style. Plain self-play consumes no randomness, so old seeds replay."""
     if not mix:
         return SELF
-    return rng.choices(tuple(mix), weights=tuple(mix.values()))[0]
+    name = rng.choices(tuple(mix), weights=tuple(mix.values()))[0]
+    return rng.choice(tuple(PUSHES)) if name == PUSH else name
 
 
 def restyle(step, match_scalars, names):
-    """Redraw the gate and tile for the rows whose name is a biased style.
+    """Redraw the gate and tile for the rows whose name is a biased style or an opening push.
 
     ``step`` is a ``FirstStep``; its candidate stays, because the tile
     distribution is conditional on it. Spells keep their own aim. The returned
     step's log probabilities still describe the unstyled draw.
     """
+    step = _open_with_push(step, match_scalars, names)
     action, gate, location, legal = step.action, step.gate, step.location, step.legal
     rows = [i for i, name in enumerate(names) if name in STYLES]
     if not rows:
@@ -108,4 +118,32 @@ def restyle(step, match_scalars, names):
     result = action.clone()
     result[index, 0] = gates.to(action.dtype)
     result[index, 2] = drawn.to(action.dtype)
+    return replace(step, action=result)
+
+
+def _open_with_push(step, match_scalars, names):
+    rows = [i for i, name in enumerate(names) if name in PUSHES]
+    if not rows:
+        return step
+    device = step.action.device
+    index = torch.tensor(rows, device=device)
+    elapsed = MATCH_S * (1 - match_scalars.to(device)[index, REMAINING].float())
+    opening = elapsed < PUSH_UNTIL_S
+    ready = opening & (elapsed >= PUSH_FROM_S) & step.legal[index].bool()
+    gates = torch.where(opening, ready & (torch.rand_like(elapsed) < PUSH_CHANCE), step.action[index, 0].bool())
+
+    logits = step.location[index].float()
+    cells = torch.arange(logits.shape[1], device=device)
+    lane = torch.tensor([PUSHES[names[i]] for i in rows], device=device)[:, None]
+    front = (cells // GRID_WIDTH == OWN_ROWS - 1) & ((cells % GRID_WIDTH - lane).abs() <= 1)
+    front &= logits > torch.finfo(logits.dtype).min / 2
+    spell = (logits[:, cells // GRID_WIDTH >= SPELL_ROW] > torch.finfo(logits.dtype).min / 2).any(dim=1)
+    usable = opening & step.grid[index].bool() & front.any(dim=1) & ~spell
+    drawn = step.action[index, 2].clone()
+    if usable.any():
+        drawn[usable] = torch.multinomial(logits[usable].masked_fill(~front[usable], -torch.inf).softmax(-1), 1).squeeze(1)
+
+    result = step.action.clone()
+    result[index, 0] = gates.to(result.dtype)
+    result[index, 2] = drawn.to(result.dtype)
     return replace(step, action=result)

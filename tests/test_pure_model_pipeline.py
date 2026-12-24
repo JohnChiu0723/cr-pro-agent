@@ -146,13 +146,13 @@ class PureModelTests(unittest.TestCase):
 
     def test_a_rejected_bottom_tile_is_not_played_six_times(self):
         class Repeat:
-            def __init__(self) -> None:
-                self.n = 0
+            def __init__(self, y=2.5) -> None:
+                self.n, self.y = 0, y
 
             def choose(self, state):
                 del state
                 self.n += 1
-                return play_action(3, 9.5 if self.n % 2 else 8.5, 0.5, reason="firstlight")
+                return play_action(3, 9.5 if self.n % 2 else 8.5, self.y, reason="firstlight")
 
         catalog = Catalog(
             {
@@ -166,20 +166,23 @@ class PureModelTests(unittest.TestCase):
             CardSlot(2, "arrows", 3, True),
             CardSlot(3, "giant", 5, True),
         )
-        engine = Engine(
-            BeliefEngine({"giant": 5}),
-            Repeat(),
-            catalog,
-            detector=object(),
-            bc_weights=None,
-            pure_model=True,
-        )
-        sent = []
-        for stamp in (0.02, 1.22, 1.9, 3.22, 4.03, 5.22):
-            result = engine.tick_observation(Observation(stamp, 9.6, hand, screen="battle"))
-            if result.action.kind == "play":
-                sent.append((stamp, result.action.target_y))
-        self.assertEqual([item[1] for item in sent], [4.5])
+        # On the king tower: moved in front of it, and tried once. Behind it is a real tile.
+        for y, expected in ((2.5, [4.5]), (0.5, [0.5, 0.5])):
+            engine = Engine(
+                BeliefEngine({"giant": 5}),
+                Repeat(y),
+                catalog,
+                detector=object(),
+                bc_weights=None,
+                pure_model=True,
+            )
+            sent = []
+            for stamp in (0.02, 1.22, 1.9, 3.22, 4.03, 5.22):
+                result = engine.tick_observation(Observation(stamp, 9.6, hand, screen="battle"))
+                if result.action.kind == "play":
+                    sent.append((result.action.target_x, result.action.target_y))
+            self.assertEqual([item[1] for item in sent], expected)
+            self.assertEqual(len(set(sent)), len(sent))
         spell = Engine(
             BeliefEngine({"fireball": 4}),
             Repeat(),

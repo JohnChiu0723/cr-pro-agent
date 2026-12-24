@@ -10,7 +10,7 @@ import pytest
 import torch
 
 from training.crforge_rl.ppo_core import FirstStep
-from training.crforge_rl.styles import ELIXIR, SCRIPTED, SELF, draw, parse_mix, restyle
+from training.crforge_rl.styles import ELIXIR, PUSHES, REMAINING, SCRIPTED, SELF, draw, parse_mix, restyle
 
 ROOT = Path(__file__).resolve().parents[1]
 FLOOR = torch.finfo(torch.float32).min
@@ -80,6 +80,24 @@ def test_styles_differ_in_tempo_and_depth():
     rows = lambda action: (action[:, 2] // 18).float()
     assert rows(rush).mean() > 10 and rows(turtle).mean() < 4
     assert rows(rush).max() < 15  # never an illegal tile
+
+
+def test_push_opens_at_one_bridge_and_then_plays_like_the_policy():
+    torch.manual_seed(0)
+    assert {draw(Random(i), {"push": 1.0}) for i in range(20)} == set(PUSHES)
+    step = _step(4000, play=0.3)
+
+    def at(seconds, name="push_left"):
+        scalars = _scalars(4000, 9)
+        scalars[:, REMAINING] = 1 - seconds / 300
+        return restyle(step, scalars, [name] * 4000).action
+
+    assert not at(5)[:, 0].any()
+    early = at(12)
+    assert 0.05 < early[:, 0].float().mean() < 0.11
+    assert set((early[:, 2] // 18).tolist()) == {14} and set((early[:, 2] % 18).tolist()) == {2, 3, 4}
+    assert set((at(12, "push_right")[:, 2] % 18).tolist()) == {13, 14, 15}
+    assert (at(40) == step.action).all()
 
 
 def test_saver_holds_until_enough_elixir():

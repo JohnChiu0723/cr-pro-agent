@@ -87,6 +87,11 @@ class TickResult:
     timings_ms: dict[str, float]
 
 
+def _on_own_king(action: ActionCommand) -> bool:
+    """落點壓在己方國王塔上：中心 (9, 3)、4x4 格。"""
+    return abs(float(action.target_x or 0.0) - 9.0) < 2.0 and 1.0 <= float(action.target_y) < MIN_DEPLOY_Y
+
+
 class Engine:
     def __init__(
         self,
@@ -472,10 +477,10 @@ class Engine:
         return stats is not None and stats.kind == "spell"
 
     def _floor_deploy(self, state: GameState, action: ActionCommand) -> ActionCommand:
-        """國王塔碰撞箱會吃掉 y < 4.5 的兵。純模型也拉到塔前，法術仍可指塔。"""
+        """國王塔碰撞箱會吃掉壓在塔上的兵，拉到塔前。塔後和兩旁照放，法術仍可指塔。"""
         if action.kind != "play" or action.target_y is None or action.card_slot is None:
             return action
-        if float(action.target_y) >= MIN_DEPLOY_Y:
+        if not _on_own_king(action):
             return action
         name = state.hand[int(action.card_slot)].name
         if self._is_spell(name):
@@ -513,7 +518,7 @@ class Engine:
         self._review_deploys(state)
         if action.kind != "play" or action.card_slot is None or action.target_y is None:
             return action
-        sunk = float(action.target_y) < MIN_DEPLOY_Y
+        sunk = _on_own_king(action)
         action = self._floor_deploy(state, action)
         name = state.hand[int(action.card_slot)].name
         if not name or self._is_spell(name):

@@ -13,8 +13,8 @@ from dataclasses import dataclass
 from cr_agent.state.schemas import UnitState
 
 
-# 競技場 y 由我方底部往敵方頂部增加。實機河面約在畫面 y=560，對到這裡約 18。
-RIVER_Y = 18.0
+# 競技場 y 由我方底部往敵方頂部增加，河中線在 16。
+RIVER_Y = 16.0
 # 出牌到第一次框到人，巨人過河可以超過 4 秒。10 秒蓋得住，再舊的不拿來配新軌。
 CLAIM_WINDOW_S = 10.0
 # 只用於斷軌重連：跟這筆出牌最後一次出現的位置比，不跟最初落點比。

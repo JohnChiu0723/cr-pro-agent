@@ -1,8 +1,10 @@
-# 720x1280 畫面的起始校正。實機對一下 ROI 再打。
+# 720x1280 畫面的校正。
 # 競技場座標連續，不取整：x 0..18 左到右，y 0..32 我方底部到敵方頂部。
 # homography 留空時，用 arena_roi 做線性映射（影像 y 向下、競技場 y 向上）。
 
-arena_roi: [58, 210, 662, 1018]
+# 2026-12-24 用 8 場的草地格線量出：一格寬 34.1、高 27.37，河中線（y=16）在畫面 541。
+# 之前是沒對過實機的 [58, 210, 662, 1018]，y 會多算 1.5 到 4 格。
+arena_roi: [52.4, 102.9, 666.3, 978.8]
 slots_screen:
   - [222, 1131]
   - [359, 1131]
@@ -27,20 +29,20 @@ tower_rois:
   enemy_right: [518, 186, 602, 199]
   enemy_king: [336, 42, 460, 49]
 anchors:
-  enemy_left_princess: [3.9, 31.0]
-  enemy_right_princess: [15.0, 30.5]
-  enemy_king: [9.2, 31.5]
-  ally_left_princess: [3.4, 7.8]
-  ally_right_princess: [14.6, 7.8]
-  ally_king: [9.0, 3.8]
-  kite_left: [5.5, 8.0]
-  kite_right: [12.5, 8.0]
-  building_left: [4.0, 11.5]
-  building_right: [14.0, 11.5]
+  enemy_left_princess: [3.5, 25.5]
+  enemy_right_princess: [14.5, 25.5]
+  enemy_king: [9.0, 29.0]
+  ally_left_princess: [3.5, 6.5]
+  ally_right_princess: [14.5, 6.5]
+  ally_king: [9.0, 3.0]
+  kite_left: [5.6, 6.0]
+  kite_right: [12.5, 6.0]
+  building_left: [4.1, 9.2]
+  building_right: [13.9, 9.2]
 snap_radius: 1.25
 spread_radius: 0.85
 spread_distance: 1.3
-threat_y: 8.0
+threat_y: 6.0
 kite_cards: [ice_spirit, skeletons, ice_golem]
 building_cards: [cannon, tesla]
 device_size: [720, 1280]

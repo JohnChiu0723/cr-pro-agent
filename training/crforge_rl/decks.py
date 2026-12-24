@@ -197,6 +197,33 @@ def low_arena_pool(lowest: Mapping[str, int], resolve) -> CardPool:
     return CardPool([card for card in DEFAULT_POOL.cards if lowest[resolve(card.name)] <= LOW_ARENA_LEVEL])
 
 
+# In how many of the account's 30 live matches on 2026-12-24 the opponent showed each card,
+# read from the screen. Cards seen once are left out: some of those are misread.
+LIVE_MATCHES = 30
+LIVE_CARDS: dict[str, int] = {
+    "mini_pekka": 27, "minions": 18, "bomber": 17, "knight": 16, "valkyrie": 16, "archers": 15,
+    "giant": 14, "goblins": 13, "arrows": 12, "spear_goblins": 12, "barbarians": 11, "skeletons": 11,
+    "tombstone": 10, "goblin_cage": 8, "musketeer": 7, "mega_minion": 4, "fireball": 4, "goblin_hut": 3,
+    "bats": 3, "executioner": 3, "fisherman": 3, "firecracker": 2, "bomb_tower": 2, "zap": 2,
+    "cannon_cart": 2, "rocket": 2, "lumberjack": 2, "electro_dragon": 2, "wizard": 2,
+}
+
+
+class LivePool:
+    """Decks whose cards turn up about as often as in the account's live matches."""
+
+    def __init__(self, names):
+        self.shares = {name: count / LIVE_MATCHES for name, count in LIVE_CARDS.items() if name in names}
+
+    def sample(self, rng: Random, counts: Mapping[str, int] | None = None) -> Deck:
+        """``counts`` is ignored: these decks are meant to repeat the common cards."""
+        while True:
+            deck = [name for name, share in self.shares.items() if rng.random() < share]
+            if len(deck) == 8:
+                rng.shuffle(deck)
+                return tuple(deck)
+
+
 def sample_deck(rng: Random, counts: Mapping[str, int] | None = None) -> Deck:
     """Sample one formal-pool deck, optionally balancing by previous counts."""
     return DEFAULT_POOL.sample(rng, counts)
