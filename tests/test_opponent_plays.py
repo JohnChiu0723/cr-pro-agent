@@ -176,3 +176,14 @@ def test_unit_of_a_pictured_card_does_not_name_the_next_card_beside_it():
         return clocks, units + ([unit("giant", 2, 300, 505)] if t >= 3.0 else [])
 
     assert play(scene) == ["mini_pekka", "giant"]
+
+
+def test_the_brawler_from_a_broken_cage_is_not_a_new_card():
+    def scene(t):
+        units = [unit("goblin_brawler", 1, x=310)] if t >= 1.0 else []
+        return clock_at(t, 1.0), units + ([unit("archers", 2, x=280)] if t >= 1.3 else [])
+
+    assert play(scene) == ["archers"]
+    counter = OpponentPlays()
+    counter.update(0.0, [], [unit("goblin_brawler", 1)])
+    assert counter.has_cage

@@ -11,6 +11,7 @@ from collections import Counter
 from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 
+from cr_agent.perception.unit_tracker import BRAWLER
 from cr_agent.state.schemas import UnitState
 
 # 從第一次看到時鐘到定案的時間：同一張牌認到夠多次就提早定案，扣費才不會晚太多。
@@ -84,7 +85,7 @@ class OpponentPlays:
         now = float(elapsed_s)
         enemies = [u for u in units if u.side == "enemy" and u.bbox is not None and u.category not in _SKIP]
         for unit in enemies:
-            self.has_cage = self.has_cage or unit.name == "goblin_cage"
+            self.has_cage = self.has_cage or unit.name in ("goblin_cage", BRAWLER)
             self._released.add(RELEASES.get(unit.name, ""))
             if unit.track_id is not None:
                 self._first_seen.setdefault(unit.track_id, now)
@@ -101,7 +102,8 @@ class OpponentPlays:
         # 靠圖樣提早定案的時鐘仍要認領自己的單位，不然會算到隔壁的時鐘上。
         claiming = [clock for clock in self._clocks
                     if not clock.decided or clock.building and now - clock.first <= DECIDE_AFTER_S]
-        self._vote(claiming, enemies, now, size)
+        # 硬漢哥布林是牢籠打破後跑出來的，不是新出的牌。
+        self._vote(claiming, [unit for unit in enemies if unit.name != BRAWLER], now, size)
         plays: list[tuple[str | None, bool | None]] = []
         for clock in open_clocks:
             age = now - clock.first

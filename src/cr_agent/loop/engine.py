@@ -12,7 +12,7 @@ import numpy as np
 from cr_agent.estimator.belief_engine import BeliefEngine
 from cr_agent.estimator.clock import elixir_per_second, multiplier
 from cr_agent.exec.humanizer import Gesture, Humanizer, after_waiting
-from cr_agent.perception.badge import badge_side
+from cr_agent.perception.badge import badge_side, find_badges
 from cr_agent.perception.detector import ColorBlobUnitDetector, Detection, Detector, select_detector
 from cr_agent.perception.hp_reader import (
     DigitTemplateReader,
@@ -30,7 +30,7 @@ from cr_agent.perception.deploy_clock import find_enemy_clocks
 from cr_agent.perception.opponent_plays import FLYING_SPELLS, NO_CLOCK, OpponentPlays
 from cr_agent.perception.own_units import BRAWLER_READ_AS, SPAWNS, allowed_names, keep_possible
 from cr_agent.perception.own_valkyrie import BODY_H, NAME as VALKYRIE, find_own_valkyries, with_own_valkyries
-from cr_agent.perception.unit_tracker import UnitTracker
+from cr_agent.perception.unit_tracker import UnitTracker, trust_badges
 from cr_agent.policy.base import Policy
 from cr_agent.policy.rule_policy import MIN_DEPLOY_Y
 from cr_agent.loop.just_played import JustPlayed
@@ -307,9 +307,10 @@ class Engine:
         detected = time.perf_counter()
         # 落兵時鐘、手牌聖水和我方瓦基麗，都和單位偵測同時讀，不多花時間。
         # 別種尺寸的畫面沒有時鐘可比，照舊用單位軌計數。
-        clocks = valkyries = None
+        clocks = valkyries = badges = None
         if screen == "battle" and image is not None and getattr(image, "shape", ())[:2] == (1280, 720):
             clocks = self._side_pool.submit(find_enemy_clocks, image)
+            badges = self._side_pool.submit(find_badges, image)
             if VALKYRIE in self.own_deck:
                 valkyries = self._side_pool.submit(find_own_valkyries, image, self._own_valkyries(elapsed_s))
         reading = self._side_pool.submit(self._read_hud, frame)
@@ -333,22 +334,33 @@ class Engine:
             detections = self.detector.detect(frame)
             if valkyries is not None:
                 detections = with_own_valkyries(detections, valkyries.result())
+            deck_known = allowed_names(self.own_deck) is not None
+            units = [self._unit_from_detection(frame, det) for det in detections]
+            faint = []
+            if badges is not None:
+                if deck_known:
+                    faint = [self._unit_from_detection(frame, det) for det in getattr(self.detector, "faint", ())]
+                units, faint = trust_badges(units, faint, badges.result(), self.unit_tracker.badge_owners)
             units = self.unit_tracker.update(
-                keep_possible(
-                    [self._unit_from_detection(frame, det) for det in detections],
-                    self.own_deck,
-                    self.unit_tracker.units,
-                ),
+                keep_possible(units, self.own_deck, self.unit_tracker.units),
                 side_of_new=lambda unit: self._resolve_new(unit, elapsed_s, image),
-                trust_ally=allowed_names(self.own_deck) is not None,
+                trust_ally=deck_known,
             )
+            if badges is not None:
+                units = self.unit_tracker.follow(
+                    badges.result(),
+                    lambda unit, dx, dy: self._moved(image, unit, dx, dy),
+                    faint=keep_possible(faint, self.own_deck),
+                    side_of_new=lambda unit: self._resolve_new(unit, elapsed_s, image),
+                )
             units = self._with_side_flips(units, image)
             self.claims.observe(units, self.unit_tracker.held, elapsed_s)
             tracked, fresh = self.tracker.update(units)
         by_clock, flying = None, []
         if clocks is not None:
+            # 已經不在場上的不投票，只閃過一幀的錯名字才不會被當成對手出的牌。
             by_clock = self.opponent_plays.update(
-                elapsed_s, clocks.result(), tracked, most_elixir=self.belief.elixir_interval().high
+                elapsed_s, clocks.result(), self._not_gone(tracked), most_elixir=self.belief.elixir_interval().high
             )
             flying = self.opponent_plays.spells(elapsed_s, tracked)
         detect_ms = (time.perf_counter() - detected) * 1000.0
@@ -406,12 +418,26 @@ class Engine:
         result.timings_ms["cap"] = grab_s * 1000.0
         return result
 
+    def _not_gone(self, tracked: list[UnitState]) -> tuple[UnitState, ...]:
+        gone = {(unit.name, unit.x, unit.y) for unit in self.unit_tracker.gone}
+        return tuple(unit for unit in tracked if (unit.name, unit.x, unit.y) not in gone)
+
     def _on_field(self, elapsed_s: float, tracked: list[UnitState], image) -> tuple[UnitState, ...]:
         """給模型看的單位：死掉的不能一直留著，自己剛放下的不能等偵測器認到才算。"""
-        gone = {(unit.name, unit.x, unit.y) for unit in self.unit_tracker.gone}
-        units = tuple(unit for unit in tracked if (unit.name, unit.x, unit.y) not in gone)
+        units = self._not_gone(tracked)
         to_screen = None if self.calibration is None else self.calibration.arena_to_screen
         return units + self.just_played.unseen(elapsed_s, units, image, to_screen)
+
+    def _moved(self, image, unit: UnitState, dx: float, dy: float) -> UnitState:
+        """偵測器漏看、但等級牌還在的單位：在畫面上移了 dx、dy 像素。"""
+        if self.calibration is None or unit.bbox is None:
+            return unit
+        px, py = self.calibration.arena_to_screen(unit.x, unit.y)
+        x, y = self.calibration.screen_to_arena(px + dx, py + dy)
+        left, top, width, height = unit.bbox
+        bbox = (left + dx / 720, top + dy / 1280, width, height)
+        hp = ratio_above_bbox(image, bbox)
+        return replace(unit, x=x, y=y, bbox=bbox, hp_ratio=unit.hp_ratio if hp is None else hp)
 
     def _landing(self, name: str | None, x: float, y: float) -> tuple[UnitState, ...]:
         """這張牌落地時場上多出來的單位。法術、成群的牌和出來的單位另有名字的牌，交給偵測器。"""

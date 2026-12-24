@@ -31,6 +31,8 @@ class Detection:
 
 # 實機預設。手牌與聖水條在這個門檻以下常被看成士兵。
 DEFAULT_CONFIDENCE = 0.50
+# 信心在這個數字和門檻之間的框另外放在 faint：頭上有等級牌、確定那裡有單位時才拿來用。
+FAINT_CONFIDENCE = 0.10
 # 每次重走 ultralytics predict() 在這台 4070 上大約 20ms。固定 720×1280 的 FP16 forward
 # 收成 CUDA graph 之後，imgsz 640 的整段 detect 實測平均約 6ms。
 LIVE_IMGSZ = 640
@@ -288,6 +290,7 @@ class YOLODetector(Detector):
         self.engine_path = weights_path
         self.classes = classes
         self.threshold = threshold
+        self.faint: list[Detection] = []
         self.device = device
         self.half = half
         # 沒指定就用權重訓練時的尺寸，讀不到才用 LIVE_IMGSZ。
@@ -419,7 +422,7 @@ class YOLODetector(Detector):
         device, half = self.inference_settings()
         kwargs = {
             "source": bgr,
-            "conf": self.threshold,
+            "conf": min(self.threshold, FAINT_CONFIDENCE),
             "verbose": False,
             "device": device,
             "half": half,
@@ -446,7 +449,7 @@ class YOLODetector(Detector):
     def _reuse_predict(self, predictor, bgr):
         predictor.args.imgsz = self.imgsz
         predictor.imgsz = [self.imgsz, self.imgsz]
-        predictor.args.conf = self.threshold
+        predictor.args.conf = min(self.threshold, FAINT_CONFIDENCE)
         predictor.args.agnostic_nms = True
         predictor.batch = (["frame"], [bgr], [""])
         tensor = predictor.preprocess([bgr])
@@ -554,6 +557,7 @@ class YOLODetector(Detector):
     def detect(self, frame) -> list[Detection]:
         if self._model is None:
             self.load()
+        self.faint = []
         image = getattr(frame, "image", frame)
         if image is None:
             return []
@@ -579,9 +583,11 @@ class YOLODetector(Detector):
         names = getattr(self._model, "names", None) or getattr(result, "names", None)
         specs = specs_from_names(names) if names else list(self.classes)
         rows = self._rows_from_boxes(getattr(result, "boxes", None))
-        found = suppress_overlaps(decode_yolo(rows, specs, threshold=self.threshold))
+        found = suppress_overlaps(decode_yolo(rows, specs, threshold=min(self.threshold, FAINT_CONFIDENCE)))
         full_h, full_w = bgr.shape[:2]
-        return [self._remap_to_frame(det, origin, full_w, full_h) for det in found]
+        found = [self._remap_to_frame(det, origin, full_w, full_h) for det in found]
+        self.faint = [det for det in found if det.confidence < self.threshold]
+        return [det for det in found if det.confidence >= self.threshold]
 
 
 class TensorRTDetector(YOLODetector):
@@ -627,6 +633,11 @@ class SupplementedDetector(Detector):
             pending = self._pool.submit(self.extra.detect, frame)
             found = self.base.detect(frame)
             extra = pending.result()
+        self.faint = sorted(
+            [*getattr(self.base, "faint", ()),
+             *(d for d in getattr(self.extra, "faint", ()) if d.name in self.new_names)],
+            key=lambda d: d.confidence, reverse=True,
+        )
         added = [d for d in extra if d.name in self.new_names]
         added = [new for new in added
                  if all(d.confidence < new.confidence for d in found if _covered(d.bbox, new.bbox))]

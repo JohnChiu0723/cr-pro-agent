@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import replace
 
+from cr_agent.perception.unit_tracker import BRAWLER, BRAWLER_READ_AS
 from cr_agent.state.schemas import UnitState
 
 # 出牌後場上出現的單位，用偵測器的類別名稱。沒有列的卡只會出現自己。
@@ -45,8 +46,8 @@ SPAWNS: dict[str, tuple[str, ...]] = {
     "witch": ("skeletons",),
 }
 SAME_UNIT_TILES = 1.75
-# 偵測器沒有硬漢哥布林這一類，實機上多半把它認成火箭。
-BRAWLER_READ_AS = "rocket"
+# 我方的硬漢哥布林背對鏡頭，偵測器認成火箭或哥布林。
+OWN_BRAWLER_READ_AS = (BRAWLER_READ_AS, "goblins")
 
 
 def allowed_names(deck: Iterable[str]) -> frozenset[str] | None:
@@ -62,15 +63,15 @@ def keep_possible(units: list[UnitState], deck: Iterable[str], tracked: Iterable
     allowed = allowed_names(deck)
     if allowed is None:
         return units
-    if "goblin_brawler" in allowed and BRAWLER_READ_AS not in allowed:
-        units = [replace(unit, name="goblin_brawler", category="unit") if unit.side == "ally" and unit.name == BRAWLER_READ_AS else unit
-                 for unit in units]
     enemies = [unit for unit in tracked if unit.side == "enemy"]
-
-    def possible(unit: UnitState) -> bool:
-        if unit.side != "ally" or unit.name in allowed:
-            return True
-        return any(enemy.name == unit.name and (enemy.x - unit.x) ** 2 + (enemy.y - unit.y) ** 2 <= SAME_UNIT_TILES**2
-                   for enemy in enemies)
-
-    return [unit for unit in units if possible(unit)]
+    kept = []
+    for unit in units:
+        if unit.side == "ally" and unit.name not in allowed and not any(
+            enemy.name == unit.name and (enemy.x - unit.x) ** 2 + (enemy.y - unit.y) ** 2 <= SAME_UNIT_TILES**2
+            for enemy in enemies
+        ):
+            if BRAWLER not in allowed or unit.name not in OWN_BRAWLER_READ_AS:
+                continue
+            unit = replace(unit, name=BRAWLER, category="unit", air=False)
+        kept.append(unit)
+    return kept
