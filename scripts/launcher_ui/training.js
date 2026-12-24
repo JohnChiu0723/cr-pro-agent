@@ -605,14 +605,14 @@ class TrainingView {
     // 最近 20 輪對每種對手的勝率
     const from = history.rounds.findLastIndex(r => history.breaks.includes(r)) + 1, start = Math.max(from, history.rounds.length - WINDOW);
     for (const row of this.get("rivals").children) {
-      const part = (history.versus[row.dataset.key] || []).slice(start), won = part.reduce((a, v) => a + v[0], 0), played = part.reduce((a, v) => a + v[1], 0);
+      const part = (history.versus[row.dataset.key] || []).slice(start), won = part.reduce((a, v) => a + v[0], 0), total = part.reduce((a, v) => a + v[1], 0), played = total < 30 ? 0 : total;  // 太少局的勝率沒有意義
       const p = won / played, e = 1.96 * Math.sqrt(p * (1 - p) / played), [bar, mark] = row.children[1].children;
       row.setAttribute("aria-pressed", String(row.dataset.key === this.key));
       row.disabled = !played;
       row.children[2].textContent = played ? `${(p * 100).toFixed(1)}%` : "—";
       mark.style.left = `${played ? p * 100 : 50}%`;
       bar.style.left = `${played ? clamp(p - e, 0, 1) * 100 : 50}%`; bar.style.width = `${played ? 200 * e : 0}%`;
-      row.setAttribute("aria-label", played ? `對${row.firstChild.textContent}：${played} 局勝率 ${(p * 100).toFixed(1)}%，誤差 ${(e * 100).toFixed(1)}` : `${row.firstChild.textContent}：沒有對局`);
+      row.setAttribute("aria-label", played ? `對${row.firstChild.textContent}：${played} 局勝率 ${(p * 100).toFixed(1)}%，誤差 ${(e * 100).toFixed(1)}` : `${row.firstChild.textContent}：對局太少`);
     }
     const last = Object.values(history.versus).map(list => list.at(-1) || [0,0]), played = last.reduce((a, v) => a + v[1], 0), won = last.reduce((a, v) => a + v[0], 0);
     this.get("floor-result").textContent = played ? `上一輪 ${won} 勝 ${played - won} 敗` : "";
@@ -660,7 +660,7 @@ class TrainingView {
       row.className = `version${used ? " used" : ""}`;
       row.innerHTML = "<header><span></span><em></em></header><i><s></s><u></u><b></b></i><footer><span></span><span></span></footer>";
       const [head, bar, foot] = row.children, gain = (v.new.rate - v.base.rate) * 100;
-      head.children[0].textContent = `${v.version ? `第 ${v.version} 版` : `新版 ${v.name.replace(/^candidate-/, "")}`}${used ? "　使用中" : v.version ? "" : "　尚未採用"}`;
+      head.children[0].textContent = `${v.version ? `第 ${v.version} 版` : `新版 ${v.name.replace(/^candidate-/, "")}`}${used ? "　使用中" : v.version ? "" : "　未採用"}`;
       head.children[1].textContent = `${gain >= 0 ? "+" : "−"}${Math.abs(gain).toFixed(1)}`;
       foot.children[0].textContent = `${v.old ? `第 ${v.old} 版` : "起始模型"} ${pc(v.base.rate)}%`;
       foot.children[1].textContent = `${pc(v.new.rate)}%`;
