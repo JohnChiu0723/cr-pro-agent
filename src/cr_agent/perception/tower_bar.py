@@ -15,6 +15,11 @@ _BARS = {
     "enemy_king": (322, 428, 46, 49),
 }
 _MAX_DY, _MAX_DX = 10, 6
+# Some enemy tower skins are tall and push the bar 20 to 36 rows up. Together
+# with the search above, these shifts reach 46 rows.
+_TALL_SHIFTS = (-20, -36)
+_TALL_FRAMES = 3
+_TALL_MIN_RATIO = 0.5
 _OFFSETS = sorted(
     (
         (dy, dx)
@@ -116,9 +121,10 @@ def _shifted_boundary(
     return int(found[filled[0]]) if filled.size else 0
 
 
-def tower_bar_ratio(image_rgb: np.ndarray, name: str) -> float | None:
+def tower_bar_ratio(image_rgb: np.ndarray, name: str, shift: int = 0) -> float | None:
     """Return one visible tower's health ratio, or None for no reliable bar."""
     x0, x1, y0, y1 = _BARS[name]
+    y0, y1 = y0 + shift, y1 + shift
     if image_rgb.shape != (1280, 720, 3) or image_rgb.dtype != np.uint8:
         return None
 
@@ -198,12 +204,35 @@ class TowerBarTracker:
     def reset(self) -> None:
         self._elapsed_s: float | None = None
         self._towers = {name: _TowerState() for name in _BARS}
+        # Rows to move each bar by, and the tall-skin shift now being confirmed.
+        self._shift = {name: 0 for name in _BARS}
+        self._candidate: dict[str, tuple[int, int]] = {}
 
     def update(self, elapsed_s: float, image_rgb: np.ndarray) -> dict[str, float | None]:
         if self._elapsed_s is not None and elapsed_s < self._elapsed_s:
             self.reset()
         self._elapsed_s = elapsed_s
         return {
-            name: state.update(elapsed_s, tower_bar_ratio(image_rgb, name), king=name.endswith("king"))
+            name: state.update(elapsed_s, self._read(image_rgb, name, state), king=name.endswith("king"))
             for name, state in self._towers.items()
         }
+
+    def _read(self, image_rgb: np.ndarray, name: str, state: _TowerState) -> float | None:
+        ratio = tower_bar_ratio(image_rgb, name, self._shift[name])
+        if ratio is not None or state.value is not None or not name.startswith("enemy"):
+            self._candidate.pop(name, None)
+            return ratio
+        # Never read in this battle: the skin may be a tall one. Bars start full,
+        # so a short one up there is something else.
+        for shift in _TALL_SHIFTS:
+            ratio = tower_bar_ratio(image_rgb, name, shift)
+            if ratio is not None and ratio >= _TALL_MIN_RATIO:
+                last, count = self._candidate.get(name, (shift, 0))
+                count = count + 1 if last == shift else 1
+                self._candidate[name] = (shift, count)
+                if count < _TALL_FRAMES:
+                    return None
+                self._shift[name] = shift
+                return ratio
+        self._candidate.pop(name, None)
+        return None
