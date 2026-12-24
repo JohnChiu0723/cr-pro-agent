@@ -253,3 +253,23 @@ def test_seasonal_tower_bar_sits_higher_and_its_outline_is_not_an_empty_bar():
     image = np.zeros((1280, 720, 3), dtype=np.uint8)
     image[180:215, 130:240] = crop[..., ::-1]
     assert tower_bar_ratio(image, "enemy_left") == 1.0
+
+
+def test_tall_enemy_tower_skin_is_read_once_three_frames_agree():
+    from pathlib import Path
+
+    import cv2
+
+    from cr_agent.perception.tower_bar import TowerBarTracker
+
+    crop = cv2.imread(str(Path(__file__).parent / "fixtures" / "enemy_tall_tower_bars.png"))[..., ::-1]
+    image = np.zeros((1280, 720, 3), dtype=np.uint8)
+    image[140:215, 120:620] = crop
+    tracker = TowerBarTracker()
+    seen = [tracker.update(i * 0.3, image) for i in range(4)]
+    assert [frame["enemy_left"] for frame in seen[:2]] == [None, None]
+    for name in ("enemy_left", "enemy_right"):
+        assert seen[2][name] == seen[3][name] and seen[3][name] > 0.95
+    # The bar goes away with the tower, not up or down to another place.
+    gone = [tracker.update(1.2 + i * 0.3, np.zeros_like(image)) for i in range(12)]
+    assert gone[-1]["enemy_left"] == 0.0
