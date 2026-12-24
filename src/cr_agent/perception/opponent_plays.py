@@ -1,7 +1,7 @@
 """對手出了哪張牌：一個紅色落兵時鐘算一張。
 
 以前每一條敵方單位軌都當成一次出牌，哥布林一張牌四隻兵會扣四次費，小屋免費生的兵、
-被擋住後重新認到的兵也各扣一次。現在只在時鐘出現時扣費，牌名由時鐘旁剛出現的單位決定。
+被擋住後重新認到的兵也各扣一次。現在只在時鐘出現時扣費，牌名由時鐘後面的建築，或時鐘旁剛出現的單位決定。
 法術沒有時鐘：會飛的看它是不是從對手那邊往下飛，其餘仍由投射物那條路記。
 """
 
@@ -44,6 +44,7 @@ class _Clock:
     most: Counter = field(default_factory=Counter)
     evolved: set[str] = field(default_factory=set)
     gang_frames: int = 0
+    building: str | None = None
 
 
 class OpponentPlays:
@@ -65,7 +66,7 @@ class OpponentPlays:
     def update(
         self,
         elapsed_s: float,
-        clocks: Iterable[tuple[float, float]],
+        clocks: Iterable[tuple[float, float, str | None]],
         units: Iterable[UnitState],
         size: tuple[int, int] = (720, 1280),
         most_elixir: float = 10.0,
@@ -80,22 +81,25 @@ class OpponentPlays:
             self.has_cage = self.has_cage or unit.name == "goblin_cage"
             if unit.track_id is not None:
                 self._first_seen.setdefault(unit.track_id, now)
-        for x, y in clocks:
+        for x, y, building in clocks:
             for clock in self._clocks:
                 if now - clock.last <= SAME_CLOCK_S and abs(clock.x - x) <= SAME_CLOCK_PX and abs(clock.y - y) <= SAME_CLOCK_PX:
                     clock.last = now
                     break
             else:
-                self._clocks.append(_Clock(x, y, now, now))
+                clock = _Clock(x, y, now, now)
+                self._clocks.append(clock)
+            clock.building = clock.building or building
         open_clocks = [clock for clock in self._clocks if not clock.decided]
         self._vote(open_clocks, enemies, now, size)
         plays: list[tuple[str | None, bool | None]] = []
         for clock in open_clocks:
             age = now - clock.first
             sure = age >= DECIDE_EARLY_S and max(clock.votes.values(), default=0) >= EARLY_SIGHTINGS
-            if sure or age >= DECIDE_AFTER_S:
+            if clock.building or sure or age >= DECIDE_AFTER_S:
                 clock.decided = True
-                name, evolved = _name(clock)
+                name, evolved = (clock.building, None) if clock.building else _name(clock)
+                self.has_cage = self.has_cage or name == "goblin_cage"
                 # 小皮卡常被認成皮卡。付不起 7 滴，或出過小皮卡的對手，就當小皮卡。
                 if name == "pekka" and (self._mini_pekka or clock.votes["mini_pekka"] or most_elixir < 7.0):
                     name = "mini_pekka"
