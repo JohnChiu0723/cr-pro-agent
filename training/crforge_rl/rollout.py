@@ -680,7 +680,8 @@ def actor_main(pipe, actor, settings, scratch):
                 sampler, cache = LevelSampler(TABLES), matches[0].deck_cache
                 extras = {
                     "conditions": Conditions(settings["live_delay"], settings["live_levels"],
-                                             tuple(settings.get("delay_mix") or ()), settings.get("live_decks") or 0.),
+                                             tuple(settings.get("delay_mix") or ()), settings.get("live_decks") or 0.,
+                                             settings.get("slow_look") or 0.),
                     "levels": sampler,
                     "low_pool": low_arena_pool(sampler.lowest, cache.resolve),
                 }

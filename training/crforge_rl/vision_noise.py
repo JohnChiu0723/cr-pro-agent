@@ -34,6 +34,8 @@ class NoiseConfig:
     unit_mistaken_prob: float = 0.
     confusion_groups: tuple[tuple[str, ...], ...] = _CONFUSIONS
     unit_hp_missing_prob: float = 0.12
+    # The live tracker keeps showing a unit where it was last seen for this long after it is gone.
+    unit_ghost_s: float = 0.
     enemy_elixir_drift_std_per_sqrt_second: float = 0.11
     enemy_elixir_max_bias: float = 1.8
     # Live play charges an opponent's card only once it is recognized, up to this many seconds late, or never.
@@ -75,7 +77,7 @@ class NoiseConfig:
         )
         scales = (
             self.position_std_tiles, self.enemy_elixir_drift_std_per_sqrt_second,
-            self.enemy_elixir_max_bias, self.tower_hp_std_ratio, self.enemy_play_delay_s,
+            self.enemy_elixir_max_bias, self.tower_hp_std_ratio, self.enemy_play_delay_s, self.unit_ghost_s,
         )
         if not all(0 <= value <= 1 for value in probabilities):
             raise ValueError("noise probabilities must be in [0, 1]")
@@ -107,6 +109,7 @@ class VisionNoise:
         self._rng = Random(seed)
         self._remaining: dict[tuple[str, int], int] = {}
         self._fate: dict[tuple[str, int], str | None] = {}  # a lasting error: "" unseen, or the wrong name
+        self._shown: dict[tuple[str, int], tuple[UnitState, float]] = {}  # last view of a unit, and when
         self._last_elapsed: float | None = None
         self._elixir_bias = 0.0
         self._enemy_elixir: float | None = None
@@ -125,7 +128,17 @@ class VisionNoise:
             return self._rng.choice(others)
         return None
 
-    def _units(self, units: tuple[UnitState, ...]) -> tuple[UnitState, ...]:
+    def _ghosts(self, units, visible, elapsed: float) -> list[UnitState]:
+        """Units that are gone but still shown where they were last seen. Nearly dead ones go at once."""
+        self._shown.update({(unit.side, unit.track_id): (unit, elapsed) for unit in visible
+                            if unit.track_id is not None and unit.track_id >= 0})
+        alive = {(unit.side, unit.track_id) for unit in units}
+        self._shown = {key: (unit, seen) for key, (unit, seen) in self._shown.items()
+                       if key in alive or elapsed - seen <= self.config.unit_ghost_s
+                       and (unit.hp_ratio is None or unit.hp_ratio > .25)}
+        return [unit for key, (unit, _) in self._shown.items() if key not in alive]
+
+    def _units(self, units: tuple[UnitState, ...], elapsed: float) -> tuple[UnitState, ...]:
         config, rng = self.config, self._rng
         old, self._remaining = self._remaining, {}
         visible = []
@@ -158,6 +171,8 @@ class VisionNoise:
                 name = rng.choice(alternatives)
             hp = None if rng.random() < config.unit_hp_missing_prob else unit.hp_ratio
             visible.append(replace(unit, x=x, y=y, name=name, hp_ratio=hp))
+        if config.unit_ghost_s:
+            visible += self._ghosts(units, visible, elapsed)
         return tuple(visible)
 
     def _late_charges(self, elixir: float, elapsed: float) -> float:
@@ -219,6 +234,6 @@ class VisionNoise:
             for slot in state.hand
         )
         return replace(
-            state, units=self._units(state.units), hand=hand, opponent_elixir=interval,
+            state, units=self._units(state.units, elapsed), hand=hand, opponent_elixir=interval,
             towers={name: self._tower(tower) for name, tower in state.towers.items()},
         )

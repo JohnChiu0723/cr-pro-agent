@@ -74,6 +74,34 @@ def test_delay_mix_replaces_the_default():
     assert slow.flags == ["--live-delay", "--delay-mix", 0., 0., 1.]
 
 
+def test_slow_look_skips_some_decisions_after_waiting():
+    slow = Conditions(live_delay=True, slow_look=.28)
+    hand, looks = slow.reactions(5)[0], 0
+    for _ in range(4000):
+        looks += not hand.busy
+        assert hand(WAIT, OPEN) == WAIT
+    assert 4000 / looks == pytest.approx(1.28, abs=.02)
+    while hand.busy:
+        hand(WAIT, OPEN)
+    hand(4, OPEN)
+    assert hand.busy and slow.flags == ["--live-delay", "--slow-look", .28]
+
+
+def test_units_linger_after_they_are_gone():
+    from cr_agent.state.schemas import UnitState
+    from training.crforge_rl.vision_noise import NoiseConfig, VisionNoise
+
+    def unit(track, hp=None, x=5.):
+        return UnitState(name="giant", category="unit", side="enemy", x=x, y=5., hp_ratio=hp, track_id=track)
+
+    noise = VisionNoise(1, replace(NoiseConfig.disabled(), unit_ghost_s=1.))
+    noise._units((unit(1), unit(2, hp=.1)), 0.)
+    noise._units((unit(1, x=6.), unit(2, hp=.1)), .25)
+    for elapsed in (.5, 1., 1.25):  # the nearly dead one goes at once
+        assert [(u.track_id, u.x) for u in noise._units((), elapsed)] == [(1, 6.)]
+    assert noise._units((), 1.5) == ()
+
+
 def test_lasting_errors_stay_with_the_unit():
     from cr_agent.state.schemas import UnitState
     from training.crforge_rl.vision_noise import NoiseConfig, VisionNoise
@@ -82,7 +110,7 @@ def test_lasting_errors_stay_with_the_unit():
                   for i in range(400))
     config = replace(NoiseConfig.disabled(), unit_lost_prob=.1, unit_mistaken_prob=.2)
     noise = VisionNoise(3, config)
-    first, second = ({u.track_id: u.name for u in noise._units(units)} for _ in range(2))
+    first, second = ({u.track_id: u.name for u in noise._units(units, 0.)} for _ in range(2))
     assert first == second
     assert 20 <= 400 - len(first) <= 60
     assert 50 <= sum(name != "giant" for name in first.values()) <= 110
@@ -189,7 +217,8 @@ def test_collection_under_live_conditions(local_engine, tmp_path):
     )
     assert run.returncode == 0, run.stdout + run.stderr
     shards = [torch.load(p, weights_only=True) for p in out.glob("*.pt")]
-    assert all(s["conditions"] == {"live_delay": True, "live_levels": 1.0, "delay_mix": (), "live_decks": 0.0} for s in shards)
+    assert all(s["conditions"] == {"live_delay": True, "live_levels": 1.0, "delay_mix": (), "live_decks": 0.0,
+                                "slow_look": 0.0} for s in shards)
     states = [s for shard in shards for s in shard["states"]]
     assert len(states) == 2
     for record in states + [g for shard in shards for g in shard["base_games"]]:
