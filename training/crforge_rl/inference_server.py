@@ -75,9 +75,10 @@ def ask(pipe, rows, *, envs, learners, fresh, want, reference) -> Reply:
 
 
 class PolicyServer:
-    def __init__(self, net, reference, settings, device, autocast, load_snapshot, anchor=None):
+    def __init__(self, net, reference, settings, device, autocast, load_snapshot, anchor=None, recorder=None):
         """``reference`` plays the fixed opponent and, without an ``anchor``, is also what the learner is held to."""
         self.net, self.reference, self.anchor, self.device = net, reference, anchor, device
+        self.recorder, self.seen = recorder, None
         self.autocast = lambda: autocast(device, settings["bf16"])
         self.load_snapshot, self.snapshot, self.snapshot_path = load_snapshot, None, None
         self.envs = settings["envs"]
@@ -99,6 +100,8 @@ class PolicyServer:
                 with self.autocast():
                     self.snapshot.refresh_rollout_static_memory()
                 self.snapshot_path = picked
+        if self.recorder is not None:
+            self.recorder.start()
         self.rows = self.batches = 0
         self.busy = 0.
 
@@ -111,9 +114,10 @@ class PolicyServer:
     def _run(self, net, obs, slots, action=None, sample_rows=None, heat=None):
         state = RecurrentPolicyStateV4(hidden=self.hidden[slots], cell=self.cell[slots])
         with self.autocast():
-            step = first_distribution(net, obs, net(obs, state, validate=False), action=action,
-                                      sample_rows=sample_rows, heat=heat)
+            context = net(obs, state, validate=False)
+            step = first_distribution(net, obs, context, action=action, sample_rows=sample_rows, heat=heat)
         self.hidden[slots], self.cell[slots] = step.state.hidden.float(), step.state.cell.float()
+        self.encoded = context.encoded
         return step
 
     @torch.no_grad()
@@ -154,7 +158,10 @@ class PolicyServer:
         current, learners = rows_of(LEARNER, CURRENT), rows_of(LEARNER)
         if len(current):
             learns = (kind == LEARNER).to(device)[current]
-            step = self._run(self.net, obs.index_select(current), slots[current], heat=self._heat(learns))
+            seen = obs.index_select(current)
+            step = self._run(self.net, seen, slots[current], heat=self._heat(learns))
+            if self.recorder is not None:
+                self.seen = seen, self.encoded, step, learns, torch.div(slots[learners], 3, rounding_mode="floor")
             record(current, step)
             value = torch.stack((step.log_prob, step.gate[:, 1].exp(), step.entropy,
                                  step.candidate.gather(1, step.action[:, 1:2]).squeeze(1)), dim=1)
@@ -219,6 +226,9 @@ class PolicyServer:
                 replies = self.answer([(actor.idx, request) for actor, request in waiting])
                 for (actor, _), reply in zip(waiting, replies, strict=True):
                     actor.conn.send(reply)
+                if self.seen is not None:  # The actors already play on.
+                    self.recorder.add(*self.seen)
+                    self.seen = None
             else:
                 for a in actors:
                     if a.idx not in received and a.proc.exitcode is not None and not a.conn.poll():

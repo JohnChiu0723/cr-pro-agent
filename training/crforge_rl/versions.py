@@ -62,6 +62,24 @@ class VersionRouter(nn.Module):
             out[rows] = adapter.location(dec[rows], candidate[rows], spatial[rows])
         return out
 
+    def _each(self, before, correct):
+        """Apply ``correct(adapter, values)`` to the rows of each version."""
+        after = before
+        for adapter, index in self._groups(len(before), before.device):
+            chosen = torch.zeros(len(before), dtype=torch.bool, device=before.device)
+            chosen[index] = True
+            after = torch.where(chosen[:, None], correct(adapter, before), after)
+        return after
+
+    def advise_gate(self, batch, encoded, logits):
+        return self._each(logits, lambda adapter, x: adapter.advise_gate(batch, encoded, x))
+
+    def advise_card(self, logp, memory):
+        return self._each(logp, lambda adapter, x: adapter.advise_card(x, memory))
+
+    def advise_tile(self, logp, spatial, rows):
+        return self._each(logp, lambda adapter, x: adapter.advise_tile(x, spatial, rows))
+
     def redistribute(self, logp, delta, *, rows=None):
         for adapter, index in self._groups(len(logp), logp.device):
             chosen = torch.zeros(len(logp), dtype=torch.bool, device=logp.device)

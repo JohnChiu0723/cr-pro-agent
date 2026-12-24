@@ -125,8 +125,9 @@ def schedule(weights: Path, opponent: Opponent, pairs: int, seed: int) -> list[G
     return games
 
 
-def account_schedule(weights: Path, rival: Path, opponents, pairs: int, seed: int, live_decks: float = 0.) -> list[Game]:
-    """Battles with the account's deck, each played by ``weights`` and then by ``rival``.
+def account_schedule(weights: Path, rival: Path, opponents, pairs: int, seed: int, live_decks: float = 0.,
+                     also=()) -> list[Game]:
+    """Battles with the account's deck, each played by ``weights``, by ``rival`` and by the versions in ``also``.
 
     In every block of 4 x len(opponents) battles, each opponent model plays both seats
     with a deck and levels like the account's and with the usual wide range. A share
@@ -144,7 +145,7 @@ def account_schedule(weights: Path, rival: Path, opponents, pairs: int, seed: in
         style = rng.choice((SELF, SELF, *PUSHES)) if live else SELF
         group = f"{opponent.parent.name}/{opponent.stem} {'wide' if wide else 'live' if live else 'account'}"
         games.extend(Game(index + 1, leg, seat, spec.seed, ACCOUNT_DECK, other, player, opponent, style, group, live)
-                     for leg, player in enumerate((weights, rival)))
+                     for leg, player in enumerate((weights, rival, *also)))
     return games
 
 
@@ -153,12 +154,12 @@ def score(row) -> float | None:
 
 
 def _pairs(rows) -> dict[int, tuple[float, float]]:
-    """Scores of both games of each complete, valid pair, in pair order."""
+    """Scores of the first two games of each complete, valid pair, in pair order."""
     pairs: dict[int, dict] = {}
     for row in rows:
         pairs.setdefault(row["pair"], {})[row["leg"]] = score(row)
     return {pair: (legs[0], legs[1]) for pair, legs in sorted(pairs.items())
-            if len(legs) == 2 and None not in legs.values()}
+            if None not in (legs.get(0), legs.get(1))}
 
 
 def pair_scores(rows) -> list[float]:
@@ -408,7 +409,7 @@ def _tasks(schedules, args):
     return [(name, games) for name, games in tasks if games]
 
 
-def run(schedules, args, *, decide=None):
+def run(schedules, args, *, decide=None, legs=2):
     """Play every named schedule and return (rows by name, decision).
 
     ``decide`` sees the rows of the first n pairs, for n on a fixed grid, only once
@@ -457,7 +458,7 @@ def run(schedules, args, *, decide=None):
                 rows[item["opponent"]].append(item)
                 if decide is not None:
                     done[item["pair"]] += 1
-                    while done[prefix + 1] == 2:
+                    while done[prefix + 1] == legs:
                         prefix += 1
                     while decision is None and look <= prefix and look < args.pairs:
                         leading = [r for r in rows[item["opponent"]] if r["pair"] <= look]
@@ -582,6 +583,8 @@ def main(argv=None):
     p.add_argument("--opponents", type=Path, nargs="+", default=[],
                    help="checkpoints that play the other side of --account in turn")
     p.add_argument("--weights", type=Path, required=True, help="candidate checkpoint")
+    p.add_argument("--also", type=Path, nargs="+", default=[],
+                   help="more candidates that play the battles of --account; they do not decide an early stop")
     p.add_argument("--out", type=Path, required=True, help="JSON report")
     p.add_argument("--pairs", type=int, help="most pairs to play (default: 1200, account 1500, gauntlet 60 per opponent)")
     p.add_argument("--sequential", action="store_true", help="stop as soon as the result is clear (not for a gauntlet)")
@@ -609,7 +612,9 @@ def main(argv=None):
         p.error("a gauntlet always plays its full schedule; drop --sequential")
     if bool(args.account) != bool(args.opponents):
         p.error("--account and --opponents go together")
-    args.weights = args.weights.resolve()
+    if args.also and not args.account:
+        p.error("--also needs --account")
+    args.weights, args.also = args.weights.resolve(), [path.resolve() for path in args.also]
     if args.account:
         opponents = ()
         needed = [args.account.resolve(), *(path.resolve() for path in args.opponents)]
@@ -617,22 +622,22 @@ def main(argv=None):
         opponents = ((Opponent("versus", args.versus.resolve()),) if args.versus
                      else gauntlet(args.gauntlet.resolve()))
         needed = [o.weights for o in opponents if o.weights]
-    for path in (args.weights, *needed):
+    for path in (args.weights, *args.also, *needed):
         if not path.is_file():
             p.error(f"weights not found: {path}")
     named = {path.resolve() for path in args.see_levels}
-    if not named <= {args.weights, *needed}:
+    if not named <= {args.weights, *args.also, *needed}:
         p.error("--see-levels names a checkpoint that does not play")
-    args.see_levels = sees_levels((args.weights, *needed), named)
+    args.see_levels = sees_levels((args.weights, *args.also, *needed), named)
     if not args.out.parent.is_dir() or args.out.suffix != ".json":
         p.error("--out must be a .json file in an existing directory")
     if reason := duel.engine_unavailable_reason():
         p.error(reason)
 
-    start = perf_counter()
+    start, legs = perf_counter(), 2 + len(args.also)
     if args.account:
         schedules = {"account": account_schedule(args.weights, needed[0], needed[1:], args.pairs, args.seed,
-                                                 args.conditions.live_decks)}
+                                                 args.conditions.live_decks, args.also)}
         values, criterion = pair_gains, SAME_BATTLES
     else:
         schedules = {o.name: schedule(args.weights, o, args.pairs, args.seed) for o in opponents}
@@ -645,19 +650,21 @@ def main(argv=None):
     def decide(rows, *, final=False):
         return verdict(values(rows), criterion, final=final)
 
-    rows, accepted = run(schedules, args, decide=decide if args.sequential else None)
+    rows, accepted = run(schedules, args, decide=decide if args.sequential else None, legs=legs)
     results = []
     for opponent in opponents:
         results.append({"opponent": opponent.name, "opponent_weights": opponent.weights and str(opponent.weights),
                         "opponent_style": opponent.style} | summarize(rows[opponent.name], args.seed))
     if args.account:
         results = [{"player": str(path)} | summarize([r for r in rows["account"] if r["leg"] == leg], args.seed)
-                   for leg, path in enumerate((args.weights, needed[0]))]
+                   for leg, path in enumerate((args.weights, needed[0], *args.also))]
         results[0]["gain"] = gains(rows["account"])
+        for leg, result in enumerate(results[2:], 2):
+            result["gain"] = gains([dict(r, leg=0) if r["leg"] == leg else r for r in rows["account"] if r["leg"] in (1, leg)])
     if args.sequential:
         found = values(*rows.values())
         results[0] |= {"accepted": accepted, "log_likelihood_ratio": log_likelihood_ratio(found, criterion),
-                       "unfinished": decide(*rows.values()) is None and len(*rows.values()) < 2 * args.pairs,
+                       "unfinished": decide(*rows.values()) is None and len(*rows.values()) < legs * args.pairs,
                        "test": asdict(criterion) | {"error_rate": ERROR_RATE, "first_look": args.first_look,
                                                     "look_every": args.look_every}}
     report = {
@@ -680,10 +687,10 @@ def main(argv=None):
         rate = "no valid games" if cell["win_rate"] is None else f"{cell['win_rate']:.1%}"
         print(f"[arena] {cell.get('opponent') or cell['player']}: {cell['wins']}/{cell['valid_games']} {rate}",
               flush=True)
-    if args.account:
-        gain = results[0]["gain"]["all"]
-    if args.account and gain["pairs"]:
-        print(f"[arena] gain {gain['mean']:+.1%} +- {gain['margin_95']:.1%} in {gain['pairs']} battles", flush=True)
+    for cell in results:
+        if (gain := cell.get("gain", {}).get("all")) and gain["pairs"]:
+            print(f"[arena] gain of {Path(cell['player']).name} {gain['mean']:+.1%} +- {gain['margin_95']:.1%} "
+                  f"in {gain['pairs']} battles", flush=True)
     print(f"[arena] {report['seconds']:.0f}s", flush=True)
     if not complete:
         print("[arena] the gauntlet ran out of time; the report is partial", flush=True)
