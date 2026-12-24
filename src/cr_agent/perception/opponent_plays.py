@@ -8,7 +8,7 @@
 from __future__ import annotations
 
 from collections import Counter
-from collections.abc import Iterable
+from collections.abc import Collection, Iterable
 from dataclasses import dataclass, field
 
 from cr_agent.state.schemas import UnitState
@@ -24,6 +24,8 @@ FRESH_S = 0.7
 # 牌名至少要認到這麼多次，而且佔時鐘旁所有新單位的一半，否則寧可記成「不知道是哪張」。
 MIN_SIGHTINGS, MIN_SHARE = 2, 0.5
 # 沒有時鐘、但確實是一張牌的單位。
+# 建築和它生出來的兵。
+RELEASES = {"tombstone": "skeletons", "goblin_hut": "spear_goblins"}
 NO_CLOCK = frozenset({"miner"})
 # 從國王塔飛出來的法術。偵測常把塔倒時的皇冠當火箭、聖水殘影當箭雨，那些都不會動；
 # 敵我也常標反。真的由對手放的一定往我方飛，也就是 y 變小。
@@ -52,6 +54,7 @@ class OpponentPlays:
         self._clocks: list[_Clock] = []
         self._first_seen: dict[int, float] = {}
         self.has_cage = False
+        self._released: set[str] = set()
         self._mini_pekka = False
         # 牌名 -> [最近看到的時間, 最高的 y, 已經算過]
         self._flights: dict[str, list] = {}
@@ -61,6 +64,7 @@ class OpponentPlays:
         self._first_seen.clear()
         self._flights.clear()
         self.has_cage = False
+        self._released: set[str] = set()
         self._mini_pekka = False
 
     def update(
@@ -79,6 +83,7 @@ class OpponentPlays:
         enemies = [u for u in units if u.side == "enemy" and u.bbox is not None and u.category not in _SKIP]
         for unit in enemies:
             self.has_cage = self.has_cage or unit.name == "goblin_cage"
+            self._released.add(RELEASES.get(unit.name, ""))
             if unit.track_id is not None:
                 self._first_seen.setdefault(unit.track_id, now)
         for x, y, building in clocks:
@@ -98,7 +103,8 @@ class OpponentPlays:
             sure = age >= DECIDE_EARLY_S and max(clock.votes.values(), default=0) >= EARLY_SIGHTINGS
             if clock.building or sure or age >= DECIDE_AFTER_S:
                 clock.decided = True
-                name, evolved = (clock.building, None) if clock.building else _name(clock)
+                name, evolved = (clock.building, None) if clock.building else _name(clock, self._released)
+                self._released.add(RELEASES.get(name, ""))
                 self.has_cage = self.has_cage or name == "goblin_cage"
                 # 小皮卡常被認成皮卡。付不起 7 滴，或出過小皮卡的對手，就當小皮卡。
                 if name == "pekka" and (self._mini_pekka or clock.votes["mini_pekka"] or most_elixir < 7.0):
@@ -149,9 +155,13 @@ class OpponentPlays:
             clocks[index].gang_frames += counts["goblins"] >= 2 and counts["spear_goblins"] >= 2
 
 
-def _name(clock: _Clock) -> tuple[str | None, bool | None]:
+def _name(clock: _Clock, released: Collection[str] = ()) -> tuple[str | None, bool | None]:
     # 剛冒出來的優先；都沒有時才看原本就在旁邊的，可能是接回舊軌的同名單位。
     votes = clock.votes or clock.old_votes
+    # 建築生出來的兵也是新單位。旁邊還有別的牌時，不讓它們決定牌名。
+    others = Counter({name: count for name, count in votes.items() if name not in released})
+    if max(others.values(), default=0) >= MIN_SIGHTINGS:
+        votes = others
     if not votes:
         return None, None
     name, sightings = votes.most_common(1)[0]
