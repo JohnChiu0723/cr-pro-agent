@@ -89,7 +89,7 @@ def restyle(step, match_scalars, names):
     step's log probabilities still describe the unstyled draw.
     """
     step = _open_with_push(step, match_scalars, names)
-    action, gate, location, legal = step.action, step.gate, step.location, step.legal
+    action = step.action
     rows = [i for i, name in enumerate(names) if name in STYLES]
     if not rows:
         return step
@@ -97,8 +97,16 @@ def restyle(step, match_scalars, names):
     styles = [STYLES[names[i]] for i in rows]
     column = lambda values: torch.tensor(values, dtype=torch.float32, device=action.device)
     held = match_scalars.to(action.device)[index, ELIXIR].float() * 10 < column([s.save_until for s in styles])
+    return redraw(step, index, column([s.gate_bias for s in styles]), column([s.row_bias for s in styles]), held)
 
-    play = gate[index, 1].float() + column([s.gate_bias for s in styles])
+
+def redraw(step, index, gate_bias, row_bias, held, cell_bias=0.):
+    """Draw the gate and tile of the rows ``index`` again. The biases have one value per row.
+
+    ``held`` rows play nothing. ``cell_bias`` is added per arena cell.
+    """
+    action, gate, location, legal = step.action, step.gate, step.location, step.legal
+    play = gate[index, 1].float() + gate_bias
     chance = torch.sigmoid(play - gate[index, 0].float())
     gates = (torch.rand_like(chance) < chance) & legal[index].bool() & ~held
 
@@ -107,7 +115,7 @@ def restyle(step, match_scalars, names):
     depth = rows_ahead.clamp(max=OWN_ROWS - 1).float()
     logits = location[index].float()
     blocked = logits <= torch.finfo(logits.dtype).min / 2
-    logits = (logits + column([s.row_bias for s in styles])[:, None] * depth).masked_fill(blocked, -torch.inf)
+    logits = (logits + row_bias[:, None] * depth + cell_bias).masked_fill(blocked, -torch.inf)
     # Cards without a tile have nothing to sample; keep theirs.
     spell = (~blocked[:, rows_ahead >= SPELL_ROW]).any(dim=1)
     usable = step.grid[index].bool() & torch.isfinite(logits).any(dim=1) & ~spell

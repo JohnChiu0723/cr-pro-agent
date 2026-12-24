@@ -1,0 +1,230 @@
+"""A fixed exam against opponents, playing styles and decks that training never uses.
+
+The usual comparison plays the opponents that a version trained against, so it cannot
+tell a stronger player from one that only learned those opponents. Here nothing on the
+other side has been a training opponent. Every version plays the same battles once, its
+results are kept, and any two versions are then compared battle by battle.
+
+DO NOT TRAIN ON ANYTHING IN THIS FILE, and do not tune settings on its results: it is a
+report card and a veto. Bump VERSION after any change; reports of different exams are
+never compared.
+
+The limits: the four networks come from one outside project, as does the network that our
+training started from, so their habits may be related. The decks are lists that people
+play, but a network plays them.
+"""
+
+from __future__ import annotations
+
+import argparse
+from dataclasses import asdict
+import hashlib
+import json
+from pathlib import Path
+import random
+from time import perf_counter
+
+import torch
+
+from . import duel
+from .arena import MODELS, Game, _digest, gains, run, score, sees_levels, summarize
+from .evaluate import evaluation_schedule
+from .live_conditions import Conditions, Levels
+from .styles import ELIXIR, GRID_WIDTH, MATCH_S, MATCH_SCALAR_NAMES, REMAINING, SELF, redraw
+from .vision_noise import NoiseConfig
+
+VERSION = 1
+SEED = 9000  # Offset in the evaluation seeds; the comparisons use 7000 to 7999.
+BATTLES = 864  # 288 hold every opponent x deck x seat x view once.
+ENEMY_UPPER = MATCH_SCALAR_NAMES.index("enemy_elixir_upper_over_10")
+ENEMY_UNSURE = MATCH_SCALAR_NAMES.index("enemy_elixir_uncertainty_over_10")
+
+# The account's deck and levels on 2026-12-24, copied so that the exam stays the same.
+DECK = ("minions", "skeletons", "goblin_cage", "arrows", "fireball", "giant", "musketeer", "valkyrie")
+CARD_LEVELS, TOWER, KING = (3, 6, 5, 5, 5, 6, 5, 6), 2, 4
+# From 326 live plays: a card comes down 1, 2 or 3 decisions after it is chosen.
+CONDITIONS = Conditions(live_delay=True, delay_mix=(.02, .67, .31))
+
+# Lists that several players had card for card at 600 to 2000 trophies in November 2026
+# (trophycoach.com, arena 3 to 6 guides), and the arena 3 list of skycoach.gg. The most
+# common one is left out because training knows it (decks.USER_DECK).
+DECKS = (
+    ("battle_ram", "cannon", "valkyrie", "mini_pekka", "archers", "minions", "skeletons", "arrows"),
+    ("giant", "goblin_hut", "barbarians", "valkyrie", "mini_pekka", "mega_minion", "tombstone", "fireball"),
+    ("giant", "mega_minion", "bomber", "mini_pekka", "archers", "spear_goblins", "fireball", "goblin_cage"),
+    ("battle_ram", "cannon", "musketeer", "knight", "bomber", "skeletons", "fireball", "arrows"),
+    ("giant", "valkyrie", "musketeer", "mini_pekka", "mega_minion", "knight", "goblin_hut", "goblin_cage"),
+    ("battle_ram", "barbarians", "cannon", "knight", "mega_minion", "mini_pekka", "tombstone", "fireball"),
+    ("giant", "wizard", "mini_pekka", "archers", "minions", "skeletons", "cannon", "fireball"),
+    ("battle_ram", "wizard", "barbarians", "valkyrie", "mini_pekka", "skeleton_dragons", "inferno_tower", "rocket"),
+    ("hog_rider", "musketeer", "cannon", "knight", "skeletons", "electro_spirit", "fireball", "arrows"),
+    ("giant", "battle_ram", "wizard", "valkyrie", "barbarians", "mini_pekka", "mega_minion", "goblin_cage"),
+    ("hog_rider", "goblin_barrel", "witch", "wizard", "valkyrie", "mini_pekka", "skeleton_army", "baby_dragon"),
+    ("pekka", "battle_ram", "hog_rider", "wizard", "valkyrie", "barbarians", "mini_pekka", "skeleton_dragons"),
+)
+# hog26.pt only knows hog cycle.
+HOG_DECKS = (DECKS[8], ("hog_rider", "musketeer", "cannon", "knight", "skeletons", "electro_spirit", "fireball", "zap"))
+EPICS, EPIC_LEVEL = frozenset(("goblin_barrel", "witch", "skeleton_army", "baby_dragon", "pekka")), 6
+
+# (network, style). With 6 workers each one meets a single kind and loads a single opponent.
+KINDS = (("general", SELF), ("il", SELF), ("hog26", SELF),
+         ("everlight", "punish"), ("everlight", "one_lane"), ("everlight", "late"))
+# How many levels the opponent's towers are ahead: 2 to 4 in the live matches. The three
+# weaker networks lose nearly every battle at 2.
+LEADS, WEAK_LEADS = ((2, 3, 4), (.3, .4, .3)), ((3, 4), (.5, .5))
+
+LANES = {"one_lane_left": 0, "one_lane_right": 1}
+STYLES = ("punish", "late", *LANES)
+LATE_FROM_S = 120.
+
+
+def restyle(step, match_scalars, names):
+    """Redraw the gate and tile of the rows whose name is one of this exam's styles.
+
+    ``punish`` waits with a full bar and attacks at the bridge once the enemy has spent
+    its elixir. ``late`` hardly plays for two minutes and then attacks without pause.
+    ``one_lane`` puts everything into the same lane all battle.
+    """
+    rows = [i for i, name in enumerate(names) if name in STYLES]
+    if not rows:
+        return step
+    device = step.action.device
+    index = torch.tensor(rows, device=device)
+    scalars = match_scalars.to(device)[index].float()
+    is_style = lambda *style: torch.tensor([names[i] in style for i in rows], device=device)
+    punish, late, lane = is_style("punish"), is_style("late"), is_style(*LANES)
+
+    enemy = 10 * (scalars[:, ENEMY_UPPER] - scalars[:, ENEMY_UNSURE] / 2)
+    attack = (punish & (enemy <= 4)) | (late & (MATCH_S * (1 - scalars[:, REMAINING]) >= LATE_FROM_S))
+    defend = (punish | late) & ~attack
+    gate_bias = 2. * attack + .3 * lane - .7 * (late & defend)
+    row_bias = .35 * attack - .25 * defend
+    save_until = 9. * (punish & defend) + 7. * (late & defend)
+
+    cells = torch.arange(step.location.shape[1], device=device)
+    side = torch.tensor([LANES.get(names[i], 0) for i in rows], device=device)[:, None]
+    other_lane = lane[:, None] & ((cells % GRID_WIDTH >= GRID_WIDTH // 2) != side)
+    return redraw(step, index, gate_bias, row_bias, 10 * scalars[:, ELIXIR] < save_until, -8. * other_lane)
+
+
+def battles(weights: Path, count: int = BATTLES) -> list[Game]:
+    """The exam for one version. A shorter one is the beginning of a longer one."""
+    games = []
+    for index, spec in enumerate(evaluation_schedule(2 * count, SEED)[::2]):
+        rng = random.Random(f"exam-{VERSION}-{index}")
+        turn, kind = divmod(index, len(KINDS))
+        network, style = KINDS[kind]
+        other = HOG_DECKS[turn // 4 % 2] if network == "hog26" else DECKS[turn % len(DECKS)]
+        seat, noisy = divmod((turn + turn // len(DECKS)) % 4, 2)
+
+        ahead = rng.choices((0, 1, 2), (.5, .3, .2))[0]
+        lead = rng.choices(*(WEAK_LEADS if style == SELF else LEADS))[0]
+        tower = TOWER + ahead + lead
+        cards = tuple(max(tower + rng.choices((-1, 0, 1), (.3, .5, .2))[0], EPIC_LEVEL if card in EPICS else 1)
+                      for card in other)
+        levels = Levels(TOWER + ahead, tuple(level + ahead for level in CARD_LEVELS), KING + ahead), Levels(tower, cards)
+        group = f"{network}{'' if style == SELF else ' ' + style}|{'live' if noisy else 'clean'} view|lead {lead}"
+        if style == "one_lane":
+            style = rng.choice(tuple(LANES))
+        games.append(Game(index + 1, 0, seat, spec.seed, DECK, other, weights, MODELS / f"{network}.pt", style, group,
+                          levels=levels, noise=(bool(noisy), False)))
+    return games
+
+
+def fingerprint() -> str:
+    """Identify everything about the exam except who sits it."""
+    engine = (duel.TABLES / "build.properties").read_text(encoding="utf-8", errors="replace")
+    games = [(g.pair, g.seat, g.seed, g.deck, g.other, g.b.name, g.style, [asdict(side) for side in g.levels], g.noise)
+             for g in battles(Path("version.pt"))]
+    parts = [VERSION, games, asdict(CONDITIONS), asdict(NoiseConfig.live()), duel.DECISION_TICKS, engine,
+             {name: _digest(MODELS / f"{name}.pt") for name, _ in KINDS}]
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
+def by_factor(rows) -> dict[str, list]:
+    """The rows under each opponent, view and level lead."""
+    result = {"all": list(rows)}
+    for row in rows:
+        for part in row["group"].split("|"):
+            result.setdefault(part, []).append(row)
+    return result
+
+
+def compare(new, old) -> dict:
+    """How much better ``new`` did than ``old`` in the battles both have finished."""
+    result = {}
+    old = {row["pair"]: row for row in old}
+    both = [row for row in new if row["pair"] in old]
+    for name, rows in by_factor(both).items():
+        legs = [dict(row, leg=0) for row in rows] + [dict(old[row["pair"]], leg=1) for row in rows]
+        result[name] = gains(legs)["all"]
+    return result
+
+
+def sit(weights: Path, args, exam: str) -> dict:
+    """Play the battles that this version has not played yet and return its report."""
+    sees = weights in args.see_levels
+    out = args.out_dir / f"{_digest(weights)[:12]}{'-sees-levels' if sees else ''}.json"
+    report = json.loads(out.read_text(encoding="utf-8")) if out.is_file() else {"fingerprint": exam, "rows": []}
+    if report["fingerprint"] != exam:
+        raise ValueError(f"{out} belongs to another exam; choose a new --out-dir")
+    done = {row["pair"] for row in report["rows"]}
+    todo = [game for game in battles(weights, args.pairs) if game.pair not in done]
+    if todo:
+        start = perf_counter()
+        rows, _ = run({"exam": todo}, args)
+        report["rows"] = sorted(report["rows"] + rows["exam"], key=lambda row: row["pair"])
+        report |= {"weights": str(weights), "sees_levels": sees, "seconds": report.get("seconds", 0) + perf_counter() - start}
+        out.write_text(json.dumps(report, allow_nan=False) + "\n", encoding="utf-8")
+    return report | {"rows": [row for row in report["rows"] if row["pair"] <= args.pairs]}
+
+
+def main(argv=None):
+    p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    p.add_argument("weights", type=Path, nargs="+", help="versions to examine; the first is what the others are compared with")
+    p.add_argument("--battles", type=int, default=BATTLES, dest="pairs", help=f"battles per version (default: {BATTLES})")
+    p.add_argument("--out-dir", type=Path, required=True, help="keeps one report per version; finished battles are not replayed")
+    p.add_argument("--see-levels", type=Path, nargs="+", default=[], metavar="CHECKPOINT",
+                   help="which versions learned to see tower levels, besides those next to a view.json")
+    p.add_argument("--minutes", type=float, help="stop each version after this long; run again to finish it")
+    p.add_argument("--workers", type=int, default=6)
+    p.add_argument("--envs", type=int, default=48, help="battles per worker")
+    p.add_argument("--device")
+    args = p.parse_args(argv)
+    if min(args.pairs, args.workers, args.envs) < 1 or args.pairs > BATTLES or (args.minutes or 1) <= 0:
+        p.error(f"counts must be positive and --battles at most {BATTLES}")
+    versions = list(dict.fromkeys(path.resolve() for path in args.weights))
+    named = {path.resolve() for path in args.see_levels}
+    if not named <= set(versions):
+        p.error("--see-levels names a checkpoint that is not examined")
+    for path in versions:
+        if not path.is_file():
+            p.error(f"weights not found: {path}")
+    if reason := duel.engine_unavailable_reason():
+        p.error(reason)
+    args.see_levels, args.conditions, args.seed = sees_levels(versions, named), CONDITIONS, SEED
+    args.first_look, args.look_every = args.pairs, args.pairs
+    args.out_dir.mkdir(parents=True, exist_ok=True)
+
+    exam, summary, first = fingerprint(), [], None
+    for path in versions:
+        rows = sit(path, args, exam)["rows"]
+        first = first or rows
+        found = {name: sum(map(score, valid)) / len(valid) for name, part in by_factor(rows).items()
+                 if (valid := [row for row in part if score(row) is not None])}
+        whole = summarize(rows, SEED)
+        summary.append({"weights": str(path), "complete": len(rows) == args.pairs, "score": found, "against_first": None
+                        if rows is first else compare(rows, first),
+                        **{key: whole[key] for key in ("valid_games", "faults", "stats_by_side")}})
+        print(f"[exam] {path.parent.name}/{path.stem}: {found.get('all', 0):.1%} of {whole['valid_games']} battles"
+              f"{'' if summary[-1]['complete'] else ' (not finished)'}", flush=True)
+        for name, gain in (summary[-1]["against_first"] or {}).items():
+            if gain["pairs"]:
+                print(f"[exam]   {name:<20} {gain['mean']:+6.1%} +- {gain['margin_95']:.1%} in {gain['pairs']}", flush=True)
+        (args.out_dir / "summary.json").write_text(json.dumps({"fingerprint": exam, "versions": summary}) + "\n",
+                                                   encoding="utf-8")
+    return 0 if all(entry["complete"] for entry in summary) else 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
