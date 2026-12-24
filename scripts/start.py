@@ -363,6 +363,21 @@ def find_running_trainer(
     return None
 
 
+SHELL_RE = re.compile(r'^"?[^"]*?\b(?:bash|sh|powershell|pwsh|cmd|rg|grep|findstr)(?:\.exe)?"?(?:\s|$)', re.IGNORECASE)
+TRAINING_RE = re.compile(
+    r'(?:^|[\s/\\"])(?:train_lookahead|train_overnight|train_ppo)\.py(?=\s|"|$)'
+    r"|(?:^|\s)training\.crforge_rl\.(?:train_ppo|arena)(?=\s|$)", re.IGNORECASE)
+
+
+def find_any_training(processes: list[tuple[int, str]] | None = None) -> int | None:
+    """任何模擬訓練或正式比較正在跑就回傳 PID。兩個訓練同時跑會用光記憶體。"""
+    entries = list_process_commands() if processes is None else processes
+    for pid, line in entries:
+        if pid != os.getpid() and not SHELL_RE.match(line) and TRAINING_RE.search(line):
+            return pid
+    return None
+
+
 def read_eval_summary(path: Path | str, *, read_text=None) -> dict:
     """讀 evaluation JSON；不載入任何模型。"""
     data = json.loads(read_text(Path(path)) if read_text else Path(path).read_text(encoding="utf-8"))
@@ -565,6 +580,9 @@ def _run_or_refuse_training(hours: float, *, root: Path | str | None = None) -> 
     pid = find_running_trainer(TRAIN_OUT, root=root)
     if pid is not None:
         print(f"已有 train_lookahead.py 正在對同一個 --out 執行（PID {pid}），拒絕重複啟動。", flush=True)
+        return 1
+    if pid := find_any_training():
+        print(f"已有其他模擬訓練或正式比較在執行（PID {pid}），兩個同時跑會用光記憶體，拒絕啟動。", flush=True)
         return 1
     return run_command(build_train_command(hours), root=root)
 

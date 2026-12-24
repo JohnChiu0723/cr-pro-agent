@@ -57,7 +57,7 @@ def first_distribution(net, batch, context, *, action=None, sample_rows=None, he
     )
     candidates = shadow.candidate_mask()
     legal = candidates.any(dim=-1)
-    gate = _distribution(net.gate_head(context.policy_context),
+    gate = _distribution(net.gate_logits(batch, context),
                          mask=torch.stack((torch.ones_like(legal), legal), dim=1),
                          temperature=1., validate=False)
     dec = net._decoder_context(net.decoder_initial(context.policy_context), context.encoded)
@@ -290,7 +290,15 @@ def save_training(path, net, critic, policy_opt, critic_opt, iteration, settings
         export_policy(net, export)
 
 
+def save_critic(path, critic, critic_opt, iteration):
+    """Update the critic and the counter in a training checkpoint. Its policy stays."""
+    payload = torch.load(path, map_location="cpu", weights_only=True)
+    atomic_save(payload | {"critic": cpu_state(critic), "critic_optimizer": critic_opt.state_dict(),
+                           "iteration": iteration, "torch_rng": torch.get_rng_state()}, path)
+
+
 def load_training(path, net, critic, policy_opt, critic_opt, *, expected_base=None, expected_trainable=None):
+    """Without ``net`` and ``policy_opt`` only the critic is restored."""
     # Only the trainer's own local checkpoints are trusted here.
     payload = torch.load(path, map_location="cpu", weights_only=True)
     if payload["version"] != 1:
@@ -301,8 +309,9 @@ def load_training(path, net, critic, policy_opt, critic_opt, *, expected_base=No
     if expected_trainable is not None and payload["settings"].get("trainable", "all") != expected_trainable:
         raise ValueError(f"--trainable {expected_trainable!r} does not match checkpoint trainable "
                          f"{payload['settings'].get('trainable', 'all')!r}")
-    net.load_state_dict(payload["model_state_dict"])
+    if net is not None:
+        net.load_state_dict(payload["model_state_dict"])
+        policy_opt.load_state_dict(payload["policy_optimizer"])
     critic.load_state_dict(payload["critic"])
-    policy_opt.load_state_dict(payload["policy_optimizer"])
     critic_opt.load_state_dict(payload["critic_optimizer"])
     return payload

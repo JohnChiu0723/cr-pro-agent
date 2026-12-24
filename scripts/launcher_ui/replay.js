@@ -1,6 +1,6 @@
 "use strict";
 
-/* 示範對局的播放器。同一份影格同時餵給主控台的場景、訓練頁的棋盤與時間帶。 */
+/* 示範對局的播放器。同一份影格同時餵給主控台的場景、示範頁的棋盤與時間帶。 */
 class ArenaReplay {
   constructor(view) {
     this.view = view;
@@ -72,7 +72,7 @@ class ArenaReplay {
   }
 
   active(page, hidden) {
-    const board = page === "training" && !hidden;
+    const board = page === "demo" && !hidden;
     this.onHome = page === "lobby" && !hidden;
     this.home.active(this.onHome);
     this.board.active(board);
@@ -106,8 +106,10 @@ class ArenaReplay {
     const last = this.lastNow;
     this.lastNow = now;
     if (!this.playing || !this.frames.length || last == null) return;
-    this.seconds += Math.min(.1, Math.max(0, (now - last) / 1000)) * this.speed;
     const end = this.frames.at(-1);
+    // 錄製比播放慢時放慢速度，跟著新影格走，不要一頓一頓
+    const pace = this.working() && end.result == null ? Math.min(1, Math.max(0, end.seconds - this.seconds) / 1.5) : 1;
+    this.seconds += Math.min(.1, Math.max(0, (now - last) / 1000)) * this.speed * pace;
     if (this.seconds >= end.seconds) {
       if (this.onHome && !this.working() && this.seconds > end.seconds + 3) {
         this.seconds = 0;  // 主控台循環播放，結尾停三秒
@@ -127,7 +129,8 @@ class ArenaReplay {
     this.starting = true;
     this.permissions();
     try {
-      await this.view.api("spectate", {speed:this.speed});
+      const started = await this.view.api("spectate", {speed:this.speed});
+      if (started.single) this.view.notify("訓練正在進行，這次只錄一場，錄製會比實際時間慢。");
       this.follow = true;
       this.playing = true;
       this.get("board-empty").textContent = "準備示範中";
@@ -234,9 +237,9 @@ class ArenaReplay {
     const outcome = this.get("replay-result");
     outcome.textContent = results[frame.result] || "";
     outcome.hidden = !outcome.textContent;
-    const model = frame.round ? `第 ${frame.round} 輪模型` : "起始模型";
-    this.get("replay-label").textContent = `${model}自己對打`;
-    this.get("scene-label").textContent = `示範對局　${model}　${time}`;
+    const [blue, red] = frame.models || Array(2).fill(frame.round ? `第 ${frame.round} 輪模型` : "起始模型");
+    this.get("replay-label").textContent = frame.models ? `藍方是${blue}，紅方是${red}` : `${blue}自己對打`;
+    this.get("scene-label").textContent = `示範對局　${blue === red ? blue : `${blue}對${red}`}　${time}`;
     this.get("scene-score").textContent = `紅 ${frame.crowns[1]} : ${frame.crowns[0]} 藍`;
     frame.sides.forEach((side, i) => {
       const target = names[i];
