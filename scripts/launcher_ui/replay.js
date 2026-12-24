@@ -106,8 +106,10 @@ class ArenaReplay {
     const last = this.lastNow;
     this.lastNow = now;
     if (!this.playing || !this.frames.length || last == null) return;
-    this.seconds += Math.min(.1, Math.max(0, (now - last) / 1000)) * this.speed;
     const end = this.frames.at(-1);
+    // 錄製比播放慢時放慢速度，跟著新影格走，不要一頓一頓
+    const pace = this.working() && end.result == null ? Math.min(1, Math.max(0, end.seconds - this.seconds) / 1.5) : 1;
+    this.seconds += Math.min(.1, Math.max(0, (now - last) / 1000)) * this.speed * pace;
     if (this.seconds >= end.seconds) {
       if (this.onHome && !this.working() && this.seconds > end.seconds + 3) {
         this.seconds = 0;  // 主控台循環播放，結尾停三秒
@@ -127,7 +129,8 @@ class ArenaReplay {
     this.starting = true;
     this.permissions();
     try {
-      await this.view.api("spectate", {speed:this.speed});
+      const started = await this.view.api("spectate", {speed:this.speed});
+      if (started.single) this.view.notify("訓練正在進行，這次只錄一場，錄製會比實際時間慢。");
       this.follow = true;
       this.playing = true;
       this.get("board-empty").textContent = "準備示範中";

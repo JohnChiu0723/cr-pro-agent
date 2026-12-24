@@ -481,11 +481,16 @@ class Launcher:
                 return {"job": self.job_view(job)}
             if skip:
                 raise Failure(409, "示範尚未啟動，請先按開始示範。")
+            if self.active("live", "dry-run") or any(RUN_LIVE.search(line) for _, line in self.processes or []):
+                raise Failure(409, "對戰正在進行，錄示範會拖慢反應，請打完再開始。")
+            # Training needs the processor more: record a single game, only on time nothing else wants.
+            gentle = ["--games", "1", "--gentle"] if self.trainer() or self.active("train", "real-train") else []
             replay = self.store / "spectate"
             replay.mkdir(parents=True, exist_ok=True)
             (replay / "speed").write_text(str(speed), encoding="ascii")
             return {"job": self.launch(name, [sys.executable, str(CODE_ROOT / "scripts/launcher_spectate.py"),
-                                              "--root", str(self.root), "--assets-root", str(self.root)])}
+                                              "--root", str(self.root), "--assets-root", str(self.root), *gentle]),
+                    "single": bool(gentle)}
         if self.processes is None and name in ("train", "real-train", "play"):
             raise Failure(503, "正在確認現有工作，等幾秒後再試。")
         sim = self.trainer() or self.active("train")
@@ -506,6 +511,8 @@ class Launcher:
                 return {"warnings": self.conflicts()}
             if not confirmed and (warnings := self.conflicts()):
                 raise Failure(409, "".join(warnings), code="confirm_training")
+            if demo := self.active("spectate"):  # 錄示範會搶處理器，拖慢對戰反應
+                self.stop_path(demo["id"]).touch()
             # "best" 交給 start.py 解析，才會帶上 --follow-training、局間自動換新版。
             return {"job": self.launch(mode, start.build_run_live_command(self.config(), mode, root=self.root))}
         if name == "train":

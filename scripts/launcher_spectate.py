@@ -52,7 +52,7 @@ def run(args):
         kernel = ctypes.windll.kernel32
         kernel.GetCurrentProcess.restype = ctypes.c_void_p
         kernel.SetPriorityClass.argtypes = (ctypes.c_void_p, ctypes.c_ulong)
-        kernel.SetPriorityClass(kernel.GetCurrentProcess(), 0x4000)  # BELOW_NORMAL
+        kernel.SetPriorityClass(kernel.GetCurrentProcess(), 0x40 if args.gentle else 0x4000)  # IDLE or BELOW_NORMAL
     sys.path[:0] = [str(CODE_ROOT), str(CODE_ROOT / "src")]
     import torch
 
@@ -196,6 +196,7 @@ def main():
     parser.add_argument("--assets-root", type=Path, default=CODE_ROOT)
     parser.add_argument("--speed", type=int, choices=(1, 2, 4), default=1)
     parser.add_argument("--games", type=int, default=0)
+    parser.add_argument("--gentle", action="store_true", help="only use processor time nothing else wants")
     args = parser.parse_args()
     if args.games < 0:
         parser.error("--games must not be negative")

@@ -309,6 +309,36 @@ def test_start_training_continues_the_remembered_line(root, serve, monkeypatch):
     assert command[command.index("--hours") + 1] == "2" and command[-4:] == ["--lam", "0.99", "--anchor", "runs/a.pt"]
 
 
+def test_demo_yields_to_training_and_live_battles(root, serve, monkeypatch):
+    app, server = serve()
+    cookie = auth(app, server)
+    launched = []
+
+    class Running:
+        poll = staticmethod(lambda: None)
+
+    def launch(kind, command, **_):
+        launched.append(command)
+        app.jobs[kind] = dict(id=ui.Launcher.new_id(kind), pid=1, kind=kind, process=Running, started=0)
+        return {"kind": kind}
+
+    monkeypatch.setattr(app, "launch", launch)
+    monkeypatch.setattr(app, "conflicts", lambda: [])
+    app.processes = [(7, "python.exe scripts/run_live.py --mode live")]
+    assert request(server, "/api/spectate", {}, cookie=cookie)[0] == 409 and not launched
+    app.processes = []
+    assert request(server, "/api/spectate", {}, cookie=cookie)[0] == 200
+    assert "--gentle" not in launched[-1]
+    demo = app.jobs["spectate"]["id"]
+    app.stop_path(demo).parent.mkdir(parents=True, exist_ok=True)
+    assert request(server, "/api/play", {"mode": "live"}, cookie=cookie)[0] == 200
+    assert app.stop_path(demo).exists()  # the battle gets the processor
+    app.jobs.clear()
+    app.processes = ppo_process("runs/crforge/ppo_account3")
+    status, _, body = request(server, "/api/spectate", {}, cookie=cookie)
+    assert status == 200 and json.loads(body)["single"] and launched[-1][-3:] == ["--games", "1", "--gentle"]
+
+
 def test_matches_include_automatic_battles_from_other_checkouts(root):
     own = root / "runs/live/20261223_033101"
     auto = root / ".claude/worktrees/w/runs/autoplay/r3"
