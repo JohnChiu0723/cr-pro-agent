@@ -19,12 +19,12 @@ USER_DECK: Deck = (
     "giant", "minions", "musketeer", "knight", "mini_pekka", "archers", "arrows", "fireball",
 )
 
-# The deck the account plays now (its deck page, 2026-12-23 15:20) and its card levels.
+# The deck the account plays now (its deck page, 2026-12-23 15:20) and its levels as of 2026-12-24.
 ACCOUNT_DECK: Deck = (
     "minions", "skeletons", "goblin_cage", "arrows", "fireball", "giant", "musketeer", "valkyrie",
 )
-ACCOUNT_LEVELS: tuple[int, ...] = (3, 6, 5, 5, 5, 4, 5, 6)
-ACCOUNT_TOWER = 3  # king tower 3, crown towers still 2
+ACCOUNT_LEVELS: tuple[int, ...] = (3, 6, 5, 5, 5, 6, 5, 6)
+ACCOUNT_TOWER, ACCOUNT_KING = 2, 4  # the two princess towers, the king tower
 # Commons, rares and epics exist at this level; legendaries and champions do not.
 LOW_ARENA_LEVEL = 6
 

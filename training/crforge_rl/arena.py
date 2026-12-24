@@ -30,7 +30,7 @@ from time import perf_counter
 import traceback
 
 from . import duel
-from .decks import ACCOUNT_DECK, ACCOUNT_LEVELS, ACCOUNT_TOWER, low_arena_pool, sample_deck
+from .decks import ACCOUNT_DECK, ACCOUNT_KING, ACCOUNT_LEVELS, ACCOUNT_TOWER, low_arena_pool, sample_deck
 from .evaluate import _random_deck_pairs, evaluation_schedule
 from .live_conditions import Conditions, LevelSampler, busy, give
 from .styles import SCRIPTED, SELF, STYLES
@@ -282,7 +282,7 @@ def _play(args, name, games, results, stop, stack):
         else:
             other = low_pool.sample(random.Random(f"deck-{game.seed}"))
             levels = order(*sampler.sample_account(random.Random(f"levels-{game.seed}"), ACCOUNT_LEVELS, cache(other),
-                                                   tower=ACCOUNT_TOWER))
+                                                   tower=ACCOUNT_TOWER, king=ACCOUNT_KING))
         match.reset("arena", None, game.seat, game.seed, game.deck, other, NO_NOISE,
                     levels=levels, reactions=args.conditions.reactions(game.seed))
         match.game = game

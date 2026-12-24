@@ -200,17 +200,18 @@ def test_collection_under_live_conditions(local_engine, tmp_path):
 
 
 def test_account_levels_and_opponent_cards():
-    from training.crforge_rl.decks import ACCOUNT_DECK, ACCOUNT_LEVELS, ACCOUNT_TOWER, sample_opponent_deck
+    from training.crforge_rl.decks import ACCOUNT_DECK, ACCOUNT_KING, ACCOUNT_LEVELS, ACCOUNT_TOWER, sample_opponent_deck
 
     sampler = LevelSampler.__new__(LevelSampler)
     sampler.lowest = {"Common": 1, "Epic": 6}
     rng, shifts = Random(1), set()
     for _ in range(200):
-        own, other = sampler.sample_account(rng, ACCOUNT_LEVELS, ["Common"] * 7 + ["Epic"], tower=ACCOUNT_TOWER)
+        own, other = sampler.sample_account(rng, ACCOUNT_LEVELS, ["Common"] * 7 + ["Epic"], tower=ACCOUNT_TOWER,
+                                            king=ACCOUNT_KING)
         shift = own.tower - ACCOUNT_TOWER
         shifts.add(shift)
         assert own.cards == tuple(level + shift for level in ACCOUNT_LEVELS)
-        assert 0 <= other.tower - own.tower <= 2 and other.cards[7] >= 6
+        assert own.king == ACCOUNT_KING + shift and 1 <= other.tower - own.tower <= 3 and other.cards[7] >= 6
     assert shifts == {0, 1, 2}
     assert sample_opponent_deck(rng, ACCOUNT_DECK, (1, 0, 0)) == ACCOUNT_DECK
     assert sample_opponent_deck(rng, ACCOUNT_DECK, (0, 0, 1)) != ACCOUNT_DECK

@@ -23,6 +23,7 @@ from cr_agent.policy.firstlight_v4.tensors import (
 from cr_agent.state.tables import load_catalog
 from .decks import (
     ACCOUNT_DECK,
+    ACCOUNT_KING,
     ACCOUNT_LEVELS,
     ACCOUNT_TOWER,
     DEFAULT_DECK_MIX,
@@ -381,7 +382,7 @@ def _new_game(match, kind, snapshot, seed, rng, settings, deck_counts, extras):
         rows = [match.deck_cache(deck) for deck in ((own, other) if seat == 0 else (other, own))]
         if account and conditions.live_levels:
             pair = extras["levels"].sample_account(random.Random(f"levels-{seed}"), ACCOUNT_LEVELS, rows[1 - seat],
-                                                   tower=ACCOUNT_TOWER)
+                                                   tower=ACCOUNT_TOWER, king=ACCOUNT_KING)
             levels = pair if seat == 0 else pair[::-1]
         else:
             levels = conditions.levels(extras["levels"], seed, *rows)

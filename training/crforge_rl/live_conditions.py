@@ -66,10 +66,11 @@ def give(vector, pair) -> None:
 
 @dataclass(frozen=True)
 class Levels:
-    """One side's levels: its three towers and its eight cards in deck order."""
+    """One side's levels: its towers and its eight cards in deck order."""
 
     tower: int
     cards: tuple[int, ...]
+    king: int | None = None  # None: the same as the princess towers
 
     @property
     def plain(self):
@@ -82,7 +83,7 @@ class Levels:
     def setup(self):
         from .duel import _engine_module
 
-        return _engine_module().SideSetup(king_level=self.tower, tower_level=self.tower, card_levels=self.cards)
+        return _engine_module().SideSetup(king_level=self.king or self.tower, tower_level=self.tower, card_levels=self.cards)
 
 
 def _clamp(level, low, high):
@@ -101,15 +102,15 @@ class LevelSampler:
                        for table in ("spells_characters", "spells_buildings", "spells_other")
                        for name, row in rows(table).items() if row["columns"].get("Rarity") in lowest}
 
-    def sample_account(self, rng: Random, own_levels, other_rows, *, tower: int) -> tuple[Levels, Levels]:
+    def sample_account(self, rng: Random, own_levels, other_rows, *, tower: int, king: int) -> tuple[Levels, Levels]:
         """The account's own card levels, now or after some upgrades. Returns (own, other).
 
-        In its 13 live matches of 2026-12-23 the opponents' towers were 2 to 3 levels above
-        its own, with cards at about their tower's level.
+        In 15 live matches up to 2026-12-24 its princess towers were level 2 and the
+        opponents' level 4 (13 times) or 5, with cards at about their tower's level.
         """
         ahead = rng.choices((0, 1, 2), (.5, .3, .2))[0]
-        own = Levels(tower + ahead, tuple(min(level + ahead, MAX_LEVEL) for level in own_levels))
-        other = min(own.tower + rng.choices((0, 1, 2), (.25, .45, .3))[0], MAX_LEVEL)
+        own = Levels(tower + ahead, tuple(min(level + ahead, MAX_LEVEL) for level in own_levels), king + ahead)
+        other = min(own.tower + rng.choices((1, 2, 3), (.2, .55, .25))[0], MAX_LEVEL)
         cards = tuple(_clamp(other + rng.choices((-1, 0, 1), (.3, .5, .2))[0], self.lowest[card], MAX_LEVEL)
                       for card in other_rows)
         return own, Levels(other, cards)
