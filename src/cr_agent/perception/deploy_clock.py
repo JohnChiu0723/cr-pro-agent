@@ -25,10 +25,13 @@ MIN_RED, MIN_FACE = 0.03, 0.6
 SAME_CLOCK_PX = 24
 BUILDINGS = TEMPLATE.parent / "enemy_buildings"
 # 各樣板左上角相對圓心的位置（像素），和比對時允許的上下、左右位移。落地時會彈一下。
-BUILDING_OFFSET = {"goblin_hut": (-44, -76), "goblin_cage": (-42, -66), "tombstone": (-34, -66)}
+BUILDING_OFFSET = {"goblin_hut": (-44, -76), "goblin_cage": (-42, -66), "tombstone": (-34, -66),
+                   "mini_pekka": (-22, -48)}
 SLACK_UP, SLACK_DOWN, SLACK_X = 24, 8, 5
 # 十場錄影裡，不是建築的最高 0.41。
 MIN_BUILDING = 0.5
+# 迷你皮卡不是建築，但被我方單位擋住時偵測模型常漏掉，所以一起比對。不是它的最高 0.48。
+MIN_SCORE = {"mini_pekka": 0.52}
 
 
 @lru_cache(maxsize=1)
@@ -59,11 +62,11 @@ def _buildings():
 
 
 def building_behind(rgb, x: float, y: float) -> str | None:
-    """時鐘後面是哪一種建築；不是認得的建築就回傳 None。"""
+    """時鐘後面是哪一種建築（或迷你皮卡）；都不是就回傳 None。"""
     import cv2
     import numpy as np
 
-    best = (MIN_BUILDING, None)
+    best = (0.0, None)
     for name, template in _buildings().items():
         dx, dy = BUILDING_OFFSET[name]
         height, width = template.shape[:2]
@@ -73,7 +76,8 @@ def building_behind(rgb, x: float, y: float) -> str | None:
         if patch.shape[0] < height or patch.shape[1] < width:
             continue
         score = float(cv2.matchTemplate(patch, template, cv2.TM_CCOEFF_NORMED).max())
-        best = max(best, (score, name), key=lambda item: item[0])
+        if score >= MIN_SCORE.get(name, MIN_BUILDING):
+            best = max(best, (score, name), key=lambda item: item[0])
     return best[1]
 
 
