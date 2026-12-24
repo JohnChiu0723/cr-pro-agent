@@ -27,11 +27,13 @@ if __name__ == "__main__" and "--read-only" in sys.argv:
 if __package__:
     from . import start
     from .launcher_cards import CardBook
-    from .launcher_data import open_shared, read_matches, read_shared, rows, stage_progress
+    from .launcher_data import MatchBook, open_shared, rows
+    from .launcher_training import TrainingMonitor
 else:
     import start
     from launcher_cards import CardBook
-    from launcher_data import open_shared, read_matches, read_shared, rows, stage_progress
+    from launcher_data import MatchBook, open_shared, rows
+    from launcher_training import TrainingMonitor
 
 from cr_agent.policy.trained_model import read_adopted, read_last_deck, training_for  # noqa: E402  (start sets the path)
 
@@ -43,7 +45,6 @@ REPLAY_ID = re.compile(r"\d{8}-\d{6}-[a-f0-9]{10}")
 CLIENT_ID = re.compile(r"[a-f0-9-]{36}")
 RUN_LIVE = re.compile(r'(?:^|[\s/\\"])run_live\.py(?=\s|"|$)', re.IGNORECASE)
 REAL_TRAIN = re.compile(r'(?:^|[\s/\\"])auto_rl_train\.py(?=\s|"|$)', re.IGNORECASE)
-SIM_TRAIN = re.compile(r'(?:^|[\s/\\"])train_lookahead\.py(?=\s|"|$)', re.IGNORECASE)
 
 
 class Failure(Exception):
@@ -120,6 +121,23 @@ def gpu_snapshot():
         return None
 
 
+def memory_snapshot():
+    """Physical memory in MB. Running out of it has crashed this computer before, so the page shows it."""
+    if os.name != "nt":
+        return None
+    import ctypes
+
+    class Status(ctypes.Structure):
+        _fields_ = [("length", ctypes.c_ulong), ("load", ctypes.c_ulong)] + [
+            (name, ctypes.c_ulonglong) for name in ("total", "free", "page_total", "page_free", "virtual_total",
+                                                    "virtual_free", "extended")]
+
+    status = Status(length=ctypes.sizeof(Status))
+    if not ctypes.windll.kernel32.GlobalMemoryStatusEx(ctypes.byref(status)):
+        return None
+    return dict(used=(status.total - status.free) >> 20, total=status.total >> 20)
+
+
 def mumu_clients():
     """Pids of programs that currently hold MuMu's capture and touch library."""
     if os.name != "nt":
@@ -160,7 +178,6 @@ class Launcher:
         self.store = self.root / "runs/ui"
         self.base = self.root / start.TRAIN_OUT
         self.lock = threading.RLock()
-        self.files = {}
         self.jobs = {}
         self.window = WindowLease()
         self.processes = None if probe else []
@@ -193,8 +210,9 @@ class Launcher:
                              starters & set(self.known_cards))
         self.cards_revision = None
         self.build_cards()
-        self.stage_key = None
-        self.stage_started = None
+        self.monitor = TrainingMonitor(self.root)
+        self.matches = MatchBook(self.root)
+        self.match_lock = threading.Lock()
         if probe:
             threading.Thread(target=self.probe, daemon=True).start()
             if not read_only:
@@ -229,20 +247,38 @@ class Launcher:
             processes = start.list_process_commands()
             with self.lock:
                 self.processes = processes or None
+            self.remember_training()
             self.gpu = gpu_snapshot()
             self.stop_probing.wait(5)
 
-    def cached_text(self, path):
-        stat = path.stat()
-        key = (stat.st_mtime_ns, stat.st_size, stat.st_ino)
-        if path not in self.files or self.files[path][0] != key:
-            self.files[path] = (key, read_shared(path))
-        return self.files[path][1]
+    def trainer(self):
+        return start.find_any_training(self.processes or [])
 
-    def trainer(self, processes=None):
-        return start.find_running_trainer(start.TRAIN_OUT, processes=(
-            (self.processes or []) if processes is None else processes
-        ), root=self.root)
+    def remember_training(self):
+        """Keep the options of the training that is running, so 開始訓練 can continue the same line later."""
+        if self.read_only or not (command := self.monitor.resume_command(self.processes)):
+            return
+        text = json.dumps(command)
+        path = self.store / "train-command.json"
+        try:
+            if not path.is_file() or path.read_text(encoding="utf-8") != text:
+                self.store.mkdir(parents=True, exist_ok=True)
+                path.write_text(text, encoding="utf-8")
+        except OSError:
+            pass
+
+    def train_command(self, hours):
+        try:
+            command = json.loads((self.store / "train-command.json").read_text(encoding="utf-8"))
+            at = command.index("--hours") + 1
+            if command[0] != "scripts/train_overnight.py" or not self.monitor.out_folder(command):
+                raise ValueError
+        except (OSError, ValueError, TypeError, AttributeError):
+            raise Failure(409, "還沒有可以接續的訓練設定。訓練在執行時開著啟動器，就會記下它的設定。") from None
+        for name in ("--base", "--anchor"):
+            if name in command and not (self.root / command[command.index(name) + 1]).is_file():
+                raise Failure(409, f"找不到上次訓練用的模型：{command[command.index(name) + 1]}")
+        return start.python_command() + command[:at] + [f"{hours:g}"] + command[at + 1:]
 
     def config(self):
         config = start.load_play_config(root=self.root, create=False)
@@ -250,17 +286,15 @@ class Launcher:
             raise ValueError("決策溫度必須是有限數值。")
         return config
 
-    def play_config(self, config, best_round):
+    def play_config(self, config):
         if config["policy_weights"] != "best":
             return config
         deck = config["deck"] or read_last_deck(self.root / "runs/last_deck.json")
         out = training_for(deck, self.base, self.root / start.DECK_TRAIN_OUT)
         if out != self.base:
             return {**config, "policy_weights": read_adopted(out).path.relative_to(self.root).as_posix()}
-        if type(best_round) is int and best_round >= 0:
-            weight = self.base / f"round-{best_round}/policy.pt"
-            if weight.is_file():
-                return {**config, "policy_weights": weight.relative_to(self.root).as_posix()}
+        if adopted := read_adopted(self.base):
+            return {**config, "policy_weights": adopted.path.relative_to(self.root).as_posix()}
         base_exists = (self.root / start.TRAIN_BASE).is_file()
         return {**config, "policy_weights": start.TRAIN_BASE if base_exists else start.DEFAULT_POLICY_WEIGHTS,
                 "temperature": config["temperature"] if base_exists else 0.0}
@@ -278,7 +312,7 @@ class Launcher:
             for candidate, cmd in ((self.processes or []) if processes is None else processes):
                 if (candidate == pid and "launcher_child.py" in cmd
                         and re.search(pattern, cmd, re.IGNORECASE)
-                        and start.command_targets_train_out(cmd, start.TRAIN_OUT, root=self.root)):
+                        and start.find_any_training([(pid, cmd)])):
                     return job
         except (OSError, ValueError, KeyError, TypeError):
             pass
@@ -303,29 +337,21 @@ class Launcher:
                 config = self.config()
             except (ValueError, OSError) as exc:
                 config, config_error = start.default_play_config(), str(exc)
-            training = start.training_status(root=self.root, read_text=self.cached_text)
+            training = self.monitor.status(self.processes)
             pid = self.trainer()
             own = self.active("train") or self.owned_train()
-            active = bool(pid or own)
-            stage_key = (training["iteration"], training["stage"])
-            if stage_key != self.stage_key:
-                if self.stage_key is not None:
-                    self.stage_started = time.time()
-                self.stage_key = stage_key
-            training.update(running=active, pid=own["pid"] if own else pid, owned=bool(own),
-                            job=self.job_view(own) if own else None,
-                            stage_name=start.STAGE_NAMES.get(training["stage"]),
-                            progress=stage_progress(self.base, training, self.cached_text, self.stage_started))
+            training.update(running=bool(pid or own), owned=bool(own), job=self.job_view(own) if own else None)
             detector = next((p for p in (start.DETECTOR_REL, Path("models/detector.engine"), Path("models/detector.pt"))
                              if (self.root / p).is_file()), Path("models/detector.pt"))
-            policy = start.policy_weights_arg(self.play_config(config, training["best_round"]))
+            policy = start.policy_weights_arg(self.play_config(config))
             with_name = re.compile(r"(?:mumuplayer|mumunxdevice|mumuvmmheadless|mumuheadless|nemuplayer)\.exe\b", re.I)
             work = {k: self.job_view(j) for k, j in self.jobs.items()}
             if own:
                 work["train"] = self.job_view(own)
             return dict(read_only=self.read_only, config=config, config_error=config_error,
                         cards=self.cards, cards_revision=self.cards_revision, card_check=self.book.status(),
-                        training=training, jobs=work, gpu=self.gpu,
+                        training=training, jobs=work, gpu=self.gpu, now=time.time(),
+                        memory=memory_snapshot(),
                         environment=dict(mumu=None if self.processes is None else any(
                             with_name.search(cmd) for _, cmd in self.processes),
                             detector=dict(path=detector.as_posix(), exists=(self.root / detector).is_file()),
@@ -480,7 +506,6 @@ class Launcher:
                 return {"warnings": self.conflicts()}
             if not confirmed and (warnings := self.conflicts()):
                 raise Failure(409, "".join(warnings), code="confirm_training")
-            training = start.training_status(root=self.root, read_text=self.cached_text)
             # "best" 交給 start.py 解析，才會帶上 --follow-training、局間自動換新版。
             return {"job": self.launch(mode, start.build_run_live_command(self.config(), mode, root=self.root))}
         if name == "train":
@@ -488,9 +513,9 @@ class Launcher:
             if not finite(hours) or not 0 < hours <= 168:
                 raise ValueError("訓練時數必須大於 0，最多 168 小時。")
             if sim:
-                raise Failure(409, "模擬訓練已在進行，不需再啟動。")
-            return {"job": self.launch(name, start.build_train_command(hours, out=self.base))}
-        if sim or play or any(SIM_TRAIN.search(line) for _, line in self.processes or []):
+                raise Failure(409, "模擬訓練或正式比較已在進行，不能再開一個。")
+            return {"job": self.launch(name, self.train_command(hours))}
+        if sim or play:
             raise Failure(409, "請先停止模擬訓練或對戰，再開始真實環境訓練。")
         if check:
             return {"warnings": self.conflicts()}
@@ -610,7 +635,10 @@ def make_server(app, port):
                 if url.path == "/api/state":
                     return self.json(app.state())
                 if url.path == "/api/matches":
-                    return self.json({"matches": read_matches(app.root)})
+                    with app.match_lock:
+                        return self.json(app.matches.read())
+                if url.path == "/api/training":
+                    return self.json(app.monitor.history())
                 if url.path in ("/api/log", "/api/replay"):
                     offset = int(query.get("offset", ["0"])[0])
                     if not 0 <= offset <= 2**53 - 1:
@@ -642,6 +670,7 @@ def make_server(app, port):
                 "/app.js": ("app.js", "text/javascript; charset=utf-8"),
                 "/replay.js": ("replay.js", "text/javascript; charset=utf-8"),
                 "/arena3d.js": ("arena3d.js", "text/javascript; charset=utf-8"),
+                "/training.js": ("training.js", "text/javascript; charset=utf-8"),
                 "/favicon.svg": ("favicon.svg", "image/svg+xml"),
             }
             if url.path in static:

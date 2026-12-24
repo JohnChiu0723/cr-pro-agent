@@ -1,6 +1,6 @@
 "use strict";
 
-/* 示範對局的播放器。同一份影格同時餵給主控台的場景、訓練頁的棋盤與時間帶。 */
+/* 示範對局的播放器。同一份影格同時餵給主控台的場景、示範頁的棋盤與時間帶。 */
 class ArenaReplay {
   constructor(view) {
     this.view = view;
@@ -72,7 +72,7 @@ class ArenaReplay {
   }
 
   active(page, hidden) {
-    const board = page === "training" && !hidden;
+    const board = page === "demo" && !hidden;
     this.onHome = page === "lobby" && !hidden;
     this.home.active(this.onHome);
     this.board.active(board);
@@ -234,9 +234,9 @@ class ArenaReplay {
     const outcome = this.get("replay-result");
     outcome.textContent = results[frame.result] || "";
     outcome.hidden = !outcome.textContent;
-    const model = frame.round ? `第 ${frame.round} 輪模型` : "起始模型";
-    this.get("replay-label").textContent = `${model}自己對打`;
-    this.get("scene-label").textContent = `示範對局　${model}　${time}`;
+    const [blue, red] = frame.models || Array(2).fill(frame.round ? `第 ${frame.round} 輪模型` : "起始模型");
+    this.get("replay-label").textContent = frame.models ? `藍方是${blue}，紅方是${red}` : `${blue}自己對打`;
+    this.get("scene-label").textContent = `示範對局　${blue === red ? blue : `${blue}對${red}`}　${time}`;
     this.get("scene-score").textContent = `紅 ${frame.crowns[1]} : ${frame.crowns[0]} 藍`;
     frame.sides.forEach((side, i) => {
       const target = names[i];

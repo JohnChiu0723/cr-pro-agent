@@ -1,0 +1,348 @@
+"""Read-only view of the PPO training line: every finished round, the running round, and version comparisons.
+
+Nothing here writes under runs/crforge or opens a checkpoint. metrics.jsonl and the logs are only
+appended to by the trainer; checkpoints are only stat'ed for their time.
+"""
+from __future__ import annotations
+
+import json
+import os
+import re
+import shlex
+import threading
+import time
+from datetime import datetime
+from pathlib import Path
+
+if __package__:
+    from .launcher_data import open_shared, read_shared
+else:
+    from launcher_data import open_shared, read_shared
+
+SUPERVISOR = re.compile(r'(?:^|[\s/\\"])train_overnight\.py(?=\s|"|$)', re.I)
+TRAINER = re.compile(r"(?:^|\s)training\.crforge_rl\.train_ppo(?=\s|$)")
+ARENA = re.compile(r"(?:^|\s)training\.crforge_rl\.arena(?=\s|$)")
+ENDED = re.compile(r"^(\d\d-\d\d \d\d:\d\d:\d\d) training block ended .*-> (-?\d+)$")
+ARENA_LINE = re.compile(r"^\[arena\] (\d+)/(\d+) games, (\d+)/hour", re.M)
+OPPONENTS = {"everlight": "fixed", "current": "self", "snapshot": "past", "rush": "rush", "turtle": "turtle",
+             "saver": "saver", "push_left": "push", "push_right": "push"}
+METRICS = {"plays": "plays_per_game", "wait": "full_elixir_wait_ratio", "value": "explained_variance",
+           "drift": "post_update_reference_kl", "speed": "decisions_per_second"}
+STARTUP = 180  # seconds a restarted trainer may take before its first collection
+
+
+def split_command(line):
+    if os.name != "nt":
+        return shlex.split(line)
+    import ctypes
+    from ctypes import wintypes
+
+    parse = ctypes.windll.shell32.CommandLineToArgvW
+    parse.argtypes = (wintypes.LPCWSTR, ctypes.POINTER(ctypes.c_int))
+    parse.restype = ctypes.POINTER(wintypes.LPWSTR)
+    count = ctypes.c_int()
+    result = parse(line, ctypes.byref(count))
+    if not result:
+        return []
+    try:
+        return result[:count.value]
+    finally:
+        free = ctypes.windll.kernel32.LocalFree
+        free.argtypes = (ctypes.c_void_p,)
+        free(ctypes.cast(result, ctypes.c_void_p))
+
+
+def option(argv, name):
+    try:
+        return argv[argv.index(name) + 1]
+    except (ValueError, IndexError):
+        return None
+
+
+def process_started(pid):
+    """Unix time a process was created, or None."""
+    if os.name != "nt":
+        return None
+    import ctypes
+    from ctypes import wintypes
+
+    kernel = ctypes.WinDLL("kernel32", use_last_error=True)
+    kernel.OpenProcess.argtypes = (wintypes.DWORD, wintypes.BOOL, wintypes.DWORD)
+    kernel.OpenProcess.restype = wintypes.HANDLE
+    kernel.GetProcessTimes.argtypes = (wintypes.HANDLE,) + (ctypes.POINTER(wintypes.FILETIME),) * 4
+    kernel.CloseHandle.argtypes = (wintypes.HANDLE,)
+    handle = kernel.OpenProcess(0x1000, False, pid)  # PROCESS_QUERY_LIMITED_INFORMATION
+    if not handle:
+        return None
+    try:
+        times = [wintypes.FILETIME() for _ in range(4)]
+        if not kernel.GetProcessTimes(handle, *map(ctypes.byref, times)):
+            return None
+        return ((times[0].dwHighDateTime << 32) + times[0].dwLowDateTime) / 1e7 - 11644473600
+    finally:
+        kernel.CloseHandle(handle)
+
+
+def number(value, digits=4):
+    return round(value, digits) if type(value) in (int, float) and abs(value) < 1e12 else None
+
+
+def compact(row):
+    """The few numbers the page draws from one metrics.jsonl line."""
+    versus = {}
+    for name, counts in (row.get("opponent_results") or {}).items():
+        key = OPPONENTS.get(name)
+        if key and isinstance(counts, dict):
+            won, played = versus.get(key, (0, 0))
+            versus[key] = (won + counts.get("win", 0), played + sum(counts.values()))
+    stage = row.get("stage_seconds") or {}
+    return dict(versus=versus, games=row.get("games") or 0, decisions=row.get("decisions") or 0,
+                seconds=number(stage.get("total"), 1), collect=number(stage.get("collect"), 1),
+                **{key: number(row.get(name)) for key, name in METRICS.items()})
+
+
+class TrainingMonitor:
+    def __init__(self, root, clock=time.time):
+        self.root = Path(root)
+        self.base = self.root / "runs/crforge"
+        self.clock = clock
+        self.lock = threading.RLock()
+        self.folder = None
+        self.reset()
+        self.cache = {}
+        self.births = {}
+
+    def reset(self):
+        self.offset, self.rounds, self.revision = 0, {}, getattr(self, "revision", 0) + 1
+
+    def cached(self, path, parse):
+        """parse(text) once per file version; the file is closed before parsing."""
+        try:
+            stat = path.stat()
+            key = (stat.st_mtime_ns, stat.st_size)
+            if self.cache.get(path, (None,))[0] != key:
+                self.cache[path] = (key, parse(read_shared(path)))
+            return self.cache[path][1]
+        except (OSError, ValueError, KeyError, TypeError, IndexError):
+            return None
+
+    # --- processes -------------------------------------------------------------------------------
+    def find(self, processes):
+        """(supervisor, trainer, arena) as (pid, argv) or None each."""
+        found = [None, None, None]
+        for pid, line in processes or []:
+            for slot, pattern in enumerate((SUPERVISOR, TRAINER, ARENA)):
+                if found[slot] is None and pattern.search(line) and "python" in line[:200].lower():
+                    argv = split_command(line)
+                    if "launcher_child.py" not in line or slot == 0:
+                        found[slot] = (pid, argv)
+        return found
+
+    def out_folder(self, argv):
+        value = option(argv, "--out")
+        if not value:
+            return None
+        path = Path(value)
+        path = (path if path.is_absolute() else self.root / path).resolve()
+        return path if path.is_relative_to(self.base.resolve()) else None
+
+    def born(self, pid):
+        if pid not in self.births:
+            self.births = {pid: process_started(pid), **dict(list(self.births.items())[-4:])}
+        return self.births[pid]
+
+    def choose(self, supervisor, trainer):
+        for item in (trainer, supervisor):
+            if item and (folder := self.out_folder(item[1])):
+                return folder
+        newest = None
+        for path in self.base.glob("ppo*/metrics.jsonl"):
+            try:
+                newest = max(newest or (0, path), (path.stat().st_mtime, path))
+            except OSError:
+                pass
+        return newest[1].parent.resolve() if newest else None
+
+    # --- finished rounds ---------------------------------------------------------------------------
+    def update(self):
+        path = self.folder / "metrics.jsonl"
+        try:
+            with open_shared(path) as file:
+                if os.fstat(file.fileno()).st_size < self.offset:
+                    self.reset()
+                file.seek(self.offset)
+                data = file.read()
+        except OSError:
+            return
+        end = data.rfind(b"\n") + 1
+        if not end:
+            return
+        self.offset += end
+        for line in data[:end].splitlines():
+            try:
+                row = json.loads(line)
+                iteration = row["iteration"]
+                if type(iteration) is int:
+                    self.rounds[iteration] = compact(row)
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+        self.revision += 1
+
+    def blocks(self):
+        """[(end time, last iteration, whether the plan ended there)] from the supervisor's log."""
+        path = self.folder / "supervisor.log"
+
+        def parse(text):
+            year = datetime.fromtimestamp(path.stat().st_mtime).year
+            result = []
+            for line in text.splitlines():
+                if match := ENDED.match(line.strip()):
+                    at = datetime.strptime(f"{year}-{match[1]}", "%Y-%m-%d %H:%M:%S").timestamp()
+                    if at > self.clock() + 86400:  # written before New Year
+                        at -= 365 * 86400
+                    result.append([at, int(match[2]), False])
+                elif line.rstrip().endswith("time is up") and result:
+                    result[-1][2] = True
+            return result
+
+        return self.cached(path, parse) or []
+
+    # --- comparisons -------------------------------------------------------------------------------
+    @staticmethod
+    def comparison(text):
+        data = json.loads(text)
+        sides = [dict(rate=r["win_rate"], games=r["valid_games"], wins=r["wins"],
+                      ci=r.get("win_rate_paired_bootstrap_95")) for r in data["results"][:2]]
+        return dict(sha=data["weights_sha256"], weights=data["weights"], old=TrainingMonitor.version_of(data["results"][1]["player"]),
+                    new=sides[0], base=sides[1])
+
+    @staticmethod
+    def version_of(player):
+        match = re.search(r"/account/round-(\d+)/", player.replace("\\", "/"))
+        return int(match[1]) if match else None  # None is the model this line started from
+
+    def versions(self):
+        """Every adopted version with the comparison that let it in, then comparisons not adopted yet."""
+        account = self.base / "account"
+        state = self.cached(account / "state.json", json.loads) or {}
+        best = state.get("best_round")
+        result, seen = [], set()
+        for path in sorted(account.glob("arena-*.json"), key=lambda p: (len(p.name), p.name)):
+            if (item := self.cached(path, self.comparison)) and (match := re.search(r"(\d+)", path.name)):
+                result.append({**item, "version": int(match[1]), "at": self.stamp(path)})
+                seen.add(item["sha"])
+        for path in (self.root / "runs/arena").glob("account-*.json"):
+            item = self.cached(path, self.comparison)
+            if item and item["sha"] not in seen and "candidate" in item["weights"]:
+                result.append({**item, "version": None, "at": self.stamp(path)})
+        for item in result:
+            item["round"] = self.round_at(self.stamp(Path(item.pop("weights"))))
+            item.pop("sha")
+        return dict(best=best if type(best) is int else None, deck=state.get("deck"), items=result)
+
+    @staticmethod
+    def stamp(path):
+        try:
+            return path.stat().st_mtime
+        except OSError:
+            return None
+
+    def round_at(self, at):
+        ends = [iteration for ended, iteration, _ in self.blocks() if at is not None and ended <= at + 5]
+        return ends[-1] if ends else None
+
+    # --- the running round ---------------------------------------------------------------------------
+    def live(self, trainer, supervisor):
+        last = max(self.rounds, default=None)
+        recent = [self.rounds[i] for i in sorted(self.rounds)[-6:]]
+        mean = lambda key: (lambda v: sum(v) / len(v) if v else None)([r[key] for r in recent if r[key]])
+        now, finished = self.clock(), self.stamp(self.folder / "metrics.jsonl")
+        born = self.born(trainer[0])
+        actors = int(option(trainer[1], "--actors") or 0)
+        envs = int(option(trainer[1], "--envs") or 0)
+        collect, total = mean("collect"), mean("seconds")
+        begin = finished or now
+        stage = "collect"
+        if born and born > begin:  # restarted since the last finished round
+            log = self.cached(self.folder / "train.log", lambda text: text)
+            begin = born
+            tail = (log or "").rpartition("[train] resumed from")[2]
+            if "actor(s) ready" not in tail and now - born < STARTUP:
+                stage = "start"
+            elif ready := self.stamp(self.folder / "train.log"):
+                begin = max(born, min(ready, now))
+        stamps = [self.stamp(self.folder / "scratch" / f"actor-{i}.pt") for i in range(actors)]
+        done = [at for at in stamps if at and at > begin]
+        if stage == "collect" and actors and len(done) == actors:
+            stage, since = "learn", max(done)
+            span = total - collect if total and collect else None
+        else:
+            since, span = begin, collect
+        elapsed = max(0, now - since)
+        result = dict(stage=stage, iteration=None if last is None else last + 1, elapsed=elapsed, span=span,
+                      actors=actors, envs=envs, since=since,
+                      done=[i for i, at in enumerate(stamps) if at and at > begin],
+                      round_elapsed=max(0, now - begin), round_span=total)
+        if supervisor and (hours := option(supervisor[1], "--hours")) and (born := self.born(supervisor[0])):
+            try:
+                result["plan_end"] = born + float(hours) * 3600
+            except ValueError:
+                pass
+        return result
+
+    def compare_progress(self, argv):
+        value = option(argv, "--out")
+        result = dict(stage="compare")
+        if value:
+            path = Path(value)
+            log = (path if path.is_absolute() else self.root / path).with_suffix(".log")
+            found = self.cached(log, ARENA_LINE.findall)
+            if found:
+                done, total, rate = map(int, found[-1])
+                result.update(done=done, total=total, rate=rate)
+        return result
+
+    # --- API ---------------------------------------------------------------------------------------
+    def status(self, processes):
+        with self.lock:
+            supervisor, trainer, arena = self.find(processes)
+            folder = self.choose(supervisor, trainer)
+            if folder != self.folder:
+                self.folder = folder
+                self.reset()
+            if folder is None:
+                return dict(running=False, live=None, revision=self.revision, iteration=None, name=None)
+            self.update()
+            live = None
+            if trainer:
+                live = self.live(trainer, supervisor)
+            elif arena:
+                live = self.compare_progress(arena[1])
+            elif supervisor:
+                live = dict(stage="start")
+            rows = self.rounds.values()
+            return dict(running=bool(live), live=live, revision=self.revision, name=folder.name,
+                        iteration=max(self.rounds, default=None),
+                        finished=self.stamp(folder / "metrics.jsonl"),
+                        games=sum(r["games"] for r in rows), decisions=sum(r["decisions"] for r in rows),
+                        versions=self.versions())
+
+    def history(self):
+        with self.lock:
+            order = sorted(self.rounds)
+            rows = [self.rounds[i] for i in order]
+            keys = list(dict.fromkeys(OPPONENTS.values()))
+            return dict(revision=self.revision, rounds=order, games=[r["games"] for r in rows],
+                        versus={k: [list(r["versus"].get(k, (0, 0))) for r in rows] for k in keys},
+                        metrics={k: [r[k] for r in rows] for k in (*METRICS, "seconds")},
+                        breaks=[iteration for _, iteration, plan in self.blocks() if plan and iteration in self.rounds],
+                        ) if self.folder else dict(revision=self.revision, rounds=[], games=[], versus={}, metrics={}, breaks=[])
+
+    def resume_command(self, processes):
+        """The script and options of the running supervisor, so the same line can be continued later."""
+        supervisor = self.find(processes)[0]
+        if not supervisor or not self.out_folder(supervisor[1]):
+            return None
+        argv = supervisor[1]
+        start = next((i for i, part in enumerate(argv) if SUPERVISOR.search(part)), None)
+        return None if start is None or option(argv, "--hours") is None else ["scripts/train_overnight.py", *argv[start + 1:]]

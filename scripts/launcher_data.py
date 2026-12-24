@@ -4,8 +4,7 @@ from __future__ import annotations
 import json
 import os
 import re
-import time
-from collections import defaultdict
+from collections import Counter, defaultdict
 from pathlib import Path
 
 
@@ -52,72 +51,74 @@ def rows(file):
             yield row
 
 
-def read_matches(root: Path) -> list[dict]:
-    result = []
-    paths = sorted((root / "runs/live").glob("*/metrics.jsonl"), reverse=True)[:20]
-    for path in paths:
+class MatchBook:
+    """Finished live matches: the launcher's own runs and the automatic battles, newest first."""
+
+    limit = 60
+
+    def __init__(self, root: Path):
+        self.root = root
+        self.cache = {}
+
+    def cached(self, path, parse):
+        try:
+            stat = path.stat()
+            key = (stat.st_mtime_ns, stat.st_size)
+            if self.cache.get(path, (None,))[0] != key:
+                with open_shared(path) as file:
+                    self.cache[path] = (key, parse(file))
+            return self.cache[path][1]
+        except OSError:
+            return []
+
+    @staticmethod
+    def session(file):
         plays = defaultdict(list)
         matches = []
-        try:
-            with open_shared(path) as file:
-                for row in rows(file):
-                    kind = row.get("kind")
-                    key = row.get("match") if kind == "play" else row.get("matches")
-                    if type(key) is not int:
-                        key = len(matches) + 1
-                    if kind == "play":
-                        plays[key].append({k: row.get(k) for k in ("card", "t", "elixir", "cost")})
-                    if kind == "match":
-                        matches.append({**row, "matches": key, "run": path.parent.name, "timeline": plays.pop(key, [])})
-        except OSError:
-            continue
-        result.extend(reversed(matches))
-        if len(result) >= 40:
-            break
-    return result[:40]
+        for row in rows(file):
+            kind = row.get("kind")
+            if kind not in ("play", "match"):
+                continue
+            key = row.get("match") if kind == "play" else row.get("matches")
+            if type(key) is not int:
+                key = len(matches) + 1
+            if kind == "play":
+                plays[key].append({k: row.get(k) for k in ("card", "t", "elixir", "cost")})
+            else:
+                matches.append(dict(matches=key, outcome=row.get("outcome"), plays=row.get("plays"),
+                                    react=row.get("react_ms_p50"), timeline=plays.pop(key, [])))
+        return matches
 
+    def automatic(self):
+        """Matches played by scripts/auto_battle.py, here or in another checkout of this project."""
+        logs = [*self.root.glob("runs/autoplay/*/matches.jsonl"),
+                *self.root.glob(".claude/worktrees/*/runs/autoplay/*/matches.jsonl")]
+        for log in logs:
+            for row in self.cached(log, lambda file: list(rows(file))):
+                ended, folder = row.get("ended_at"), row.get("folder")
+                if row.get("mode") == "battle" and isinstance(ended, str) and re.fullmatch(r"match\d+", str(folder)):
+                    yield dict(id=f"{log.parent.name}/{folder}", at=ended, outcome=row.get("outcome"),
+                               plays=row.get("plays"), version=row.get("round"), react=row.get("react_ms_p50"),
+                               path=log.parent / folder / "metrics.jsonl")
 
-PROGRESS = re.compile(r"\b(\d+)\s*/\s*(\d+)\s+states\b")
-RATE = re.compile(r"\b(\d+(?:\.\d+)?)/s interval")
-ELAPSED = re.compile(r"\|\s*(\d+(?:\.\d+)?)s\s*\|")
-
-
-def stage_progress(base, status, read, started):
-    iteration, name = status.get("iteration"), status.get("stage")
-    if type(iteration) is not int or not isinstance(name, str) or not re.fullmatch(r"[a-z-]+", name):
-        return None
-    paths = []
-    for path in (base / f"round-{iteration}").glob(f".{name}-*/child.log"):
-        try:
-            paths.append((path.stat().st_mtime, path))
-        except OSError:
-            pass
-    if not paths:
-        return None
-    try:
-        _, latest = max(paths)
-        progress = {}
-        if started is not None:
-            progress["elapsed"] = max(0, time.time() - started)
-        lines = read(latest).splitlines()
-    except OSError:
-        return None
-    for line in reversed(lines):
-        match = PROGRESS.search(line)
-        if not match:
-            continue
-        done, total = map(int, match.groups())
-        if 0 <= done <= total and total > 0:
-            progress.update(done=done, total=total)
-            elapsed = ELAPSED.search(line)
-            if elapsed:
-                seconds = float(elapsed[1])
-                progress["elapsed"] = seconds
-                if seconds > 0 and done > 0:
-                    progress["eta"] = (total - done) * seconds / done
-            break
-    # 每次回報的推論速度，供主控台畫曲線。
-    rates = [float(m[1]) for m in map(RATE.search, lines) if m][-120:]
-    if rates:
-        progress["rates"] = rates
-    return progress
+    def read(self):
+        found = []
+        for path in sorted((self.root / "runs/live").glob("*/metrics.jsonl"), reverse=True)[:20]:
+            stamp = re.sub(r"^(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d).*", r"\1-\2-\3T\4:\5:\6", path.parent.name)
+            found += [dict(match, id=f"{path.parent.name}/{match['matches']}", at=stamp, version=None)
+                      for match in self.cached(path, self.session)]
+        automatic = list(self.automatic())
+        found = sorted(found + automatic, key=lambda match: match["at"], reverse=True)
+        tally = {}
+        for match in automatic:
+            if match["version"] is not None and match["outcome"] in ("victory", "defeat", "draw"):
+                tally.setdefault(match["version"], Counter())[match["outcome"]] += 1
+        result = []
+        for match in found[:self.limit]:
+            match = dict(match)
+            if path := match.pop("path", None):
+                played = self.cached(path, self.session)
+                match["timeline"] = played[-1]["timeline"] if played else []
+            match.pop("matches", None)
+            result.append(match)
+        return dict(matches=result, tally=[dict(version=v, **c) for v, c in sorted(tally.items())])

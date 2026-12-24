@@ -9,6 +9,7 @@ from pathlib import Path
 
 import pytest
 
+from scripts import launcher_data, launcher_training
 from scripts import launcher_ui as ui
 
 
@@ -190,44 +191,140 @@ def test_read_shared_closes_target_before_returning(tmp_path):
     replacement = tmp_path / "state.json.tmp"
     target.write_bytes(b"old")
     replacement.write_bytes(b"new")
-    assert ui.read_shared(target) == "old"
+    assert launcher_data.read_shared(target) == "old"
     replacement.replace(target)
     assert target.read_bytes() == b"new"
 
 
-def test_progress_metrics_and_mtime(root, monkeypatch):
-    train = root / ui.start.TRAIN_OUT
-    stage = train / "round-3/.collect-example"
-    stage.mkdir(parents=True)
-    (train / "state.json").write_text('{"round":3,"stage":"collect"}')
-    (stage / "child.log").write_text(
-        "junk\n800/8028 states | 1500.5/s interval, 1500.5/s overall | 60.0s | x\n"
-        "1600/8028 states | 1700.0/s interval, 1600.2/s overall | 120.0s | completed step\n")
-    live = root / "runs/live/one"
-    live.mkdir(parents=True)
-    (live / "metrics.jsonl").write_text(
-        '{"kind":"play","match":1,"card":"knight","t":1}\n{broken\n'
-        '{"kind":"match","matches":1,"plays":1,"outcome":"victory"}\n'
-    )
-    calls = []
-    original = ui.read_shared
+def ppo_round(iteration, won=6, lost=4, **extra):
+    return json.dumps({"iteration": iteration, "games": won + lost, "decisions": 92160, "plays_per_game": 25.0,
+                       "decisions_per_second": 800.0, "opponent_results": {
+                           "everlight": {"win": won, "loss": lost, "draw": 0},
+                           "push_left": {"win": 1, "loss": 0, "draw": 0}, "push_right": {"win": 0, "loss": 1, "draw": 0}},
+                       "stage_seconds": {"collect": 100.0, "total": 200.0}, **extra}) + "\n"
 
-    def read(path):
-        calls.append(path)
-        return original(path)
 
-    monkeypatch.setattr(ui, "read_shared", read)
-    app = ui.Launcher(root, True, probe=False)
-    one = app.state()["training"]
-    assert one["progress"]["done"] == 1600 and one["progress"]["total"] == 8028
-    assert one["progress"]["rates"] == [1500.5, 1700.0]
-    assert one["progress"]["elapsed"] == 120 and one["progress"]["eta"] == pytest.approx(482.1)
-    app.state()
-    assert calls.count(train / "state.json") == 1
-    (train / "state.json").write_text('{"round":3,"stage":"collect","best_round":2}')
-    assert app.state()["training"]["best_round"] == 2
-    assert calls.count(train / "state.json") == 2
-    assert ui.read_matches(root)[0]["timeline"][0]["card"] == "knight"
+def ppo_process(out, extra=""):
+    return [(501, f'python.exe scripts/train_overnight.py --out {out} --hours 10 --block 20 -- --lam 0.99{extra}'),
+            (502, f"python.exe -m training.crforge_rl.train_ppo --out {out} --actors 2 --envs 48")]
+
+
+def test_training_view_follows_the_running_round(root, serve, monkeypatch):
+    run = root / "runs/crforge/ppo_account3"
+    (run / "scratch").mkdir(parents=True)
+    metrics = run / "metrics.jsonl"
+    metrics.write_text(ppo_round(10) + "{broken\n" + ppo_round(11, 3, 7) + '{"iteration": 12')
+    os.utime(metrics, (1000, 1000))
+    monkeypatch.setattr(launcher_training, "process_started", lambda pid: 500)
+    app, server = serve(True)
+    app.processes = ppo_process("runs/crforge/ppo_account3")
+    clock = [1040]
+    app.monitor.clock = lambda: clock[0]
+    live = app.state()["training"]["live"]
+    assert (live["stage"], live["iteration"], live["elapsed"], live["span"], live["done"]) == ("collect", 12, 40, 100, [])
+    assert live["plan_end"] == 500 + 36000
+
+    for index, at in enumerate((1100, 1105)):
+        path = run / f"scratch/actor-{index}.pt"
+        path.touch()
+        os.utime(path, (at, at))
+        clock[0] = 1110
+        live = app.state()["training"]["live"]
+        assert live["stage"] == ("collect", "learn")[index] and len(live["done"]) == index + 1
+    assert live["elapsed"] == 5 and live["span"] == 100
+
+    revision = app.state()["training"]["revision"]
+    with metrics.open("a") as file:  # the half-written line is finished and one more round lands
+        file.write(ppo_round(12)[len('{"iteration": 12'):] + ppo_round(13))
+    state = app.state()["training"]
+    assert state["revision"] > revision and state["iteration"] == 13 and state["games"] == 40
+    history = json.loads(request(server, "/api/training", cookie=auth(app, server))[2])
+    assert history["rounds"] == [10, 11, 12, 13]
+    assert history["versus"]["fixed"][1] == [3, 10] and history["versus"]["push"][0] == [1, 2]
+    assert history["metrics"]["speed"] == [800.0] * 4
+
+    app.processes = []
+    state = app.state()["training"]
+    assert not state["running"] and state["live"] is None and state["iteration"] == 13
+
+
+def test_versions_show_the_round_and_the_comparison(root):
+    run, account = root / "runs/crforge/ppo_account3", root / "runs/crforge/account"
+    run.mkdir(parents=True)
+    account.mkdir()
+    (root / "runs/arena").mkdir()
+    (run / "metrics.jsonl").write_text("".join(ppo_round(i) for i in range(180, 190)))
+    (run / "supervisor.log").write_text("12-24 04:52:28 training block ended code=0 iterations 165 -> 185\n"
+                                        "12-24 04:58:38 training block ended code=-1 iterations 185 -> 186\n"
+                                        "12-24 04:58:38 time is up\n")
+    candidate = run / "candidate-night.pt"
+    candidate.touch()
+
+    def report(sha, old):
+        side = lambda player, wins: dict(player=player, wins=wins, valid_games=100, win_rate=wins / 100,
+                                         win_rate_paired_bootstrap_95=[.4, .6])
+        return json.dumps(dict(weights=str(candidate), weights_sha256=sha, results=[side(str(candidate), 57), side(old, 54)]))
+
+    (account / "state.json").write_text('{"best_round": 1, "deck": []}')
+    (account / "arena-1.json").write_text(report("a", r"C:\x\runs\crforge\lookahead_v1\round-2\policy.pt"))
+    (root / "runs/arena/account-night.json").write_text(report("a", "same comparison"))
+    (root / "runs/arena/account-later.json").write_text(report("b", r"C:\x\runs\crforge\account\round-1\policy.pt"))
+    monitor = launcher_training.TrainingMonitor(root)
+    versions = monitor.status([])["versions"]
+    assert versions["best"] == 1
+    assert [(v["version"], v["old"], v["round"]) for v in versions["items"]] == [(1, None, 186), (None, 1, 186)]
+    assert versions["items"][0]["new"]["rate"] == .57
+    assert monitor.history()["breaks"] == [186]
+
+
+def test_comparison_progress_and_foreign_commands(root):
+    (root / "runs/arena").mkdir(parents=True)
+    (root / "runs/arena/account-morning.log").write_text("[arena] 0/3000 games, 0/hour\n[arena] 900/3000 games, 3300/hour\n")
+    (root / "runs/crforge/ppo_x").mkdir(parents=True)
+    (root / "runs/crforge/ppo_x/metrics.jsonl").write_text(ppo_round(1))
+    monitor = launcher_training.TrainingMonitor(root)
+    arena = (9, "python.exe -m training.crforge_rl.arena --out runs/arena/account-morning.json")
+    assert monitor.status([arena])["live"] == dict(stage="compare", done=900, total=3000, rate=3300)
+    assert ui.start.find_any_training([arena]) == 9
+    for shell in ("bash runs/x/train_overnight.py", "powershell.exe -Command python -m training.crforge_rl.train_ppo"):
+        assert ui.start.find_any_training([(9, shell)]) is None
+
+
+def test_start_training_continues_the_remembered_line(root, serve, monkeypatch):
+    app, server = serve()
+    cookie = auth(app, server)
+    launched = []
+    monkeypatch.setattr(app, "launch", lambda kind, command, **_: launched.append(command) or {"kind": kind})
+    app.processes = []
+    assert request(server, "/api/train", {"hours": 2}, cookie=cookie)[0] == 409  # nothing to continue yet
+    (root / "runs/crforge/ppo_account3").mkdir(parents=True)
+    app.processes = ppo_process("runs/crforge/ppo_account3", " --anchor runs/a.pt")
+    app.remember_training()
+    assert request(server, "/api/train", {"hours": 2}, cookie=cookie)[0] == 409  # already running
+    app.processes = []
+    assert request(server, "/api/train", {"hours": 2}, cookie=cookie)[0] == 409 and not launched  # the anchor is gone
+    (root / "runs/a.pt").touch()
+    assert request(server, "/api/train", {"hours": 2}, cookie=cookie)[0] == 200
+    command = launched[0]
+    assert command[command.index("--hours") + 1] == "2" and command[-4:] == ["--lam", "0.99", "--anchor", "runs/a.pt"]
+
+
+def test_matches_include_automatic_battles_from_other_checkouts(root):
+    own = root / "runs/live/20261223_033101"
+    auto = root / ".claude/worktrees/w/runs/autoplay/r3"
+    own.mkdir(parents=True)
+    (auto / "match001").mkdir(parents=True)
+    play = '{"kind":"play","match":1,"card":"knight","t":1}\n{broken\n'
+    done = '{"kind":"match","matches":1,"plays":1,"outcome":"victory"}\n'
+    (own / "metrics.jsonl").write_text(play + done)
+    (auto / "match001/metrics.jsonl").write_text(play.replace("knight", "giant") + done)
+    (auto / "matches.jsonl").write_text(
+        '{"match":1,"folder":"match001","ended_at":"2026-12-24T22:18:02","mode":"battle","outcome":"victory","plays":1,"round":3}\n'
+        '{"match":2,"folder":"../../x","ended_at":"2026-12-24T22:19:02","mode":"battle","outcome":"defeat","round":3}\n')
+    data = launcher_data.MatchBook(root).read()
+    assert [(m["at"], m["version"], m["timeline"][0]["card"]) for m in data["matches"]] == [
+        ("2026-12-24T22:18:02", 3, "giant"), ("2026-12-23T03:31:01", None, "knight")]
+    assert data["tally"] == [{"version": 3, "victory": 1}]
 
 
 def test_reopened_ui_only_signals_a_matching_train_job(root, serve):

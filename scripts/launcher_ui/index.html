@@ -9,6 +9,7 @@
   <link rel="stylesheet" href="/style.css">
   <script src="/arena3d.js" defer></script>
   <script src="/replay.js" defer></script>
+  <script src="/training.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -17,8 +18,10 @@
     <nav class="nav" aria-label="分頁">
       <a href="#lobby" data-page="lobby">主控台<kbd>1</kbd></a>
       <a href="#training" data-page="training">訓練<kbd>2</kbd></a>
-      <a href="#deck" data-page="deck">牌組<kbd>3</kbd></a>
-      <a href="#reports" data-page="reports">紀錄<kbd>4</kbd></a>
+      <a href="#demo" data-page="demo">示範<kbd>3</kbd></a>
+      <a href="#deck" data-page="deck">牌組<kbd>4</kbd></a>
+      <a href="#reports" data-page="reports">紀錄<kbd>5</kbd></a>
+      <i id="nav-mark" aria-hidden="true"></i>
     </nav>
     <span id="access" class="access">連線中</span>
     <button id="settings" class="plain">設定</button>
@@ -49,6 +52,7 @@
             <dt>決策</dt><dd id="env-policy">—</dd>
             <dt>顯示卡</dt><dd id="env-gpu">—</dd>
             <dt>顯存</dt><dd id="env-memory">—</dd>
+            <dt>記憶體</dt><dd id="env-ram">—</dd>
           </dl>
         </section>
         <section class="block drops">
@@ -68,21 +72,22 @@
 
       <div class="col right" id="side-data">
         <section class="block">
-          <h2>訓練<span id="hero-round"></span></h2>
-          <div class="stage-line"><strong id="hero-training">—</strong><b id="hero-percent"></b></div>
-          <div id="hero-meter" class="ruler"></div>
-          <dl class="pairs"><dt>局面</dt><dd id="hero-progress">—</dd><dt>已花</dt><dd id="hero-elapsed">—</dd><dt>約剩</dt><dd id="hero-eta">—</dd></dl>
+          <h2>訓練<a href="#training">第 <b id="hero-number">—</b> 輪</a></h2>
+          <div class="stage-line"><strong id="hero-stage">—</strong><b id="hero-percent"></b></div>
+          <div id="hero-meter" class="ruler" role="img"><b></b></div>
+          <dl class="pairs"><dt>本輪約剩</dt><dd id="hero-eta">—</dd><dt>這段訓練約剩</dt><dd id="hero-plan">—</dd></dl>
         </section>
         <section class="block">
-          <h2>各輪勝率<span>95% 區間</span></h2>
-          <div class="plot" id="home-eval"></div>
+          <h2>對固定對手的勝率<span id="home-rate-now"></span></h2>
+          <canvas id="home-rate" class="home-rate" role="img" aria-label="對固定對手的勝率曲線"></canvas>
         </section>
         <section class="block">
-          <h2>推論速度<span id="speed-now"></span></h2>
-          <div class="plot" id="home-speed"></div>
+          <h2>決策速度<span id="speed-now"></span></h2>
+          <canvas id="home-speed" class="home-speed" role="img" aria-label="每一輪的決策速度"></canvas>
         </section>
         <section class="block grow">
-          <h2>最近對局<a href="#reports">全部</a></h2>
+          <h2>實戰對局<a href="#reports">全部</a></h2>
+          <div id="home-streak" class="streak"></div>
           <div id="home-matches" class="mini-list"></div>
         </section>
       </div>
@@ -98,18 +103,53 @@
     <section class="page training" id="training" aria-label="訓練" hidden>
       <div class="col left">
         <section class="block">
-          <h2 id="train-round">—</h2>
-          <ol id="route-list" class="steps"><li>收集局面</li><li>學習出法</li><li>更新局面評分</li><li>對目前最佳驗收</li><li>對起始模型驗收</li></ol>
-          <div id="train-meter" class="ruler"></div>
-          <div id="train-progress" class="progress-text">—</div>
+          <h2>目前這一輪</h2>
+          <p class="big">第 <b id="train-round">—</b> 輪</p>
           <p id="train-origin" class="dim"></p>
+          <div class="phase" id="phase-collect"><span>收集對局</span><em>—</em><i><b></b></i></div>
+          <div class="phase" id="phase-learn"><span>學習</span><em>—</em><i><b></b></i></div>
+          <div class="phase" id="phase-compare" hidden><span>正式比較</span><em>—</em><i><b></b></i></div>
+          <dl class="pairs"><dt>本輪約剩</dt><dd id="round-left">—</dd><dt>這段訓練約剩</dt><dd id="plan-left">—</dd><dt>累計對局</dt><dd id="total-games">—</dd><dt>累計決策</dt><dd id="total-decisions">—</dd></dl>
           <div class="row"><button class="mutates" id="train" disabled>開始訓練</button><button class="mutates" id="real" disabled>真實環境訓練</button><button class="stop mutates" id="train-stop" hidden>停止訓練</button></div>
         </section>
-        <section class="block grow evaluations">
-          <h2>各輪勝率<span>95% 區間</span></h2>
-          <div id="charts" class="plot"></div>
-          <p id="eval-insight" class="dim">等待驗收紀錄</p>
+        <section class="block grow">
+          <h2>正式比較<span>同一批對局</span></h2>
+          <div id="versions" class="versions"></div>
+          <p class="dim legend">空心是舊版，實心是新版。每次的對手條件不同，只比同一列的兩點。</p>
         </section>
+      </div>
+      <div class="center">
+        <div class="floor">
+          <canvas id="floor" tabindex="0" aria-label="訓練現場示意：左邊是同時進行的對局，右邊是模型。拖曳旋轉，滾輪縮放。"></canvas>
+          <div class="stage-info"><span id="floor-label">讀取中</span><span id="floor-result"></span></div>
+          <div class="stage-tip" id="floor-tip" hidden></div>
+        </div>
+        <section class="block rate">
+          <h2><span id="rate-title" class="title">勝率</span><span id="rate-readout" class="readout"></span>
+            <span class="tools"><span id="ranges" class="ranges"><button type="button" data-range="0">全部</button><button type="button" data-range="100">近 100 輪</button></span><button type="button" id="rate-replay">重播歷程</button></span></h2>
+          <canvas id="rate-chart" tabindex="0" role="img" aria-label="勝率曲線。左右方向鍵逐輪查看。"></canvas>
+          <p class="dim note">亮線合併最近 20 輪，灰帶是 95% 區間，小點是單輪。虛線處換過訓練設定，前後對手可能不同，不能直接比高低。</p>
+        </section>
+      </div>
+      <aside class="col right">
+        <section class="block">
+          <h2>對手<span>最近 20 輪勝率</span></h2>
+          <div id="rivals" class="rivals"></div>
+        </section>
+        <section class="block grow">
+          <h2>打法與學習<span>每輪</span></h2>
+          <div id="gauges" class="gauges"></div>
+        </section>
+      </aside>
+    </section>
+
+    <section class="page demo" id="demo" aria-label="示範" hidden>
+      <div class="col left">
+        <section class="block">
+          <h2>示範對局<button id="replay-start" class="mutates" disabled>開始示範</button></h2>
+          <p id="replay-label" class="dim">實戰使用的版本用你的牌組，對上起始模型</p><p id="replay-result" hidden></p>
+        </section>
+        <section class="block grow"><h2>出牌</h2><ol id="replay-events" class="events"><li>尚無出牌</li></ol></section>
       </div>
       <section id="spectator" class="spectator" aria-label="示範對局">
         <div class="score"><span class="red">紅 <b id="score-red">—</b></span><time id="replay-time">—:—</time><span class="blue"><b id="score-blue">—</b> 藍</span></div>
@@ -121,13 +161,8 @@
           <button id="replay-next" disabled>下一局</button>
         </div>
       </section>
-      <aside class="col right" aria-label="雙方手牌與出牌紀錄">
-        <section class="block">
-          <h2>示範對局<button id="replay-start" class="mutates" disabled>開始示範</button></h2>
-          <p id="replay-label" class="dim">目前採用的模型自己對打</p><p id="replay-result" hidden></p>
-        </section>
+      <aside class="col right" aria-label="雙方手牌">
         <section class="block team red"><h2>紅方<span>聖水 <b id="red-elixir">—</b></span></h2><meter id="red-gauge" min="0" max="10" value="0" aria-label="紅方聖水"></meter><div class="team-cards"><div id="red-hand" class="team-hand"></div><div class="next-card"><span id="red-next">—</span><small>下一張</small></div></div></section>
-        <section class="block grow"><h2>出牌</h2><ol id="replay-events" class="events"><li>尚無出牌</li></ol></section>
         <section class="block team blue"><h2>藍方<span>聖水 <b id="blue-elixir">—</b></span></h2><meter id="blue-gauge" min="0" max="10" value="0" aria-label="藍方聖水"></meter><div class="team-cards"><div id="blue-hand" class="team-hand"></div><div class="next-card"><span id="blue-next">—</span><small>下一張</small></div></div></section>
       </aside>
     </section>
@@ -151,7 +186,8 @@
     </section>
 
     <section class="page reports" id="reports" aria-label="紀錄" hidden>
-      <section class="block"><h2>對局<span id="match-count"></span></h2><div id="match-list" class="match-list"><p class="dim">載入中</p></div></section>
+      <section class="block"><h2>實戰戰績<span>自動連打，依模型版本</span></h2><div id="tally" class="tally"></div>
+        <h2>對局<span id="match-count"></span></h2><div id="match-list" class="match-list"><p class="dim">載入中</p></div></section>
       <section class="block" id="match-detail"><h2>出牌</h2><p class="dim">選一場對局查看。</p></section>
     </section>
   </main>

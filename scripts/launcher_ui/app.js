@@ -2,14 +2,13 @@
 
 const $ = (id) => document.getElementById(id);
 const svgNS = "http://www.w3.org/2000/svg";
-const pages = ["lobby", "training", "deck", "reports"];
-const stages = ["collect", "distill", "fit-value", "eval-best", "eval-base"];
+const pages = ["lobby", "training", "demo", "deck", "reports"];
 const settingsDialog = $("dialog");
 let state = null, page = "", deck = [], editing = false, cardMap = new Map();
 let noticeTimer, dialogCallback, dialogFocus, pending = false, stateBusy = false, logBusy = false;
-let matches = null, matchBusy = false, currentJob, logOffset = 0, logText = "", logPreference = null;
+let matches = null, matchSignature = "", selected = null, matchBusy = false, currentJob, logOffset = 0, logText = "", logPreference = null;
 let marking = false, rank = new Map(), checkAsked = false, checkSeen = null;
-let deckSignature = "", lastCharts = "", lastRates = "", lastHand = "", accessError = "";
+let deckSignature = "", lastHand = "", accessError = "";
 const reported = new Set();
 
 function element(tag, cls, text) {
@@ -82,6 +81,7 @@ const replay = new ArenaReplay({api, label, picture, notify, countText,
   canWrite: () => !!state && !state.read_only,
   job: () => state?.jobs?.spectate,
   refresh: () => refreshState()});
+const training = new TrainingView({api, notify});
 
 function navigate() {
   const requested = location.hash.slice(1);
@@ -97,8 +97,9 @@ function navigate() {
   replay.active(page, document.hidden);
   if (page === "deck") renderDeck();
   if (page === "reports" || page === "lobby") refreshReports();
-  drawEvals();
-  if (page === "lobby") renderSpeed(rateData);
+  training.active(page, document.hidden);
+  const link = document.querySelector(".nav a[aria-current]");
+  $("nav-mark").style.transform = `translateX(${link.offsetLeft}px) scaleX(${link.offsetWidth / 100})`;
   if (page !== "lobby") $("notice").hidden = true;
 }
 window.addEventListener("hashchange", navigate);
@@ -108,14 +109,6 @@ document.addEventListener("keydown", event => {
   if (target) location.hash = target;
 });
 
-function meter(target, progress) {
-  if (!target.firstChild) {
-    target.setAttribute("role","img");
-    target.append(element("b"));
-  }
-  target.setAttribute("aria-label", progress?.total ? `本階段進度 ${progress.done} / ${progress.total}` : "本階段尚無進度");
-  target.firstChild.style.transform = `scaleX(${progress?.total > 0 ? Math.min(1, progress.done / progress.total) : 0})`;
-}
 function drawHand() {
   const selected = state.config.deck || [];
   const sig = JSON.stringify([selected, state.cards_revision]);
@@ -159,34 +152,17 @@ function place(id, text, title) {
   if (title != null) node.title = title;
 }
 function renderState() {
-  const tr = state.training, env = state.environment, g = state.gpu, p = tr.progress;
+  const tr = state.training, env = state.environment, g = state.gpu, ram = state.memory;
   place("access", state.read_only ? "唯讀" : "已連線");
   place("env-mumu", env.mumu == null ? "未查詢" : env.mumu ? "執行中" : "未開啟");
   place("env-detector", env.detector.exists ? "就緒" : "找不到權重", env.detector.path);
-  place("env-policy", !env.policy.exists ? "找不到權重" : env.policy.path.match(/round-(\d+)/) ? `第 ${env.policy.path.match(/round-(\d+)/)[1]} 輪模型` : state.config.policy_weights ? "自訂模型" : "預設模型", env.policy.path);
+  const chosen = env.policy.path.match(/(account|lookahead_v1)\/round-(\d+)/);
+  place("env-policy", !env.policy.exists ? "找不到權重" : chosen ? (chosen[1] === "account" ? `專練第 ${chosen[2]} 版` : `通用第 ${chosen[2]} 輪`) : state.config.policy_weights ? "自訂模型" : "預設模型", env.policy.path);
   place("env-gpu", g ? `${g.load}%　${g.temperature}°C` : "—");
   place("env-memory", g ? `${(g.used / 1024).toFixed(1)} / ${(g.total / 1024).toFixed(1)} GB` : "—");
-  const current = tr.iteration == null ? "尚無資料" : `第 ${tr.iteration} 輪`;
-  const best = tr.best_round == null ? "尚未採用任何一輪" : `採用第 ${tr.best_round} 輪`;
-  const amount = value => value.toLocaleString("zh-TW");
-  place("train-round", current);
-  place("hero-round", current);
-  place("hero-training", tr.stage_name || "尚無資料");
-  place("hero-percent", p?.total ? `${(100 * p.done / p.total).toFixed(1)}%` : "");
-  place("hero-progress", p?.total ? `${amount(p.done)} / ${amount(p.total)}` : "—");
-  place("hero-elapsed", p?.elapsed > 0 ? duration(p.elapsed) : "—");
-  place("hero-eta", Number.isFinite(p?.eta) ? duration(p.eta) : "—");
-  $("train-progress").replaceChildren(element("strong",null,p?.total ? `${amount(p.done)} / ${amount(p.total)} 個局面` : "尚無進度"));
-  if (Number.isFinite(p?.eta)) $("train-progress").append(element("span",null,`約剩 ${duration(p.eta)}`));
-  place("train-origin", `${best}，${tr.running ? (tr.owned ? "由這個視窗啟動" : "由其他視窗啟動") : "沒有在訓練"}`);
-  meter($("train-meter"), p);
-  meter($("hero-meter"), p);
-  const pos = stages.indexOf(tr.stage);
-  [...$("route-list").children].forEach((li, i) => {
-    li.className = i === pos ? "current" : i < pos ? "past" : "";
-    if (i === pos) li.setAttribute("aria-current","step");
-    else li.removeAttribute("aria-current");
-  });
+  place("env-ram", ram ? `${(ram.used / 1024).toFixed(1)} / ${(ram.total / 1024).toFixed(1)} GB` : "—");
+  $("env-ram").classList.toggle("red", !!ram && ram.used / ram.total > .9);
+  training.update(state);
   $("train-stop").hidden = !tr.owned || !tr.job;
   $("train-stop").disabled = state.read_only || tr.job?.stopping;
   $("train-stop").textContent = tr.job?.stopping ? "正在停止" : "停止訓練";
@@ -194,10 +170,6 @@ function renderState() {
   drawHand();
   controls();
   if (page === "deck") renderDeck();
-  const evals = JSON.stringify(tr.evals);
-  if (evals !== lastCharts) { lastCharts = evals; renderCharts(tr.evals); }
-  const rates = JSON.stringify(p?.rates || []);
-  if (rates !== lastRates) { lastRates = rates; renderSpeed(p?.rates || []); }
   renderWork();
   for (const job of Object.values(state.jobs)) {
     if (job.exit && !job.stopping && !reported.has(job.id)) {
@@ -221,7 +193,7 @@ async function refreshState() {
     cardMap = new Map(state.cards.map(card => [card.id, card]));
     renderCheck();
     renderState();
-    if (first) { matches = null; refreshReports(); }  // 卡名到齊後再畫紀錄
+    if (first) { matchSignature = ""; refreshReports(); }  // 卡名到齊後再畫紀錄
     if (page === "lobby") refreshLog();
   } catch (error) {
     if (!state) {
@@ -291,101 +263,6 @@ function renderRealCounts() {
   $("live-count").textContent = [completed && `已完成 ${completed} 場`, updates && `已更新 ${updates} 次`,
     "候選模型要驗收通過才會採用"].filter(Boolean).join("，");
 }
-// 和訓練紀錄一樣，剛好在中間時取偶數（209/400 是 52.2%）。
-const percent = value => {
-  const tenths = value * 1000, up = Math.round(tenths);
-  return `${((up - (Math.abs(up - tenths - .5) < 1e-6 && up % 2 ? 1 : 0)) / 10).toFixed(1)}%`;
-};
-const roundOf = item => Number(item.file.match(/\d+/)?.[0]);
-const validCI = item => item.ci95?.length === 2 && item.ci95.every(Number.isFinite);
-
-// 勝率圖：每輪一格，圓點是對目前最佳、方塊是對起始模型，直線是 95% 區間。
-function evalChart(target, data, height) {
-  const width = Math.max(180, target.clientWidth || 264), left = 34, bottom = height - 18;
-  const chart = svg("svg",{viewBox:`0 0 ${width} ${height}`,height,role:"img","aria-label":data.length
-    ? data.map(item => `第 ${roundOf(item)} 輪對${item.kind} ${percent(item.win_rate)}`).join("；") : "尚無資料"});
-  if (!data.length) {
-    chart.append(svg("text",{x:0,y:16},"尚無資料"));
-    target.replaceChildren(chart);
-    return;
-  }
-  const values = data.flatMap(item => [item.win_rate, ...(validCI(item) ? item.ci95 : [])]);
-  const low = Math.floor(Math.min(.44, ...values) * 20) / 20, high = Math.ceil(Math.max(.6, ...values) * 20) / 20;
-  const y = v => 8 + (high - v) / (high - low) * (bottom - 14);
-  const rounds = [...new Set(data.map(roundOf))].sort((a,b) => a-b), cell = (width - left - 8) / rounds.length;
-  const x = round => left + cell * (rounds.indexOf(round) + .5);
-  for (let v = Math.ceil(low * 10) / 10; v <= high + .001; v += .1) {
-    const half = Math.abs(v - .5) < .001;
-    chart.append(svg("line",{x1:left,x2:width,y1:y(v),y2:y(v),class:half ? "half" : "axis"}),
-      svg("text",{x:0,y:y(v)+4},`${Math.round(v*100)}%`));
-  }
-  chart.append(svg("line",{x1:left,x2:width,y1:y(.52),y2:y(.52),class:"gate"}));
-  const probe = svg("line",{y1:8,y2:bottom,class:"probe"}), every = Math.ceil(rounds.length / (width / 60));
-  chart.append(probe);
-  rounds.forEach((round,i) => { if (i % every === 0) chart.append(svg("text",{x:x(round),y:height-3,"text-anchor":"middle"},`第 ${round} 輪`)); });
-  for (const item of data) {
-    const base = item.kind !== "目前最佳", cls = (base ? " base" : "") + (item.accepted ? " on" : "");
-    const cx = x(roundOf(item)) + (base ? 1 : -1) * Math.min(12, cell / 5), cy = y(item.win_rate);
-    if (validCI(item)) {
-      const [a, b] = item.ci95.map(y);
-      chart.append(svg("path",{d:`M${cx} ${a}V${b}M${cx-4} ${a}h8M${cx-4} ${b}h8`,class:"ci" + (base ? " base" : "")}));
-    }
-    chart.append(base ? svg("rect",{x:cx-3.5,y:cy-3.5,width:7,height:7,class:"mark" + cls}) : svg("circle",{cx,cy,r:4,class:cls}));
-  }
-  const readout = target.parentNode.querySelector("h2 span"), rest = "95% 區間";
-  for (const round of rounds) {
-    const zone = svg("rect",{x:x(round)-cell/2,y:0,width:cell,height,class:"hit"});
-    zone.onpointerenter = () => {
-      probe.setAttribute("x1",x(round)); probe.setAttribute("x2",x(round));
-      readout.textContent = `第 ${round} 輪　` + data.filter(item => roundOf(item) === round)
-        .map(item => `${item.kind === "目前最佳" ? "最佳" : "起始"} ${percent(item.win_rate)}`).join("　");
-    };
-    chart.append(zone);
-  }
-  chart.onpointerleave = () => { readout.textContent = rest; };
-  target.replaceChildren(chart);
-}
-let evalData = [];
-function renderCharts(all) {
-  evalData = all.filter(item => Number.isFinite(item.win_rate) && !item.error);
-  drawEvals();
-  const recent = evalData.filter(item => item.kind === "目前最佳").at(-1);
-  $("eval-insight").replaceChildren(...["● 對目前最佳　■ 對起始模型　實心為已採用","實線是採用門檻 52%，虛線是 50%",
-    recent ? `第 ${roundOf(recent)} 輪對上一版 ${percent(recent.win_rate)}，${recent.accepted === true ? "已採用" : recent.accepted === false ? "未採用" : "沒有採用紀錄"}` : ""]
-    .filter(Boolean).map(text => element("div",null,text)));
-}
-function drawEvals() {
-  if (page === "lobby") evalChart($("home-eval"), evalData, 118);
-  if (page === "training") evalChart($("charts"), evalData, Math.max(110, Math.min(300, $("charts").clientHeight)));
-}
-let rateData = [];
-function renderSpeed(rates) {
-  rateData = rates;
-  const target = $("home-speed"), now = $("speed-now"), width = Math.max(180, target.clientWidth || 264), height = 64;
-  const rest = rates.length ? `${Math.round(rates.at(-1)).toLocaleString("zh-TW")} 次/秒` : "";
-  now.textContent = rest;
-  const chart = svg("svg",{viewBox:`0 0 ${width} ${height}`,height,role:"img","aria-label":rest || "尚無資料"});
-  target.replaceChildren(chart);
-  if (rates.length < 2) { chart.append(svg("text",{x:0,y:16},"尚無資料")); return; }
-  const top = Math.ceil(Math.max(...rates) / 500) * 500, y = v => height - 4 - v / top * (height - 12), x = i => 34 + i * (width - 38) / (rates.length - 1);
-  for (const v of [0, top / 2, top]) chart.append(svg("line",{x1:34,x2:width,y1:y(v),y2:y(v),class:"axis"}), svg("text",{x:0,y:y(v)+4},v));
-  const probe = svg("line",{y1:4,y2:height-4,class:"probe"}), dot = svg("circle",{r:3,class:"on probe"});
-  chart.append(svg("polyline",{points:rates.map((v,i) => `${x(i)},${y(v)}`).join(" "),class:"curve"}),probe,dot,svg("rect",{x:34,y:0,width:width-34,height,class:"hit"}));
-  chart.onpointermove = event => {
-    const box = chart.getBoundingClientRect();
-    const i = Math.max(0, Math.min(rates.length - 1, Math.round((event.clientX - box.left - 34) / (width - 38) * (rates.length - 1))));
-    probe.setAttribute("x1",x(i)); probe.setAttribute("x2",x(i));
-    dot.setAttribute("cx",x(i)); dot.setAttribute("cy",y(rates[i]));
-    now.textContent = `${Math.round(rates[i]).toLocaleString("zh-TW")} 次/秒`;
-  };
-  chart.onpointerleave = () => { now.textContent = rest; };
-}
-let resizeTimer;
-window.addEventListener("resize", () => {
-  clearTimeout(resizeTimer);
-  resizeTimer = setTimeout(() => { drawEvals(); if (page === "lobby") renderSpeed(rateData); }, 120);
-});
-
 function fillFilters(cards) {
   const costs = [...new Set(cards.map(card => card.cost).filter(Number.isFinite))].sort((a,b)=>a-b);
   $("cost-filter").append(...costs.map(cost => {
@@ -509,44 +386,68 @@ function resultFor(outcome) {
   if (outcome === "interrupted") return ["unknown","中斷"];
   return ["unknown","未判定"];
 }
-function runDate(run) {
-  const bits = /^(\d{4})(\d\d)(\d\d)_(\d\d)(\d\d)(\d\d)/.exec(run || "");
-  return bits ? `${bits[2]}/${bits[3]} ${bits[4]}:${bits[5]}` : run || "無時間紀錄";
-}
+const matchDate = match => /^\d{4}-/.test(match.at || "") ? new Date(match.at).toLocaleString("zh-TW",
+  {month:"2-digit",day:"2-digit",hour:"2-digit",minute:"2-digit",hour12:false}) : "無時間紀錄";
 async function refreshReports() {
   if (matchBusy || document.hidden) return;
   matchBusy = true;
   try {
-    const data = (await api("matches")).matches;
-    if (JSON.stringify(matches) === JSON.stringify(data)) return;
-    matches = data;
-    $("match-count").textContent = `${matches.length} 場`;
-    $("home-matches").replaceChildren(...(matches.length ? matches.slice(0,8).map(match => {
-      const row = element("a");
+    const data = await api("matches"), sig = JSON.stringify(data);
+    if (sig === matchSignature) return;
+    const known = new Set((matches || []).map(match => match.id)), chosen = selected;
+    matchSignature = sig;
+    matches = data.matches;
+    $("match-count").textContent = `最近 ${matches.length} 場`;
+    const fresh = match => known.size && !known.has(match.id) ? " fresh-row" : "";
+    // 由舊到新排成一條，右邊是最近一場
+    $("home-streak").replaceChildren(...matches.slice(0,20).reverse().map((match, i) => {
+      const mark = element("i", resultFor(match.outcome)[0]);
+      mark.title = `${matchDate(match)}　${resultFor(match.outcome)[1]}`;
+      mark.style.setProperty("--delay", `${i * 25}ms`);
+      return mark;
+    }));
+    $("home-matches").replaceChildren(...(matches.length ? matches.slice(0,6).map(match => {
+      const row = element("a", fresh(match));
       row.href = "#reports";
-      row.append(element("span",null,runDate(match.run)),element("span",null,resultFor(match.outcome)[1]),element("span",null,`出牌 ${match.plays ?? "—"}`));
+      row.append(element("span",null,matchDate(match)),element("span",null,resultFor(match.outcome)[1]),element("span",null,`出牌 ${match.plays ?? "—"}`));
       row.onclick = () => selectMatch(match);
       return row;
     }) : [element("p","dim","尚無資料")]));
+    renderTally(data.tally);
     if (!matches.length) { $("match-list").replaceChildren(element("p","dim","尚無資料")); return; }
     $("match-list").replaceChildren(...matches.map(match => {
       const [tone,name] = resultFor(match.outcome);
-      const button = element("button",`match ${tone}`);
-      button.append(element("span",null,`${runDate(match.run)}　第 ${match.matches} 場`),element("span",null,name),element("span",null,`出牌 ${match.plays ?? "—"}`));
+      const button = element("button",`match ${tone}${fresh(match)}`);
+      button.append(element("span",null,matchDate(match)),element("span",null,match.version ? `第 ${match.version} 版` : ""),
+        element("span","result",name),element("span",null,`出牌 ${match.plays ?? "—"}`));
       button.onclick = () => selectMatch(match);
       return button;
     }));
-    selectMatch(matches[0]);
+    selectMatch(matches.find(match => match.id === chosen) || matches[0]);
   } catch (error) { $("match-list").replaceChildren(element("p","dim",error.message)); }
   finally { matchBusy = false; }
 }
+// 各版本在實戰的勝敗。場數少時區間很寬，一併寫出來。
+function renderTally(rows) {
+  $("tally").replaceChildren(...(rows.length ? [...rows].reverse().map(row => {
+    const win = row.victory || 0, loss = row.defeat || 0, draw = row.draw || 0, total = win + loss + draw, p = win / total;
+    const z = 1.96 ** 2, mid = (p + z / (2 * total)) / (1 + z / total), wide = 1.96 * Math.sqrt(p * (1 - p) / total + z / (4 * total ** 2)) / (1 + z / total);
+    const node = element("div"), bar = element("i"), won = element("b"), lost = element("u");
+    won.style.width = `${p * 100}%`; lost.style.width = `${loss / total * 100}%`;
+    bar.append(won, ...(loss ? [lost] : []));
+    node.append(element("span",null,`第 ${row.version} 版`), bar, element("strong",null,`${win} 勝 ${loss} 敗${draw ? ` ${draw} 平` : ""}`),
+      element("small",null,`勝率 ${Math.round(p * 100)}%，實際可能在 ${Math.round((mid - wide) * 100)}% 到 ${Math.round((mid + wide) * 100)}%`));
+    return node;
+  }) : [element("p","dim","尚無自動連打紀錄")]));
+}
 function selectMatch(match) {
+  selected = match.id;
   [...$("match-list").children].forEach((item,i) => item.setAttribute("aria-pressed",String(matches[i] === match)));
   showMatch(match);
 }
 function showMatch(match) {
   const head = element("h2",null,"出牌");
-  head.append(element("span",null,`${runDate(match.run)}　${resultFor(match.outcome)[1]}　共 ${match.plays ?? "—"} 次`));
+  head.append(element("span",null,`${matchDate(match)}　${resultFor(match.outcome)[1]}　共 ${match.plays ?? "—"} 次`));
   const items = match.timeline || [];
   if (!items.length) { $("match-detail").replaceChildren(head,element("p","dim","這一場沒有出牌紀錄。")); return; }
   const table = element("table"), top = element("tr"), wrap = element("div","table timeline");
@@ -632,7 +533,7 @@ function trainDialog() {
   Object.assign(field,{type:"number",min:"0.01",max:"168",step:"any",value:"8",required:true});
   const lab = element("label",null,"訓練時數");
   lab.append(field);
-  dialog("開始模擬訓練",[paragraph("從目前進度接續模擬訓練。關閉啟動器不會中斷這項工作。"),lab],
+  dialog("開始模擬訓練",[paragraph(`從第 ${state.training.iteration ?? 0} 輪接續，沿用上次的設定。關閉啟動器不會中斷這項工作。`),lab],
     "開始訓練",async () => {await change("train",{hours:field.valueAsNumber},"已啟動模擬訓練。"); location.hash = "training";});
 }
 $("train").onclick = $("lobby-train").onclick = trainDialog;
@@ -683,9 +584,9 @@ $("settings").onclick = () => {
   select.value = state.config.policy_weights === "best" ? "best" : state.config.policy_weights ? "custom" : "";
   select.disabled = state.read_only;
   const model = element("label",null,"決策模型");model.append(select);
-  const motion = element("label",null,"主頁動畫"), box = element("input");
+  const motion = element("label",null,"動畫"), box = element("input");
   Object.assign(box,{type:"checkbox",checked:replay.home.motion});
-  box.onchange = () => { replay.home.setMotion(box.checked); replay.playing = box.checked; };
+  box.onchange = () => { replay.home.setMotion(box.checked); replay.playing = box.checked; training.wake(); };
   motion.append(box);
   dialog("設定",[model,temperature,motion,paragraph("使用中的權重：" + state.environment.policy.path)],
     "儲存設定",state.read_only ? null : async () => {
@@ -695,6 +596,7 @@ $("settings").onclick = () => {
 };
 document.addEventListener("visibilitychange", () => {
   replay.active(page, document.hidden);
+  training.active(page, document.hidden);
   if (!document.hidden) {
     refreshState();
     if (page === "reports") refreshReports();
@@ -721,3 +623,5 @@ navigate();
 refreshState();
 setInterval(() => {if (!document.hidden) refreshState();}, 2500);
 setInterval(() => {if (!document.hidden && page === "lobby") refreshLog();}, 750);
+setInterval(() => {if (page === "lobby" || page === "reports") refreshReports();}, 20000);
+window.addEventListener("resize", () => { const link = document.querySelector(".nav a[aria-current]"); $("nav-mark").style.transform = `translateX(${link.offsetLeft}px) scaleX(${link.offsetWidth / 100})`; });

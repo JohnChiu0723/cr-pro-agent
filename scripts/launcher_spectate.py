@@ -17,20 +17,30 @@ from pathlib import Path
 CODE_ROOT = Path(__file__).resolve().parents[1]
 
 
-def model_source(root, assets, read):
-    from start import TRAIN_BASE, TRAIN_OUT
+def contestants(root, assets, read):
+    """Blue plays the user's deck with the adopted version; red is the model this training started from.
 
-    # In fixture mode the copy of state.json is authoritative; never read the
-    # active supervisor's state when the snapshot supplies the selected round.
-    try:
-        round_id = json.loads(read(root / TRAIN_OUT / "state.json")).get("best_round")
-    except (OSError, ValueError, AttributeError):
-        round_id = None
-    if type(round_id) is int and round_id > 0:
-        policy = assets / TRAIN_OUT / f"round-{round_id}/policy.pt"
-        if policy.is_file():
-            return policy, round_id
-    return assets / TRAIN_BASE, None
+    Without an adopted deck version both sides use the starting model and random decks. Only
+    round-N/policy.pt is opened: the trainer replaces its other checkpoints in place.
+    """
+    from start import DECK_TRAIN_OUT, TRAIN_BASE, TRAIN_OUT
+
+    def adopted(folder):
+        # In fixture mode the copied state.json is authoritative.
+        try:
+            state = json.loads(read(root / folder / "state.json"))
+            number = state["best_round"]
+        except (OSError, ValueError, KeyError, TypeError):
+            return None, None, None
+        path = assets / folder / f"round-{number}/policy.pt"
+        return (path, number, state.get("deck")) if type(number) is int and path.is_file() else (None, None, None)
+
+    general, _, _ = adopted(TRAIN_OUT)
+    general = general or assets / TRAIN_BASE
+    path, number, deck = adopted(DECK_TRAIN_OUT)
+    if path is None or not deck:
+        return [(general, "起始模型", None)] * 2
+    return [(path, f"第 {number} 版", tuple(deck)), (general, "起始模型", None)]
 
 
 def run(args):
@@ -61,11 +71,10 @@ def run(args):
     replay.mkdir(parents=True, exist_ok=True)
     catalog = load_catalog(str(root / "configs/cards.yaml"))
     rng = random.Random()
-    policy = None
-    current_source = None
-    state_path = root / "runs/crforge/lookahead_v1/state.json"
+    policies = {}
+    state_path = root / "runs/crforge/account/state.json"
     state_key = None
-    source = None
+    sides = None
     completed = 0
     with duel.open_engine(1) as vector:
         schema = vector.schema
@@ -77,20 +86,20 @@ def run(args):
                 updated = (st.st_mtime_ns, st.st_size)
             except OSError:
                 updated = None
-            if source is None or updated != state_key:
-                source = model_source(root, assets, read_shared)
+            if sides is None or updated != state_key:
+                sides = contestants(root, assets, read_shared)
                 state_key = updated
-            weights, round_id = source
-            if current_source != weights:
-                policy = BatchedFirstLight.load(str(weights), device="cpu", catalog=catalog, temperature=1.0,
-                                               bundle_path=str(assets / "models/firstlight/catalog_bundle.pt"),
-                                               decision_ticks=duel.DECISION_TICKS)
-                current_source = weights
-            selected = [cache(tuple(decks.sample_deck(rng))) for _ in range(2)]
+                policies = {path: policies.get(path) or BatchedFirstLight.load(
+                    str(path), device="cpu", catalog=catalog, temperature=1.0,
+                    bundle_path=str(assets / "models/firstlight/catalog_bundle.pt"),
+                    decision_ticks=duel.DECISION_TICKS) for path, _, _ in sides}
+            players = [policies[path] for path, _, _ in sides]
+            models = [name for _, name, _ in sides]
+            selected = [cache(deck or tuple(decks.sample_deck(rng))) for _, _, deck in sides]
             vector.reset([rng.randrange(1, 2**31)], [selected[0]], [selected[1]])
             memories = [SeatState(), SeatState()]
             for seat in (0, 1):
-                policy.reset(seat)
+                players[seat].reset(seat)
             game_id = datetime.now().strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(5)
             dest = replay / game_id
             dest.mkdir()
@@ -99,7 +108,7 @@ def run(args):
             for old in previous[:-5]:
                 if old != dest:
                     shutil.rmtree(old)
-            print(f"示範對局 {game_id}｜{'第 ' + str(round_id) + ' 輪' if round_id else '起始模型'}｜CPU", flush=True)
+            print(f"示範對局 {game_id}｜{models[0]} 對 {models[1]}｜CPU", flush=True)
             play_counts = [0, 0]
             pending = [deque(maxlen=24), deque(maxlen=24)]
             with (dest / "frames.jsonl").open("x", encoding="utf-8", buffering=1) as output:
@@ -137,7 +146,7 @@ def run(args):
                             events.append(dict(side=seat, card=name, x=x, y=y,
                                                spell=bool(item and item.kind == "spell"), tick=at))
                         play_counts[seat] = count
-                    frame = dict(tick=tick, seconds=round(states[0].elapsed_s, 2), round=round_id,
+                    frame = dict(tick=tick, seconds=round(states[0].elapsed_s, 2), models=models,
                                  sides=[dict(elixir=s.own_elixir, hand=[c.name for c in s.hand],
                                              next=s.next_card.name if s.next_card else None) for s in states],
                                  towers=towers, crowns=[info["crowns_0"], info["crowns_1"]], events=events,
@@ -154,7 +163,10 @@ def run(args):
                     if "result" in frame:
                         break
                     masks = vector.masks[0]
-                    actions = policy.act({i: (states[i], masks[i]) for i in (0, 1)}, ticks={0: tick, 1: tick})
+                    actions = {}
+                    for player in dict.fromkeys(players):
+                        seats = [i for i in (0, 1) if players[i] is player]
+                        actions |= player.act({i: (states[i], masks[i]) for i in seats}, ticks=dict.fromkeys(seats, tick))
                     for seat in (0, 1):
                         action = int(actions[seat])
                         if not 0 <= action < schema.actions or not masks[seat][action]:
