@@ -35,7 +35,7 @@ def test_red_clock_is_found_where_it_is_and_the_blue_one_is_not():
     patch = cv2.cvtColor(cv2.imread(str(FIXTURES / "enemy_clock.png")), cv2.COLOR_BGR2RGB)
     image[600:720, 300:420] = patch
     ((x, y, building),) = find_enemy_clocks(image)
-    assert building is None
+    assert building == "mini_pekka"
     assert abs(x - 360) <= 2 and abs(y - 660) <= 2
     red = (image[:, :, 0].astype(int) - image[:, :, 1] > 110) & (image[:, :, 0] > 170)
     image[red] = (110, 200, 255)
@@ -159,3 +159,20 @@ def test_skeletons_played_alone_still_count_after_a_tombstone():
         return clock_at(t, 1.0) if t >= 1.0 else [], units
 
     assert play(scene) == ["skeletons"]
+
+
+def test_mini_pekka_behind_the_clock_is_named_when_the_detector_misses_it():
+    image = np.full((1280, 720, 3), (222, 170, 95), dtype=np.uint8)
+    image[500:640, 300:440] = cv2.cvtColor(cv2.imread(str(FIXTURES / "enemy_mini_pekka.png")), cv2.COLOR_BGR2RGB)
+    ((x, y, behind),) = find_enemy_clocks(image)
+    assert behind == "mini_pekka"
+    assert play(lambda t: (clock_at(t, 1.0, x, y, behind), [])) == ["mini_pekka"]
+
+
+def test_unit_of_a_pictured_card_does_not_name_the_next_card_beside_it():
+    def scene(t):
+        clocks = clock_at(t, 1.0, 335.0, 505.0, "mini_pekka") + clock_at(t, 2.5)
+        units = [unit("mini_pekka", 1, 330, 505)] if t >= 1.9 else []
+        return clocks, units + ([unit("giant", 2, 300, 505)] if t >= 3.0 else [])
+
+    assert play(scene) == ["mini_pekka", "giant"]

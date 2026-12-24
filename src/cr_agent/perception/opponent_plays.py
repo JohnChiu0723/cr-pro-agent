@@ -53,6 +53,7 @@ class OpponentPlays:
     def __init__(self) -> None:
         self._clocks: list[_Clock] = []
         self._first_seen: dict[int, float] = {}
+        self._owner: dict[int, _Clock] = {}
         self.has_cage = False
         self._released: set[str] = set()
         self._mini_pekka = False
@@ -62,6 +63,7 @@ class OpponentPlays:
     def reset(self) -> None:
         self._clocks.clear()
         self._first_seen.clear()
+        self._owner.clear()
         self._flights.clear()
         self.has_cage = False
         self._released: set[str] = set()
@@ -96,7 +98,10 @@ class OpponentPlays:
                 self._clocks.append(clock)
             clock.building = clock.building or building
         open_clocks = [clock for clock in self._clocks if not clock.decided]
-        self._vote(open_clocks, enemies, now, size)
+        # 靠圖樣提早定案的時鐘仍要認領自己的單位，不然會算到隔壁的時鐘上。
+        claiming = [clock for clock in self._clocks
+                    if not clock.decided or clock.building and now - clock.first <= DECIDE_AFTER_S]
+        self._vote(claiming, enemies, now, size)
         plays: list[tuple[str | None, bool | None]] = []
         for clock in open_clocks:
             age = now - clock.first
@@ -144,6 +149,9 @@ class OpponentPlays:
             index = min(reach)[1]
             clock = clocks[index]
             fresh = unit.track_id is None or self._first_seen[unit.track_id] >= clock.first - FRESH_S
+            if fresh and unit.track_id is not None:
+                # 已經算在別張牌上的單位，走到這裡也不是新出的。
+                fresh = self._owner.setdefault(unit.track_id, clock) is clock
             (clock.votes if fresh else clock.old_votes)[unit.name] += 1
             if fresh:
                 seen.setdefault(index, Counter())[unit.name] += 1
