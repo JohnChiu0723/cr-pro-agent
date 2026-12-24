@@ -331,6 +331,9 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     if not 0.1 <= args.frame_seconds <= 10:
         build_parser().error("--frame-seconds 要在 0.1 到 10 之間")
+    if PageReader().account is None:
+        print("找不到 assets/nav/account.png，無法確認帳號，不開打。", file=sys.stderr, flush=True)
+        return 1
     if args.training is not None:
         from cr_agent.policy.trained_model import read_adopted
 

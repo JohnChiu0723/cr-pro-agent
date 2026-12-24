@@ -34,11 +34,15 @@ def test_reads_each_page_but_not_when_dimmed(page):
 
 def test_account_name_must_match():
     reader = PageReader()
+    x0, y0, x1, y1 = ACCOUNT_PATCH
+    reader.account = np.random.default_rng(0).integers(0, 255, (y1 - y0, x1 - x0, 3), dtype=np.uint8)
     image = _screen(reader, "lobby")
     assert not reader.is_expected_account(image)
-    x0, y0, x1, y1 = ACCOUNT_PATCH
     image[y0:y1, x0:x1] = reader.account
     assert reader.is_expected_account(image)
+    # 本機沒有帳號圖時不能放行。
+    reader.account = None
+    assert not reader.is_expected_account(image)
 
 
 def test_never_taps_on_unknown_page_and_stops():

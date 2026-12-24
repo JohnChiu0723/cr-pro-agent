@@ -75,7 +75,9 @@ class PageReader:
             page: [_load(folder / f"{page}_{i}.png") for i in range(len(boxes))]
             for page, boxes in PAGE_PATCHES.items()
         }
-        self.account = _load(folder / "account.png")
+        # 只留在本機的圖；沒有就無法確認帳號，一律當成不是。
+        account = folder / "account.png"
+        self.account = _load(account) if account.is_file() else None
         self.floor = [floor_pattern(_load(folder / f"chest_floor_{i}.png")[..., 0]) for i in range(len(CHEST_FLOOR))]
 
     def scores(self, image_rgb) -> dict[str, float]:
@@ -100,7 +102,7 @@ class PageReader:
         return min(scores)
 
     def is_expected_account(self, image_rgb) -> bool:
-        return patch_diff(image_rgb, self.account, ACCOUNT_PATCH) <= MAX_DIFF
+        return self.account is not None and patch_diff(image_rgb, self.account, ACCOUNT_PATCH) <= MAX_DIFF
 
 
 def _load(path: Path):
