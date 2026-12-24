@@ -660,7 +660,7 @@ class TrainingView {
       row.className = `version${used ? " used" : ""}`;
       row.innerHTML = "<header><span></span><em></em></header><i><s></s><u></u><b></b></i><footer><span></span><span></span></footer>";
       const [head, bar, foot] = row.children, gain = (v.new.rate - v.base.rate) * 100;
-      head.children[0].textContent = `${v.version ? `第 ${v.version} 版` : "新的比較"}${used ? "　使用中" : v.version ? "" : "　尚未採用"}`;
+      head.children[0].textContent = `${v.version ? `第 ${v.version} 版` : `新版 ${v.name.replace(/^candidate-/, "")}`}${used ? "　使用中" : v.version ? "" : "　尚未採用"}`;
       head.children[1].textContent = `${gain >= 0 ? "+" : "−"}${Math.abs(gain).toFixed(1)}`;
       foot.children[0].textContent = `${v.old ? `第 ${v.old} 版` : "起始模型"} ${pc(v.base.rate)}%`;
       foot.children[1].textContent = `${pc(v.new.rate)}%`;

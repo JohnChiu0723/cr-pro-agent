@@ -201,6 +201,7 @@ def ppo_round(iteration, won=6, lost=4, **extra):
                        "decisions_per_second": 800.0, "opponent_results": {
                            "everlight": {"win": won, "loss": lost, "draw": 0},
                            "push_left": {"win": 1, "loss": 0, "draw": 0}, "push_right": {"win": 0, "loss": 1, "draw": 0}},
+                       "post_update_reference_kl": .03,
                        "stage_seconds": {"collect": 100.0, "total": 200.0}, **extra}) + "\n"
 
 
@@ -267,14 +268,27 @@ def test_versions_show_the_round_and_the_comparison(root):
 
     (account / "state.json").write_text('{"best_round": 1, "deck": []}')
     (account / "arena-1.json").write_text(report("a", r"C:\x\runs\crforge\lookahead_v1\round-2\policy.pt"))
-    (root / "runs/arena/account-night.json").write_text(report("a", "same comparison"))
-    (root / "runs/arena/account-later.json").write_text(report("b", r"C:\x\runs\crforge\account\round-1\policy.pt"))
+    (root / "runs/arena/account-night.json").write_text(report("a", r"C:\x\runs\crforge\lookahead_v1\round-2\policy.pt"))
+    three = json.loads(report("c", r"C:\x\runs\crforge\account\round-1\policy.pt"))
+    for result, player, wins in zip(three["results"], ("steady.pt", three["results"][1]["player"]), (60, 50)):
+        result.update(player=player, wins=wins)
+    three["results"].append({**three["results"][0], "player": "bold.pt", "wins": 70})
+    (root / "runs/arena/account-later.json").write_text(json.dumps(three))
+    exam = json.loads(report("d", "old.pt"))  # an exam of the version in use is not a step
+    exam["results"][0]["player"] = r"C:\x\runs\crforge\account\round-1\policy.pt"
+    (root / "runs/arena/account-exam.json").write_text(json.dumps(exam))
     monitor = launcher_training.TrainingMonitor(root)
     versions = monitor.status([])["versions"]
     assert versions["best"] == 1
-    assert [(v["version"], v["old"], v["round"]) for v in versions["items"]] == [(1, None, 186), (None, 1, 186)]
+    assert [(v["version"], v["old"], v["round"]) for v in versions["items"]] == [
+        (1, None, 186), (None, 1, None), (None, 1, None)]
+    assert [(v["name"], v["new"]["wins"], v["base"]["wins"]) for v in versions["items"][1:]] == [
+        ("steady", 60, 50), ("bold", 70, 50)]
     assert versions["items"][0]["new"]["rate"] == .57
     assert monitor.history()["breaks"] == [186]
+    with (run / "metrics.jsonl").open("a") as file:  # rounds that only collect games carry no policy numbers
+        file.write(ppo_round(190, post_update_reference_kl=None) + ppo_round(191, post_update_reference_kl=None))
+    assert monitor.status([]) and monitor.history()["breaks"] == [186, 189]
 
 
 def test_comparison_progress_and_foreign_commands(root):

@@ -210,11 +210,14 @@ class TrainingMonitor:
     # --- comparisons -------------------------------------------------------------------------------
     @staticmethod
     def comparison(text):
-        data = json.loads(text)
-        sides = [dict(rate=r["win_rate"], games=r["valid_games"], wins=r["wins"],
-                      ci=r.get("win_rate_paired_bootstrap_95")) for r in data["results"][:2]]
-        return dict(sha=data["weights_sha256"], weights=data["weights"], old=TrainingMonitor.version_of(data["results"][1]["player"]),
-                    new=sides[0], base=sides[1])
+        """One item per new version. A report lists a new version, the current one, then any other new versions."""
+        first, current, *others = json.loads(text)["results"]
+
+        def side(r):
+            return dict(rate=r["win_rate"], games=r["valid_games"], wins=r["wins"], ci=r.get("win_rate_paired_bootstrap_95"))
+
+        return [dict(player=r["player"], old=TrainingMonitor.version_of(current["player"]), new=side(r), base=side(current))
+                for r in (first, *others)]
 
     @staticmethod
     def version_of(player):
@@ -227,17 +230,22 @@ class TrainingMonitor:
         state = self.cached(account / "state.json", json.loads) or {}
         best = state.get("best_round")
         result, seen = [], set()
+
+        def key(item):  # the adopted report is a reordered copy of the comparison
+            return item["player"], item["new"]["wins"], item["new"]["games"]
+
         for path in sorted(account.glob("arena-*.json"), key=lambda p: (len(p.name), p.name)):
-            if (item := self.cached(path, self.comparison)) and (match := re.search(r"(\d+)", path.name)):
-                result.append({**item, "version": int(match[1]), "at": self.stamp(path)})
-                seen.add(item["sha"])
+            if (found := self.cached(path, self.comparison)) and (match := re.search(r"(\d+)", path.name)):
+                result.append({**found[0], "version": int(match[1]), "at": self.stamp(path)})  # the adopted one is first
+                seen.update(key(item) for item in found)
         for path in (self.root / "runs/arena").glob("account-*.json"):
-            item = self.cached(path, self.comparison)
-            if item and item["sha"] not in seen and "candidate" in item["weights"]:
-                result.append({**item, "version": None, "at": self.stamp(path)})
+            for item in self.cached(path, self.comparison) or []:
+                # Reports about a version already in use are exams, not a step of this line.
+                if key(item) not in seen and self.version_of(item["player"]) is None:
+                    result.append({**item, "version": None, "name": Path(item["player"]).stem, "at": self.stamp(path)})
         for item in result:
-            item["round"] = self.round_at(self.stamp(Path(item.pop("weights"))))
-            item.pop("sha")
+            weights = Path(item.pop("player"))  # made elsewhere, its date says nothing about this line's rounds
+            item["round"] = self.round_at(self.stamp(weights)) if weights.is_relative_to(self.folder) else None
         return dict(best=best if type(best) is int else None, deck=state.get("deck"), items=result)
 
     @staticmethod
@@ -246,6 +254,14 @@ class TrainingMonitor:
             return path.stat().st_mtime
         except OSError:
             return None
+
+    def breaks(self):
+        """Last rounds before the training changed: a plan ended, or learning moved out of the rounds."""
+        found = {iteration for _, iteration, plan in self.blocks() if plan and iteration in self.rounds}
+        order = sorted(self.rounds)
+        found.update(a for a, b in zip(order, order[1:])
+                     if (self.rounds[a]["drift"] is None) != (self.rounds[b]["drift"] is None))
+        return sorted(found)
 
     def round_at(self, at):
         ends = [iteration for ended, iteration, _ in self.blocks() if at is not None and ended <= at + 5]
@@ -335,7 +351,7 @@ class TrainingMonitor:
             return dict(revision=self.revision, rounds=order, games=[r["games"] for r in rows],
                         versus={k: [list(r["versus"].get(k, (0, 0))) for r in rows] for k in keys},
                         metrics={k: [r[k] for r in rows] for k in (*METRICS, "seconds")},
-                        breaks=[iteration for _, iteration, plan in self.blocks() if plan and iteration in self.rounds],
+                        breaks=self.breaks(),
                         ) if self.folder else dict(revision=self.revision, rounds=[], games=[], versus={}, metrics={}, breaks=[])
 
     def resume_command(self, processes):
