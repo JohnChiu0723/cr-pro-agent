@@ -43,6 +43,8 @@ class ArenaScene {
     this.mode = plan ? "watch" : "idle";
     if (plan) Object.assign(this.cam, {yaw:0, pitch:1.5, zoom:.86});
     this.userZoom = 1;
+    this.movedAt = -1e9;
+    this.blurred = !document.hasFocus();
     this.userPitch = 0;
     this.taps = [];
     this.targets = [];
@@ -75,9 +77,10 @@ class ArenaScene {
   active(on) {
     this.on = on;
     if (on) { this.last = null; this.wake(); }
-    else { cancelAnimationFrame(this.raf); this.raf = 0; }
+    else { cancelAnimationFrame(this.raf); clearTimeout(this.later); this.raf = 0; }
   }
   wake() {
+    clearTimeout(this.later);
     if (this.on && !this.raf) this.raf = requestAnimationFrame(now => this.tick(now));
   }
   resize() {
@@ -111,6 +114,7 @@ class ArenaScene {
         Object.assign(this.drag, p);
       }
       this.pointer = p;
+      this.movedAt = performance.now();
       this.wake();
     };
     const release = e => {
@@ -138,10 +142,10 @@ class ArenaScene {
       this.idleAt = performance.now() + 2500;
       this.wake();
     };
-    // 視窗失焦一分鐘後停畫，把處理器留給訓練。
-    window.addEventListener("blur", () => { this.blurred = performance.now(); });
-    window.addEventListener("focus", () => { this.blurred = null; this.wake(); });
-    c.addEventListener("pointerenter", () => { this.blurred = null; this.wake(); });
+    // 視窗不在前面時放慢，把資源留給訓練。
+    window.addEventListener("blur", () => { this.blurred = true; });
+    window.addEventListener("focus", () => { this.blurred = false; this.wake(); });
+    c.addEventListener("pointerenter", () => this.wake());
   }
 
   /* ---------- 幾何 ---------- */
@@ -221,8 +225,10 @@ class ArenaScene {
   tick(now) {
     this.raf = 0;
     if (!this.on) return;
-    // 平常每秒 20 張，操作或視角移動時 30 張。
-    if (this.last != null && now - this.last < (this.pointer || this.settling ? 32 : 48)) { this.wake(); return; }
+    // 操作或視角移動時每秒 30 張，平常 20 張；有訓練在跑時 10 張，視窗不在前面再降到 4 張。
+    const pace = now - this.movedAt < 1000 || this.drag || this.settling ? 32 : this.blurred ? 250 : this.busy ? 100 : 48;
+    const wait = this.last == null ? 0 : pace - (now - this.last);
+    if (wait > 4) { clearTimeout(this.later); this.later = setTimeout(() => this.wake(), wait); return; }
     const dt = this.last == null ? 0 : Math.min(.1, (now - this.last) / 1000);
     this.last = now;
     const goal = VIEWS[this.mode], cam = this.cam, ease = this.moving ? 1 - Math.exp(-dt * 4.5) : 1;
@@ -244,9 +250,9 @@ class ArenaScene {
     this.draw(now);
     this.cost += (performance.now() - start - this.cost) * .1;
     this.view.drawn();
-    const asleep = this.blurred && now - this.blurred > 60000;
     this.settling = settling;
-    if (((this.moving || this.view.player.playing) && !asleep) || settling || this.drag) this.wake();
+    if (settling || this.drag) this.wake();
+    else if (this.moving || this.view.player.playing) this.later = setTimeout(() => this.wake(), Math.max(0, pace - (performance.now() - now) - 4));
   }
 
   draw(now) {

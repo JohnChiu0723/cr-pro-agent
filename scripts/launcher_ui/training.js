@@ -138,8 +138,6 @@ class RateChart extends Surface {
     this.draw(now);
     if (busy) { this.wake(); return; }
     this.last = null;
-    // 只剩端點的呼吸圈在動時，每秒畫 16 張就夠
-    if (!this.small && moving && this.view.running) { clearTimeout(this.later); this.later = setTimeout(() => this.wake(), 60); }
   }
   draw(now) {
     if (!this.fit()) return;
@@ -200,10 +198,9 @@ class RateChart extends Surface {
       ctx.fillStyle = "#ededed"; ctx.beginPath(); ctx.arc(head.x, head.y, small ? 2.5 : 3.5, 0, 7); ctx.fill();
       if (!small) {
         this.text(`${(head.p * 100).toFixed(1)}%`, head.x + 10, head.y + 5, "#ededed", "left", 13);
-        if (this.view.running && this.reveal >= 1 && motionOn()) {
-          const t = now % 2400 / 2400;
-          ctx.globalAlpha = (1 - t) * .7; ctx.strokeStyle = "#ededed"; ctx.lineWidth = 1;
-          ctx.beginPath(); ctx.arc(head.x, head.y, 4 + t * 14, 0, 7); ctx.stroke(); ctx.globalAlpha = 1;
+        if (this.view.running) {
+          ctx.globalAlpha = .4; ctx.strokeStyle = "#ededed"; ctx.lineWidth = 1;
+          ctx.beginPath(); ctx.arc(head.x, head.y, 8, 0, 7); ctx.stroke(); ctx.globalAlpha = 1;
         }
       }
     }

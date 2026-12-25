@@ -163,6 +163,7 @@ function renderState() {
   place("env-ram", ram ? `${(ram.used / 1024).toFixed(1)} / ${(ram.total / 1024).toFixed(1)} GB` : "—");
   $("env-ram").classList.toggle("red", !!ram && ram.used / ram.total > .9);
   training.update(state);
+  replay.home.busy = replay.train.busy = replay.board.busy = state.training.running;
   $("train-stop").hidden = !tr.owned || !tr.job;
   $("train-stop").disabled = state.read_only || tr.job?.stopping;
   $("train-stop").textContent = tr.job?.stopping ? "正在停止" : "停止訓練";

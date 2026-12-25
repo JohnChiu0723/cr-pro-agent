@@ -4,6 +4,7 @@ from __future__ import annotations
 import argparse
 import hmac
 import http.client
+import importlib
 import json
 import math
 import os
@@ -279,8 +280,11 @@ class Launcher:
             return None
         if str(CODE_ROOT) not in sys.path:
             sys.path.append(str(CODE_ROOT))
-        from training.crforge_rl.decks import FOCUS_DECKS
+        from training.crforge_rl import decks
 
+        if focus not in decks.FOCUS_DECKS:  # 啟動器開著時才加的牌組
+            decks = importlib.reload(decks)
+        FOCUS_DECKS = decks.FOCUS_DECKS
         return list(FOCUS_DECKS[focus].cards) if focus in FOCUS_DECKS else None
 
     def due_game(self, line):
