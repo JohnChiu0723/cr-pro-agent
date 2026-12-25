@@ -26,11 +26,18 @@ import build_real_yolo as real
 import generate_synth_yolo as synth
 from cr_agent.perception.badge import find_badges
 from cr_agent.perception.detector import ARENA_CROP_XYXY
+from cr_agent.perception.unit_tracker import BRAWLER_READ_AS
 
 X0, Y0, X1, Y1 = ARENA_CROP_XYXY
 SURE_FRAMES = 4
+OWN_DECK = {"arrows", "fireball", "giant", "goblin_cage", "minions", "musketeer", "skeletons", "valkyrie"}
 # 小於這個間隔的相鄰畫面幾乎一樣，只留一張。
 APART_S = 0.7
+# 舊模型在這批錄影裡固定認錯的名字，逐軌看圖核對過（2026-12-25）：16 條 pekka 全是迷你皮卡，砲車全是加農砲。
+FIXED_NAMES = {("enemy", "pekka"): "mini_pekka", ("enemy", "cannon_cart"): "cannon"}
+# 同一批裡多半是認錯、又說不準是誰的，出現就整張不用。
+UNSURE = {"baby_dragon", "bandit", "battle_healer", "electro_wizard", "elite_barbarians", "executioner", "hunter",
+          "night_witch", "rascals", "royal_recruits"}
 
 
 def cut_badges(image, found) -> dict[str, list]:
@@ -75,17 +82,23 @@ def label_row(row, sure, class_of, badges, dropped: Counter):
             dropped["剛放下還沒看到"] += 1
             return None
         if name == "goblin_brawler":
+            # 沒有這一類；unit_tracker 把頭上有牌的火箭當成牠，標籤照同一個約定，不能當背景教。
+            boxes.append((f"{side}_{BRAWLER_READ_AS}", bbox))
             continue
+        # 覺醒版只有爆竹是真的；我方出現牌組以外的名字也是認錯。
+        if (name in UNSURE if side == "enemy" else name not in OWN_DECK) or (evolved and name != "firecracker"):
+            dropped["名字多半認錯"] += 1
+            return None
         if (track, name) not in sure or side not in ("ally", "enemy"):
             dropped["名字不穩"] += 1
             return None
-        full = real.canonical_name(side, name, bool(evolved))
+        full = real.canonical_name(side, FIXED_NAMES.get((side, name), name), bool(evolved))
         if full not in class_of:
             dropped["沒有這個類別"] += 1
             return None
         boxes.append((full, bbox))
     for name, side, bbox, confidence, category, _evolved in row["conf"]:
-        if category == "spell_projectile" and confidence >= 0.6 and f"{side}_{name}" in class_of:
+        if category == "spell_projectile" and name != BRAWLER_READ_AS and confidence >= 0.6 and f"{side}_{name}" in class_of:
             boxes.append((f"{side}_{name}", bbox))
     for badge in badges:
         if badge.side == "enemy" and not any(
