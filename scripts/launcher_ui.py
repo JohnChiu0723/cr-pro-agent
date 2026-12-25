@@ -810,6 +810,8 @@ def reopen(root):
     A launcher outlives its window for a moment, or for minutes after a crash of the browser.
     Opening again in that time used to end with a message and no window.
     """
+    if show_window():
+        return True
     try:
         address = json.loads(window_file(root).read_text(encoding="utf-8"))
         url = f"http://127.0.0.1:{int(address['port'])}/?token={address['token']}"
@@ -822,8 +824,6 @@ def reopen(root):
             connection.close()
     except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
         return False
-    if show_window():
-        return True
     if browser := browser_executable():
         subprocess.Popen(browser_command(browser, url, Path(root).resolve() / "runs/ui/browser-profile"))
         return True
