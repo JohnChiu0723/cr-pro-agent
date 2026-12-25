@@ -80,8 +80,10 @@ const replay = new ArenaReplay({api, label, picture, notify, countText,
   ready: () => cardMap.size,
   canWrite: () => !!state && !state.read_only,
   job: () => state?.jobs?.spectate,
-  refresh: () => refreshState()});
-const training = new TrainingView({api, notify, replay, picture, label});
+  refresh: () => refreshState(),
+  redraw: () => live.redraw()});
+const live = new LiveGame({api, stage: () => state ? state.training.live?.stage : "wait"}, replay);
+const training = new TrainingView({api, notify, ready: () => cardMap.size, picture, label});
 
 function navigate() {
   const requested = location.hash.slice(1);
@@ -95,6 +97,7 @@ function navigate() {
   document.querySelectorAll(".nav a").forEach(a => a.dataset.page === page
     ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current"));
   replay.active(page, document.hidden);
+  live.active(page, document.hidden);
   if (page === "deck") renderDeck();
   if (page === "reports" || page === "lobby") refreshReports();
   training.active(page, document.hidden);
@@ -163,7 +166,7 @@ function renderState() {
   place("env-ram", ram ? `${(ram.used / 1024).toFixed(1)} / ${(ram.total / 1024).toFixed(1)} GB` : "—");
   $("env-ram").classList.toggle("red", !!ram && ram.used / ram.total > .9);
   training.update(state);
-  replay.home.busy = replay.train.busy = replay.board.busy = state.training.running;
+  live.home.busy = live.train.busy = replay.board.busy = state.training.running;
   $("train-stop").hidden = !tr.owned || !tr.job;
   $("train-stop").disabled = state.read_only || tr.job?.stopping;
   $("train-stop").textContent = tr.job?.stopping ? "正在停止" : "停止訓練";
@@ -229,7 +232,7 @@ function renderWork() {
 let previewMode = null;
 function sceneMode() {
   const running = {live:"play","dry-run":"watch","real-train":"real"}[activeJobs()[0]?.kind];
-  replay.home.setMode(previewMode || running || "idle");
+  live.home.setMode(previewMode || running || "idle");
 }
 for (const button of $("actions").children) {
   const show = () => { previewMode = button.dataset.view; sceneMode(); };
@@ -586,8 +589,8 @@ $("settings").onclick = () => {
   select.disabled = state.read_only;
   const model = element("label",null,"決策模型");model.append(select);
   const motion = element("label",null,"動畫"), box = element("input");
-  Object.assign(box,{type:"checkbox",checked:replay.home.motion});
-  box.onchange = () => { replay.home.setMotion(box.checked); replay.playing = box.checked; training.wake(); };
+  Object.assign(box,{type:"checkbox",checked:live.home.motion});
+  box.onchange = () => { for (const scene of [live.home, live.train, replay.board]) scene.setMotion(box.checked); training.wake(); };
   motion.append(box);
   dialog("設定",[model,temperature,motion,paragraph("使用中的權重：" + state.environment.policy.path)],
     "儲存設定",state.read_only ? null : async () => {
@@ -597,6 +600,7 @@ $("settings").onclick = () => {
 };
 document.addEventListener("visibilitychange", () => {
   replay.active(page, document.hidden);
+  live.active(page, document.hidden);
   training.active(page, document.hidden);
   if (!document.hidden) {
     refreshState();

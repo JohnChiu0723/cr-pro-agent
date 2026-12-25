@@ -11,6 +11,7 @@ import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -49,7 +50,6 @@ RUN_LIVE = re.compile(r'(?:^|[\s/\\"])run_live\.py(?=\s|"|$)', re.IGNORECASE)
 REAL_TRAIN = re.compile(r'(?:^|[\s/\\"])auto_rl_train\.py(?=\s|"|$)', re.IGNORECASE)
 
 
-SHOW_EVERY = 900  # seconds between the games that the training page records by itself
 
 
 class Failure(Exception):
@@ -173,6 +173,73 @@ def read_increment(path, offset, limit=65536):
     return data[:count], offset + count
 
 
+class LiveFeed:
+    """The training battle being played right now, sent here by the trainer (training/crforge_rl/live_view.py).
+
+    The trainer only sends while the request file is fresh, and that is only while a page is showing the battle.
+    """
+
+    wait = 8  # seconds one reading may wait for the next tick
+
+    def __init__(self, request):
+        self.request, self.key, self.asked = request, secrets.token_hex(8), 0
+        self.socket, self.count, self.frames, self.news = None, 0, [], threading.Condition()
+
+    def ask(self):
+        if self.request is None or time.monotonic() - self.asked < 2:
+            return
+        self.asked = time.monotonic()
+        if self.socket is None:
+            self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+            self.socket.bind(("127.0.0.1", 0))
+            threading.Thread(target=self.listen, daemon=True).start()
+            self.request.parent.mkdir(parents=True, exist_ok=True)
+            self.request.write_text(json.dumps(dict(port=self.socket.getsockname()[1], key=self.key)), encoding="utf-8")
+        try:
+            os.utime(self.request)
+        except OSError:
+            self.request.write_text(json.dumps(dict(port=self.socket.getsockname()[1], key=self.key)), encoding="utf-8")
+
+    def listen(self):
+        while True:
+            try:
+                frame = json.loads(self.socket.recv(65535))
+                if frame.pop("key") != self.key or not isinstance(frame["game"], str):
+                    continue
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            except OSError:
+                return
+            self.add(frame)
+
+    def add(self, frame):
+        with self.news:
+            if self.frames and frame["game"] != self.frames[-1]["game"]:
+                last = self.frames[-1]["game"]  # its end may not have been read yet
+                self.frames = [f for f in self.frames if f["game"] == last][-20:]
+            self.count += 1
+            self.frames.append({**frame, "n": self.count, "at": time.time()})
+            self.news.notify_all()
+
+    def read(self, after):
+        """The frames after number ``after``; a page that has just opened gets the current battle so far."""
+        self.ask()
+        with self.news:
+            if after > self.count:  # the page was talking to an earlier launcher
+                after = 0
+            self.news.wait_for(lambda: self.count > after, self.wait)
+            frames = [f for f in self.frames if f["n"] > after]
+            if not after and frames:
+                frames = [f for f in frames if f["game"] == frames[-1]["game"]]
+            return {"frames": frames, "now": time.time()}
+
+    def close(self):
+        if self.socket:
+            self.request.unlink(missing_ok=True)
+            self.socket.close()
+
+
 class Launcher:
     def __init__(self, root, read_only=False, *, probe=True):
         from cr_agent.state.tables import load_catalog
@@ -184,7 +251,7 @@ class Launcher:
         self.base = self.root / start.TRAIN_OUT
         self.lock = threading.RLock()
         self.jobs = {}
-        self.shown_at = 0
+        self.live = LiveFeed(None if read_only else self.store / "live-view.json")
         self.window = WindowLease()
         self.processes = None if probe else []
         self.gpu = None
@@ -286,22 +353,6 @@ class Launcher:
             decks = importlib.reload(decks)
         FOCUS_DECKS = decks.FOCUS_DECKS
         return list(FOCUS_DECKS[focus].cards) if focus in FOCUS_DECKS else None
-
-    def due_game(self, line):
-        """Whether the training page should get a new game: a newer round, and the last game is a while ago."""
-        if not line or time.time() - self.shown_at < SHOW_EVERY:
-            return False
-        folder = self.store / "spectate"
-        names = sorted((p.name for p in folder.iterdir() if REPLAY_ID.fullmatch(p.name)), reverse=True) if folder.is_dir() else []
-        for name in names[:1]:
-            try:
-                first = json.loads(read_increment(folder / name / "frames.jsonl", 0)[0].splitlines()[0])
-            except (OSError, ValueError, IndexError):
-                break
-            same = first.get("run") == Path(line["folder"]).name and first.get("iteration") == line["round"]
-            began = datetime.strptime(name[:15], "%Y%m%d-%H%M%S").timestamp()
-            return not same and time.time() - began >= SHOW_EVERY
-        return True
 
     def train_command(self, hours):
         try:
@@ -452,7 +503,7 @@ class Launcher:
             "play": {"mode", "confirm_training", "check"}, "train": {"hours"},
             "real-train": {"confirm_training", "check"},
             "stop": {"job"}, "deck": {"deck"}, "settings": {"temperature", "policy_weights"},
-            "spectate": {"speed", "next", "auto"}, "owned": {"card", "owned"}, "check-cards": set(),
+            "spectate": {"speed", "next"}, "owned": {"card", "owned"}, "check-cards": set(),
         }
         if name not in fields:
             raise Failure(404, "沒有這個動作。")
@@ -521,10 +572,6 @@ class Launcher:
                 raise ValueError("示範速度只能選 1、2 或 4 倍。")
             job, line = self.active(name), self.monitor.contestants()
             busy = self.trainer() or any(RUN_LIVE.search(cmd) for _, cmd in self.processes or [])
-            if auto := body.get("auto", False):
-                if job or self.processes is None or self.active("live", "dry-run", "real-train") or not self.due_game(line):
-                    return {"job": self.job_view(job) if job else None}
-                self.shown_at = time.time()
             if job:
                 if "speed" in body:
                     (self.store / "spectate/speed").write_text(str(speed), encoding="ascii")
@@ -540,7 +587,7 @@ class Launcher:
             if self.active("live", "dry-run"):
                 raise Failure(409, "對戰正在進行，錄示範會拖慢反應，請打完再開始。")
             # Training and ladder battles need the processor more: one game, only on time nothing else wants.
-            gentle = ["--games", "1", "--gentle"] if auto or busy or self.active("train", "real-train") else []
+            gentle = ["--games", "1", "--gentle"] if busy or self.active("train", "real-train") else []
             if line:
                 gentle += ["--training", line["folder"], "--base", str(self.root / line["base"]), "--focus", line["focus"]]
             replay = self.store / "spectate"
@@ -702,6 +749,8 @@ def make_server(app, port):
                 if url.path == "/api/matches":
                     with app.match_lock:
                         return self.json(app.matches.read())
+                if url.path == "/api/live":
+                    return self.json(app.live.read(int(query.get("after", ["0"])[0])))
                 if url.path == "/api/training":
                     return self.json(app.monitor.history())
                 if url.path in ("/api/log", "/api/replay"):
@@ -931,6 +980,7 @@ def run(args):
             return serve_window(app, server, no_window=args.no_window, desktop=args.desktop)
     finally:
         app.stop_probing.set()
+        app.live.close()
         if note:
             note.unlink(missing_ok=True)
 

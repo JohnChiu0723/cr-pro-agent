@@ -1,6 +1,6 @@
 "use strict";
 
-/* 主控台的立體線框戰場。所有動作都來自示範對局的影格，沒有影格時只畫空場地。
+/* 主控台的立體線框戰場。所有動作都來自訓練對局或示範對局的影格，沒有影格時只畫空場地。
    世界座標：x 為 18 格寬、z 為 32 格長（藍方在 +z）、y 向上。 */
 const INK = "#ededed", GROUND = "#0a0a0a", SIDE = ["#6aa3e0", "#e05252"];
 const LEVELS = [.1, .2, .36, .62, 1];
@@ -666,7 +666,7 @@ class MatchStrip {
     const mid = Math.round((h - 14) / 2) + .5, amp = mid - 8;
     ctx.strokeStyle = "#6a6a6a"; ctx.beginPath(); ctx.moveTo(16, mid); ctx.lineTo(w - 16, mid); ctx.stroke();
     ctx.fillStyle = "#a0a0a0";
-    if (!player.frames.length) { ctx.fillText("尚無示範對局", 16, h - 4); return; }
+    if (!player.frames.length) { ctx.fillText("尚無對局", 16, h - 4); return; }
     ctx.beginPath();
     for (let s = 0; s <= this.span; s += 5) {
       const x = Math.round(this.toX(s)) + .5, big = s % 30 === 0;

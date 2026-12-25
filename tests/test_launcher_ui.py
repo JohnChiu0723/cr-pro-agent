@@ -399,39 +399,41 @@ def test_any_training_is_followed_with_its_own_comparisons(root, monkeypatch):
     assert (state["name"], state["running"], state["focus"]) == ("ppo_v1", False, "skeleton_king")
 
 
-def test_training_page_gets_a_new_game_only_now_and_then(root, serve, monkeypatch):
-    run = deck_line(root)
+def test_live_battle_is_asked_for_received_and_followed(root, serve, monkeypatch):
+    import socket
+
+    monkeypatch.setattr(ui.LiveFeed, "wait", .2)
     app, server = serve()
-    cookie, launched = auth(app, server), []
+    cookie = auth(app, server)
+    read = lambda after=0: json.loads(request(server, f"/api/live?after={after}", cookie=cookie)[2])["frames"]
+    note = root / "runs/ui/live-view.json"
+    assert not note.exists()  # the trainer sends nothing until a page shows the battle
+    assert read() == []
+    ask = json.loads(note.read_text(encoding="utf-8"))
 
-    class Running:
-        poll = staticmethod(lambda: None)
+    def send(count, **frame):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.sendto(json.dumps({"key": ask["key"], **frame}).encode(), ("127.0.0.1", ask["port"]))
+        with app.live.news:
+            assert app.live.news.wait_for(lambda: app.live.count >= count, 3)
 
-    def launch(kind, command, **_):
-        launched.append(command)
-        app.jobs[kind] = dict(id=ui.Launcher.new_id(kind), pid=1, kind=kind, process=Running, started=0)
-        return {"kind": kind}
+    send(0, game="a", tick=0, key="someone else")
+    send(1, game="a", tick=5)
+    send(2, game="a", tick=10, result=0)
+    assert [f["tick"] for f in read()] == [5, 10] and "key" not in read()[0]
+    send(3, game="b", tick=0)
+    assert [(f["game"], f["tick"]) for f in read(1)] == [("a", 10), ("b", 0)]  # the end is not lost
+    assert [f["game"] for f in read()] == ["b"]  # a page opened now starts with this battle
+    assert read(3) == [] and [f["game"] for f in read(99)] == ["b"]
+    app.live.close()
+    assert not note.exists()
 
-    monkeypatch.setattr(app, "launch", launch)
-    ask = lambda: json.loads(request(server, "/api/spectate", {"auto": True}, cookie=cookie)[2])["job"]
-    app.processes = []
-    assert ask() is None and not launched  # nothing is known about any training
-    app.processes = [(4, DECK_RUN)]
-    assert app.state()["training"]["deck"][1] == "skeleton_king"
-    assert ask() and "--gentle" in launched[0]
-    assert launched[0][launched[0].index("--training"):] == [
-        "--training", str(run), "--base", str(root / "runs/crforge/account/round-3/policy.pt"), "--focus", "skeleton_king"]
-    app.jobs.clear()
-    assert ask() is None  # just recorded one
-    app.shown_at = 0
-    game = root / "runs/ui/spectate/20260101-000000-0123456789"
-    game.mkdir(parents=True)
-    (game / "frames.jsonl").write_text('{"run":"ppo_v1","iteration":11}\n')
-    assert ask() is None  # this round has been shown
-    assert app.replay("", 0)["id"] is None  # and that game was cut short
-    (game / "frames.jsonl").write_text('{"run":"ppo_v1","iteration":10}\n{"result":0}\n')
-    assert app.replay("", 0)["id"] == game.name
-    assert ask() and len(launched) == 2
+
+def test_read_only_launcher_never_asks_for_the_live_battle(root, serve, monkeypatch):
+    monkeypatch.setattr(ui.LiveFeed, "wait", .1)
+    app, server = serve(read_only=True)
+    assert json.loads(request(server, "/api/live", cookie=auth(app, server))[2])["frames"] == []
+    assert not (root / "runs/ui/live-view.json").exists()
 
 
 def test_copying_the_model_never_holds_it_for_long(tmp_path, monkeypatch):

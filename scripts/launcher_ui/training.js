@@ -1,6 +1,6 @@
 "use strict";
 
-/* 訓練頁。數字全部來自訓練紀錄，戰場是用最新一輪的模型在模擬器裡打出來的對局。 */
+/* 訓練頁。數字全部來自訓練紀錄，戰場是訓練當下正在打的其中一場。 */
 const WINDOW = 20;  // 勝率曲線取最近幾輪合併計算
 const RIVALS = [
   ["fixed","固定對手","這條訓練線的起始模型，一直不變，最適合看有沒有變強"],
@@ -267,8 +267,8 @@ class Spark extends Surface {
 }
 
 class TrainingView {
-  constructor({api, notify, replay, picture, label}) {
-    this.api = api; this.notify = notify; this.replay = replay; this.picture = picture; this.label = label;
+  constructor({api, notify, ready, picture, label}) {
+    this.api = api; this.notify = notify; this.ready = ready; this.picture = picture; this.label = label;
     this.get = id => document.getElementById(id);
     this.key = "fixed"; this.range = 0; this.cursor = null; this.shown = null; this.breakNames = new Map();
     this.history = null; this.revision = null; this.offset = 0;
@@ -342,7 +342,7 @@ class TrainingView {
     this.get("train-now").textContent = stage ? {start:"正在載入模型", collect:"正在訓練，收集對局中", learn:"正在訓練，學習中",
       choose:"正在挑選起點", compare:`正在比較${live.name ? `，${live.name}對起點` : "新舊版本"}`}[stage] : t.iteration == null ? "還沒有訓練紀錄" : "目前沒有在訓練";
     const cards = t.deck || [], signature = cards.join();
-    if (signature !== this.deckSignature && this.replay.ready()) {
+    if (signature !== this.deckSignature && this.ready()) {
       this.deckSignature = signature;
       this.get("train-deck").replaceChildren(...cards.map(card => {
         const node = document.createElement("a");
@@ -387,12 +387,6 @@ class TrainingView {
     for (const id of ["plan-left","hero-plan"]) this.get(id).textContent = plan > 0 ? duration(plan) : "—";
     const ago = this.state.finished ? now - this.state.finished : NaN;
     this.get("train-updated").textContent = ago >= 0 ? `${ago < 60 ? "剛剛" : ago < 3600 ? `${Math.floor(ago / 60)} 分前` : `${duration(ago)}前`}更新` : "";
-    // 戰場下方寫明這一場是哪來的，不會被當成示意動畫
-    const frame = this.replay.frames[0], id = this.replay.id, recording = this.replay.working();
-    const made = id ? `${id.slice(4,6)}/${id.slice(6,8)} ${id.slice(9,11)}:${id.slice(11,13)} 錄製` : "";
-    this.get("train-source").textContent = !frame ? (recording ? "正在用最新一輪的模型打第一場" : "還沒有對局。訓練時開著這一頁，就會用最新一輪的模型打一場。")
-      : `${made}，不是示意動畫。${recording ? "正在用更新的模型打下一場" : stage ? "約每 15 分鐘換新的一場" : ""}`;
-    if (!frame) this.get("train-game").textContent = "模擬器實際對局";
   }
   choose() {
     if (!this.history) return;
