@@ -58,10 +58,11 @@ FOCUS_DECKS: dict[str, FocusDeck] = {
         (11,) * 8, 11, 11, evolutions=("skeleton_army", "witch"), hero="skeleton_king",
         gaps={-1: .2, 0: .5, 1: .3},
     ),
-    # The account's deck since 2026-12-25 14:22, about 2000 trophies; opponents' towers are mostly 2 or 3 levels higher.
+    # The account's deck since 2026-12-25 14:22, about 2000 trophies. That day opponents' towers were 2 levels
+    # higher in 39 of 66 matches, 3 in 23 and 1 in 3.
     "hog": FocusDeck(
         ("hog_rider", "skeletons", "cannon", "zap", "fireball", "electro_spirit", "musketeer", "valkyrie"),
-        (7, 7, 8, 7, 6, 7, 6, 6), 6, 7, gaps={1: .2, 2: .4, 3: .3, 4: .1}, share=.75, low_arena=True,
+        (7, 7, 8, 7, 6, 7, 6, 6), 6, 7, gaps={1: .1, 2: .5, 3: .35, 4: .05}, share=.75, low_arena=True,
     ),
 }
 
