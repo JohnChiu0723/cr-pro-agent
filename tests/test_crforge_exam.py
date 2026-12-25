@@ -22,7 +22,8 @@ def _row(pair, result, group="general|clean view|lead 3"):
 
 
 def test_training_uses_none_of_it():
-    known = {frozenset(deck) for deck in (decks.USER_DECK, decks.ACCOUNT_DECK, *decks.TRAIN_DECKS)}
+    known = {frozenset(deck) for deck in (decks.USER_DECK, *(f.cards for f in decks.FOCUS_DECKS.values()),
+                                          *decks.TRAIN_DECKS)}
     lists = {*exam.DECKS, *exam.HOG_DECKS}
     assert len({frozenset(deck) for deck in lists}) == len(lists) == 13
     assert not known & {frozenset(deck) for deck in lists}

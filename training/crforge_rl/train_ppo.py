@@ -1088,8 +1088,10 @@ def main(argv: list[str] | None = None) -> int:
     if len(args.deck_mix) != 3 or any(value < 0 for value in args.deck_mix) or sum(args.deck_mix) <= 0:
         parser.error("--deck-mix must be three nonnegative weights with a positive sum")
     conditions = Conditions.from_args(parser, args)
-    if args.focus_deck != "account" and (not args.account_deck or args.pool or conditions.live_decks):
-        parser.error("--focus-deck needs --account-deck, and no --pool or --live-decks")
+    if args.focus_deck != "account" and (not args.account_deck or args.pool):
+        parser.error("--focus-deck needs --account-deck and no --pool")
+    if conditions.live_decks and not FOCUS_DECKS[args.focus_deck].low_arena:
+        parser.error("--live-decks needs a deck of the low arenas")
     if args.account_deck and not conditions.live_levels:
         parser.error("--account-deck needs --live-levels")
     if args.actor_device not in ("cpu", "server") and not torch.cuda.is_available():

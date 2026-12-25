@@ -48,6 +48,20 @@ def test_slots_and_levels(vector):
     assert gaps == {-1, 0, 1}
 
 
+def test_the_hog_deck_meets_stronger_opponents():
+    from training.crforge_rl.live_conditions import LevelSampler
+
+    if reason := duel.engine_unavailable_reason():
+        pytest.skip(reason)
+    hog, sampler = FOCUS_DECKS["hog"], LevelSampler(duel.TABLES)
+    sampler.lowest = dict.fromkeys(ACCOUNT_DECK, 1)
+    pairs = [sampler.sample_account(random.Random(i), hog.levels, ACCOUNT_DECK, tower=hog.tower, king=hog.king,
+                                    gaps=hog.gaps) for i in range(300)]
+    assert not hog.slotted and {own.tower for own, _ in pairs} == {6, 7, 8}
+    assert {other.tower - own.tower for own, other in pairs} == {1, 2, 3, 4}
+    assert all(own.king == own.tower + 1 for own, _ in pairs)
+
+
 def test_the_ability_is_offered_and_pressed(vector):
     """Play the champion, then choose its button through the same code as training."""
     from types import SimpleNamespace
