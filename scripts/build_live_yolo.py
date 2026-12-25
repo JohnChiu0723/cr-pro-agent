@@ -111,6 +111,7 @@ def main() -> int:
     parser.add_argument("--frames", type=Path, default=ROOT / "runs" / "autoplay")
     parser.add_argument("--segment", type=Path, default=real.SEGMENT, help="KataCR 切片資料夾。")
     parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--deck", default="", help="之後要用的牌組會出現在場上的單位，逗號分隔；合成畫面多貼我方的這些。")
     parser.add_argument("--synth", type=int, default=4500)
     parser.add_argument("--repeat", type=int, default=2, help="實戰畫面在一輪裡出現幾次。")
     parser.add_argument("--seed", type=int, default=4)
@@ -190,8 +191,11 @@ def main() -> int:
     weak = {"ice_spirit", "electro_spirit", "royal_hogs", "barbarians", "skeletons", "prince", "fire_spirit", "heal_spirit"}
     focus = sorted(name for name in sprites if name.startswith("enemy_")
                    and (name[6:].removeprefix("evo_") in weak or name[6:] not in seen))
+    deck = {name.strip() for name in args.deck.split(",") if name.strip()}
+    if missing := [name for name in deck if f"ally_{name}" not in sprites]:
+        raise SystemExit(f"沒有這些單位的切片：{missing}")
     for index in range(args.synth):
-        canvas, lines = real.compose(rng.choice(plates), sprites, bars, class_of, set(), rng, focus, 0.4)
+        canvas, lines = real.compose(rng.choice(plates), sprites, bars, class_of, deck, rng, focus, 0.35 if deck else 0.4)
         cv2.imwrite(str(args.out / "images" / "train" / f"synth_{index:05d}.jpg"), canvas, [cv2.IMWRITE_JPEG_QUALITY, 92])
         (args.out / "labels" / "train" / f"synth_{index:05d}.txt").write_text("\n".join(lines), encoding="utf-8")
     body = [f"path: {args.out.resolve().as_posix()}", "train: images/train", "val: images/real_val", "names:"]

@@ -161,7 +161,7 @@ class AutoBattle:
                  matches: int, deadline: float, match_timeout_s: float = 900.0,
                  clock=time.monotonic, sleep=time.sleep, emergency=lambda: False, save=None,
                  recover=None, record=None, frame_s=1.0, memory=lambda: (1e9, 1e9, 1e9),
-                 idle_s: float = 0.0) -> None:
+                 idle_s: float = 0.0, start_now: bool = False) -> None:
         self.reader, self.navigator = reader, navigator
         self.grab, self.tap, self.screen_state = grab, tap, screen_state
         self.start_child, self.out = start_child, Path(out)
@@ -172,7 +172,7 @@ class AutoBattle:
         self.frame_s = frame_s
         self.record = record or (lambda image, run_dir, seconds: None)
         self.memory = memory
-        self.idle_s = idle_s
+        self.idle_s, self.start_now = idle_s, start_now
         self.attempts = 0
         self.recoveries = 0
         self.outcomes: list[str | None] = []
@@ -190,7 +190,8 @@ class AutoBattle:
     def run(self) -> str:
         failures = 0
         try:
-            self.wait_for_idle()
+            if not self.start_now:
+                self.wait_for_idle()
         except StopRun as exc:
             return str(exc)
         while len(self.outcomes) < self.matches:
@@ -358,6 +359,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--matches", type=int, default=1, help="打幾場，預設 1。")
     parser.add_argument("--idle-minutes", type=float, default=0.0,
                         help="開打前、或配對被人取消後，等大廳連續幾分鐘沒人動才（繼續）打。0 是不等。")
+    parser.add_argument("--start-now", action="store_true", help="這次開打不等，之後配對被取消才照 --idle-minutes 等。")
     parser.add_argument("--hours", type=float, default=2.0, help="最多跑幾小時，時間到就不再開新局。")
     parser.add_argument("--training", type=Path, default=None, metavar="DIR",
                         help="訓練輸出目錄，每場用它目前採用的模型；預設同 start.py。")
@@ -461,6 +463,7 @@ def main(argv=None) -> int:
             recover=None if args.no_recover or args.mode == "friend" else recover,
             record=None if args.no_frames else record, frame_s=args.frame_seconds,
             idle_s=0.0 if args.mode == "friend" else args.idle_minutes * 60,
+            start_now=args.start_now,
             memory=(lambda: (*free_memory_gb()[:2], float("inf"))) if args.cpu else free_memory_gb,
         )
         reason = runner.run()
