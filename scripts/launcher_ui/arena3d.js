@@ -225,15 +225,16 @@ class ArenaScene {
   tick(now) {
     this.raf = 0;
     if (!this.on) return;
-    // 操作或視角移動時每秒 30 張，平常 20 張；有訓練在跑時 10 張，視窗不在前面再降到 4 張。
-    const pace = now - this.movedAt < 1000 || this.drag || this.settling ? 32 : this.blurred ? 250 : this.busy ? 100 : 48;
+    // 操作或視角移動時每秒 30 張，平常 20 張；視窗不在前面或有訓練在跑時 4 張，
+    // 而且只在對局有新場面時畫、不自動轉動視角：每畫一次都會打斷顯示卡上的訓練。
+    const pace = now - this.movedAt < 1000 || this.drag || this.settling ? 32 : this.blurred || this.busy ? 250 : 48;
     const wait = this.last == null ? 0 : pace - (now - this.last);
     if (wait > 4) { clearTimeout(this.later); this.later = setTimeout(() => this.wake(), wait); return; }
     const dt = this.last == null ? 0 : Math.min(.1, (now - this.last) / 1000);
     this.last = now;
     const goal = VIEWS[this.mode], cam = this.cam, ease = this.moving ? 1 - Math.exp(-dt * 4.5) : 1;
     let settling = false;  // 視角還在移動
-    if (this.mode === "idle" && this.moving && !this.drag && now > this.idleAt) {
+    if (this.mode === "idle" && this.moving && !this.busy && !this.drag && now > this.idleAt) {
       cam.yaw += dt * TAU / 90;
       this.userPitch *= Math.exp(-dt * .35);
     }
@@ -252,7 +253,7 @@ class ArenaScene {
     this.view.drawn();
     this.settling = settling;
     if (settling || this.drag) this.wake();
-    else if (this.moving || this.view.player.playing) this.later = setTimeout(() => this.wake(), Math.max(0, pace - (performance.now() - now) - 4));
+    else if (this.view.player.playing || this.taps.length || (this.moving && !this.busy)) this.later = setTimeout(() => this.wake(), Math.max(0, pace - (performance.now() - now) - 4));
   }
 
   draw(now) {
