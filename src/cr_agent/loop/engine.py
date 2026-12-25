@@ -35,7 +35,7 @@ from cr_agent.perception.own_brawler import (
     CAGE, CAGE_LASTS_S, CAGE_MIDDLE, find_own_brawlers, with_own_brawlers,
 )
 from cr_agent.perception.own_valkyrie import BODY_H, NAME as VALKYRIE, find_own_valkyries, with_own_valkyries
-from cr_agent.perception.unit_tracker import BRAWLER, UnitTracker, trust_badges
+from cr_agent.perception.unit_tracker import BRAWLER, SURE_CONFIDENCE, UnitTracker, trust_badges
 from cr_agent.policy.base import Policy
 from cr_agent.policy.rule_policy import MIN_DEPLOY_Y
 from cr_agent.loop.just_played import JustPlayed
@@ -378,6 +378,7 @@ class Engine:
                     badges.result(),
                     self._moved,
                     faint=keep_possible(faint, self.own_deck),
+                    sure={tuple(det.bbox) for det in detections if (det.confidence or 0.0) >= SURE_CONFIDENCE},
                     side_of_new=lambda unit: self._resolve_new(unit, elapsed_s, image),
                 )
                 # 還沒看過血條的都沒受過傷。模型把「沒有血量」當成快死了，不能留空白。

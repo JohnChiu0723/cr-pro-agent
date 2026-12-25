@@ -33,6 +33,11 @@ _BADGELESS = ("spell_projectile", "tower_troop")
 _ONE_HIT = "skeletons"
 # 這一場看過這麼多個敵方單位有牌，才相信「沒有牌就不是單位」。牌子換了樣式認不出來時，不能把敵人全藏起來。
 BADGES_PROVED = 3
+# 走了這麼多格還認得到的，一定是單位，沒看到牌只是認不出那種牌（例如覺醒的菱形牌）。塔和布景不會走。
+WALKED_TILES = 1.5
+# 偵測器這麼有把握時，沒看到牌只代表牌認不出來或被擋住，不能把單位刪掉。
+# 13 場錄影裡，信心 0.7 以上又找不到牌的敵方單位，抽看 36 個都是真的；假的（開場字幕）都在 0.6 以下。
+SURE_CONFIDENCE = 0.7
 
 
 def _iou(left: tuple[float, float, float, float], right: tuple[float, float, float, float]) -> float:
@@ -77,6 +82,10 @@ class _Track:
     healed: int = 0
     # 幾幀被看成覺醒的。
     evolved: int = 0
+    # 第一次看到的位置（格）。
+    start: tuple[float, float] | None = None
+    # 偵測器曾經很有把握。
+    sure: bool = False
     alive: bool | None = None
 
 
@@ -131,7 +140,7 @@ class UnitTracker:
             return track.alive
         return track.missing <= (1 if track.hits > 1 and track.unit.category != "spell_projectile" else 0)
 
-    def follow(self, badges, shift, faint=(), side_of_new=None) -> list[UnitState]:
+    def follow(self, badges, shift, faint=(), side_of_new=None, sure=frozenset()) -> list[UnitState]:
         """用等級牌決定偵測器漏看的單位是死是活，並改掉只閃一下的錯名字。
 
         敵方單位一直有牌，我方受傷後才有。看得到的單位先認領自己頭上的牌，剩下的牌接給漏看的單位：
@@ -139,13 +148,15 @@ class UnitTracker:
         還有牌沒人認領，代表那裡有一隻沒認到的單位，這時才採用偵測器沒把握的框；
         敵方只採用這一場確實出現過的名字，沒把握又沒出現過的多半認錯。
         ``badges`` 是這一幀的牌；``shift(unit, dx, dy)`` 把單位在畫面上移動幾個像素；
-        ``faint`` 是信心不到門檻的單位，信心高的在前。
+        ``faint`` 是信心不到門檻的單位，信心高的在前；``sure`` 是這一幀信心很高的框（UnitState.bbox）。
         """
         free = {index: badge for index, badge in enumerate(badges)}
         owner: dict[int, _Track] = {}
         pairs = []
         for track in self._tracks:
             track.alive = None
+            if not track.missing and track.unit.bbox in sure:
+                track.sure = True
             if track.missing or track.unit.bbox is None or track.unit.category in _BADGELESS:
                 continue
             for index, badge in free.items():
@@ -208,6 +219,7 @@ class UnitTracker:
                 len(self._badged_enemies) >= BADGES_PROVED
                 and track.unit.side == "enemy" and not track.badged and track.unit.category not in _BADGELESS
                 and not (track.hits > 1 and track.unit.name in self._enemy_names)
+                and not track.sure and not (track.hits >= SURE_HITS and _walked(track))
             ):
                 track.alive = False
         return self._publish()
@@ -314,7 +326,7 @@ class UnitTracker:
                     kept = replace(kept, evolved=not kept.evolved)
                 output.append(_Track(self._carry_id(kept, track.unit.track_id), box, 0, 1.0, _known_side(unit),
                                      track.hits + 1, badge=track.badge, badged=track.badged, healed=track.healed,
-                                     evolved=evolved))
+                                     evolved=evolved, start=track.start, sure=track.sure))
                 continue
             # 看過牌的單位，死活由 follow() 看牌決定；血少也先留著，再出現時才不會被當成滿血的新單位。
             if not _holdable(track.unit, -1.0 if track.badged else self.hp_keep):
@@ -328,7 +340,7 @@ class UnitTracker:
             confidence = max(0.0, 1.0 - missing / float(self.max_hold_frames))
             output.append(_Track(track.unit, track.box, missing, confidence, hits=track.hits, badge=track.badge,
                                  badged=track.badged, followed=track.followed, lost=track.lost, disputed=track.disputed,
-                                 healed=track.healed, evolved=track.evolved))
+                                 healed=track.healed, evolved=track.evolved, start=track.start, sure=track.sure))
         self._tracks = output
         for unit_index, (unit, box) in enumerate(incoming):
             if unit_index not in used_units:
@@ -348,7 +360,8 @@ class UnitTracker:
                 unit = replace(unit, side=side)
             if track_id is not None:
                 unit = replace(unit, track_id=int(track_id))
-        self._tracks.append(_Track(self._carry_id(unit, unit.track_id), box, 0, 1.0, seen, evolved=int(unit.evolved)))
+        self._tracks.append(_Track(self._carry_id(unit, unit.track_id), box, 0, 1.0, seen, evolved=int(unit.evolved),
+                                   start=(unit.x, unit.y)))
 
     def _carry_id(self, unit: UnitState, previous: int | None) -> UnitState:
         track_id = previous if previous is not None else unit.track_id
@@ -415,6 +428,12 @@ def trust_badges(units, faint, badges, owners=()) -> tuple[list[UnitState], list
             unit = replace(unit, name=BRAWLER, category="unit", air=False)
         both[index] = unit
     return both[: len(units)], both[len(units) :]
+
+
+def _walked(track: _Track) -> bool:
+    return track.start is not None and (
+        max(abs(track.unit.x - track.start[0]), abs(track.unit.y - track.start[1])) >= WALKED_TILES
+    )
 
 
 def _right_above(unit: UnitState, badge) -> bool:

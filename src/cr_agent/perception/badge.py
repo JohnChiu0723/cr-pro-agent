@@ -36,6 +36,11 @@ _MIN_SQUARE = 0.55
 FIELD = (24, 96, 700, 1072)
 _FILL = {"enemy": ((165, 0, 50), (255, 85, 135)), "ally": ((40, 135, 190), (125, 203, 255))}
 _EDGE = {"enemy": ((45, 0, 0), (175, 70, 95)), "ally": ((0, 0, 75), (95, 255, 215))}
+# 數字有白色和金色兩種（同一場裡兩種都會出現），金色的邊緣偏橘；
+# 正中間一定有純金色，靠這點和木頭、布幕的顏色分開。
+_GOLD = ((195, 95, 0), (255, 235, 75))
+_PURE_GOLD = ((240, 185, 0), (255, 230, 75))
+_MIN_PURE = 10
 # 國王塔的藍色砲台中間有反光，長得像牌；兵不會站在塔上。
 _OWN_KING = (345, 815, 415, 870)
 
@@ -60,33 +65,48 @@ def find_badges(image_rgb) -> list[Badge]:
     field = np.ascontiguousarray(image[top:bottom, left:right, :3])
     red, green, blue = cv2.split(field)
     white = cv2.inRange(field, (205, 205, 205), (255, 255, 255))
-    lettered = cv2.inRange(_share(white), 26, 122)
+    gold, pure = cv2.inRange(field, *_GOLD), cv2.inRange(field, *_PURE_GOLD)
+    # 兩種數字分開找：白色數字旁邊常有橘色的頭髮或火光，混在一起會認歪。
+    digits = [(mask, _share(mask)) for mask in (white, gold)]
+    lettered = [cv2.inRange(share, 26, 122) for _mask, share in digits]
     found: list[Badge] = []
     for side, warm, cold, gap in (("enemy", red, blue, 80), ("ally", blue, red, 95)):
         fill = cv2.bitwise_and(cv2.inRange(field, *_FILL[side]), cv2.inRange(cv2.subtract(warm, cold), gap, 255))
         filled = _share(fill)
-        likely = cv2.bitwise_and(lettered, cv2.inRange(filled, 66, 255))
-        rows, columns = np.nonzero(likely)
-        if not len(rows):
-            continue
-        contrast = cv2.inRange(cv2.subtract(red, green), 40, 255) if side == "enemy" else cv2.inRange(
-            cv2.subtract(blue, red), 55, 255)
-        edge = cv2.bitwise_and(cv2.bitwise_and(cv2.inRange(field, *_EDGE[side]), contrast), cv2.bitwise_not(fill))
-        framed = _share(edge)[rows, columns].astype(np.int32)
-        colour = filled[rows, columns].astype(np.int32)
-        total = colour + _share(white)[rows, columns] + framed
-        good = (framed >= 15) & (total >= 204)
-        rows, columns = rows[good], columns[good]
-        score = total[good] + np.minimum(colour[good], 127) // 2
-        while len(score):
-            best = int(score.argmax())
-            x, y = int(columns[best]), int(rows[best])
-            apart = (np.abs(columns - x) > 9) | (np.abs(rows - y) > 9)
-            rows, columns, score = rows[apart], columns[apart], score[apart]
-            if side == "ally" and _OWN_KING[0] <= x + left <= _OWN_KING[2] and _OWN_KING[1] <= y + top <= _OWN_KING[3]:
+        coloured = cv2.inRange(filled, 66, 255)
+        framing = None
+        for (digit, share), likely in zip(digits, lettered):
+            rows, columns = np.nonzero(cv2.bitwise_and(likely, coloured))
+            if not len(rows):
                 continue
-            if _is_framed_digit(white, edge, x, y):
-                found.append(Badge(side, float(x + left), float(y + top)))
+            if framing is None:
+                contrast = cv2.inRange(cv2.subtract(red, green), 40, 255) if side == "enemy" else cv2.inRange(
+                    cv2.subtract(blue, red), 55, 255)
+                edge = cv2.bitwise_and(
+                    cv2.bitwise_and(cv2.inRange(field, *_EDGE[side]), contrast), cv2.bitwise_not(fill))
+                framing = _share(edge)
+            framed = framing[rows, columns].astype(np.int32)
+            colour = filled[rows, columns].astype(np.int32)
+            total = colour + share[rows, columns] + framed
+            good = (framed >= 15) & (total >= 204)
+            rows, columns = rows[good], columns[good]
+            score = total[good] + np.minimum(colour[good], 127) // 2
+            while len(score):
+                best = int(score.argmax())
+                x, y = int(columns[best]), int(rows[best])
+                apart = (np.abs(columns - x) > 9) | (np.abs(rows - y) > 9)
+                rows, columns, score = rows[apart], columns[apart], score[apart]
+                if side == "ally" and (
+                    _OWN_KING[0] <= x + left <= _OWN_KING[2] and _OWN_KING[1] <= y + top <= _OWN_KING[3]
+                ):
+                    continue
+                if digit is gold and (
+                    np.count_nonzero(pure[max(0, y - 9) : y + 10, max(0, x - 8) : x + 9]) < _MIN_PURE
+                    or any(abs(one.x - x - left) <= 9 and abs(one.y - y - top) <= 9 for one in found)
+                ):
+                    continue
+                if _is_framed_digit(digit, edge, x, y):
+                    found.append(Badge(side, float(x + left), float(y + top)))
     return [replace(badge, health=unit_health(image, badge, found)) for badge in found]
 
 
