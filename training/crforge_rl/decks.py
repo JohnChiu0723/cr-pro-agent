@@ -64,6 +64,10 @@ FOCUS_DECKS: dict[str, FocusDeck] = {
         ("hog_rider", "skeletons", "cannon", "zap", "fireball", "electro_spirit", "musketeer", "valkyrie"),
         (7, 7, 8, 7, 6, 7, 6, 6), 6, 7, gaps={1: .1, 2: .5, 3: .35, 4: .05}, share=.75, low_arena=True,
     ),
+    # The deck before that one with the upgrades known by then, to compare the two against the same opponents.
+    "account_now": FocusDeck(
+        ACCOUNT_DECK, (3, 7, 5, 5, 6, 6, 6, 6), 6, 7, gaps={1: .1, 2: .5, 3: .35, 4: .05}, low_arena=True,
+    ),
 }
 
 
