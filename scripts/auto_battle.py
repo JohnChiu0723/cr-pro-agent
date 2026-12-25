@@ -160,7 +160,8 @@ class AutoBattle:
     def __init__(self, *, reader, navigator, grab, tap, screen_state, start_child, out: Path,
                  matches: int, deadline: float, match_timeout_s: float = 900.0,
                  clock=time.monotonic, sleep=time.sleep, emergency=lambda: False, save=None,
-                 recover=None, record=None, frame_s=1.0, memory=lambda: (1e9, 1e9, 1e9)) -> None:
+                 recover=None, record=None, frame_s=1.0, memory=lambda: (1e9, 1e9, 1e9),
+                 idle_s: float = 0.0) -> None:
         self.reader, self.navigator = reader, navigator
         self.grab, self.tap, self.screen_state = grab, tap, screen_state
         self.start_child, self.out = start_child, Path(out)
@@ -171,6 +172,7 @@ class AutoBattle:
         self.frame_s = frame_s
         self.record = record or (lambda image, run_dir, seconds: None)
         self.memory = memory
+        self.idle_s = idle_s
         self.attempts = 0
         self.recoveries = 0
         self.outcomes: list[str | None] = []
@@ -187,6 +189,10 @@ class AutoBattle:
 
     def run(self) -> str:
         failures = 0
+        try:
+            self.wait_for_idle()
+        except StopRun as exc:
+            return str(exc)
         while len(self.outcomes) < self.matches:
             if self.clock() >= self.deadline:
                 self.collect_result()
@@ -231,6 +237,27 @@ class AutoBattle:
                 print(f"記憶體剩 {ram:.1f} GB、顯示卡 {vram:.1f} GB，先等別的程式釋放再開下一場。", flush=True)
             self.sleep(5)
 
+    def wait_for_idle(self, timeout_s: float = 7200.0) -> None:
+        """有人在用遊戲時不搶。停在大廳連續 idle_s 秒沒換過畫面，才當作沒人在用。"""
+        if not self.idle_s:
+            return
+        print(f"等大廳連續 {self.idle_s / 60:.0f} 分鐘沒人動再開打。", flush=True)
+        since, end = None, self.clock() + timeout_s
+        while self.clock() < end:
+            if self.emergency():
+                raise StopRun("使用者按了緊急停止")
+            if (self.out / "STOP").exists():
+                raise StopRun("收到 STOP 檔")
+            if self.read_page(self.grab()) != "lobby":
+                since = None
+            elif since is None:
+                since = self.clock()
+            elif self.clock() - since >= self.idle_s:
+                self.navigator.reset()
+                return
+            self.sleep(1)
+        raise StopRun(f"等了 {timeout_s / 60:.0f} 分鐘，遊戲一直沒有停在大廳")
+
     def play_one(self) -> None:
         self.wait_for_memory()
         index = len(self.outcomes) + 1
@@ -241,6 +268,8 @@ class AutoBattle:
         started = self.clock()
         fought = False
         clean = False
+        searching = left_lobby = False
+        strange = 0
         try:
             while child.running():
                 if self.emergency():
@@ -255,13 +284,27 @@ class AutoBattle:
                     self.record(image, run_dir, now - started)
                 # 打過以後，結算頁要留給 run_live 讀勝負，等它結束才收。
                 if not fought:
+                    # 滑動換頁的瞬間名牌會跑位，連看三次都不對才算換了帳號。
                     if page == "lobby" and not self.reader.is_expected_account(image):
-                        raise StopRun("目前登入的帳號不是設定的小號")
+                        strange += 1
+                        if strange >= 3:
+                            raise StopRun("目前登入的帳號不是設定的小號")
+                        self.sleep(0.5)
+                        continue
+                    strange = 0
+                    left_lobby = left_lobby or (searching and page != "lobby")
+                    if self.idle_s and left_lobby and page == "lobby":
+                        print("配對被取消，可能有人在用遊戲。", flush=True)
+                        searching = left_lobby = False
+                        self.wait_for_idle()
+                        started = self.clock()
+                        continue
                     name = self.navigator.step(page, now, ready=child.ready.is_set())
                     if self.navigator.stop_reason:
                         raise Stuck(self.navigator.stop_reason)
                     if name:
                         self.tap(name)
+                        searching = searching or name == "battle_button"
                 # 需要密集截圖時，在兩次認頁之間多存幾張。
                 if fought and self.frame_s < 0.5:
                     for _ in range(round(0.5 / self.frame_s)):
@@ -313,6 +356,8 @@ def build_parser() -> argparse.ArgumentParser:
                         help="battle 是配對真人的一般對戰，camp 是訓練營，friend 是友誼賽："
                              "不點任何對戰外的畫面，等人自己接受邀請，只打一場。")
     parser.add_argument("--matches", type=int, default=1, help="打幾場，預設 1。")
+    parser.add_argument("--idle-minutes", type=float, default=0.0,
+                        help="開打前、或配對被人取消後，等大廳連續幾分鐘沒人動才（繼續）打。0 是不等。")
     parser.add_argument("--hours", type=float, default=2.0, help="最多跑幾小時，時間到就不再開新局。")
     parser.add_argument("--training", type=Path, default=None, metavar="DIR",
                         help="訓練輸出目錄，每場用它目前採用的模型；預設同 start.py。")
@@ -415,6 +460,7 @@ def main(argv=None) -> int:
             match_timeout_s=3600.0 if args.mode == "friend" else 900.0,
             recover=None if args.no_recover or args.mode == "friend" else recover,
             record=None if args.no_frames else record, frame_s=args.frame_seconds,
+            idle_s=0.0 if args.mode == "friend" else args.idle_minutes * 60,
             memory=(lambda: (*free_memory_gb()[:2], float("inf"))) if args.cpu else free_memory_gb,
         )
         reason = runner.run()

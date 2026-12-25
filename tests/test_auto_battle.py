@@ -356,3 +356,40 @@ def test_friendly_match_never_taps_outside_the_battle():
     for now in range(2000, 4000):
         assert nav.step("unknown", float(now), ready=True) is None
     assert nav.stop_reason is None
+
+
+def test_waits_until_nobody_uses_the_game(tmp_path):
+    """有人在翻頁時不點；大廳連續安靜夠久才開打。"""
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    read, tap, tapped_at = world.page, world.tap, []
+    world.page = lambda image: "chest" if world.now < 100 and int(world.now) % 30 < 5 else read(image)
+    runner.tap = lambda name: (tapped_at.append(world.now), tap(name))
+    assert runner.run() == "已打完指定場數"
+    assert tapped_at[0] >= 95 + 60
+
+
+def test_cancelled_search_means_somebody_is_there(tmp_path):
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    read, tap, tapped_at = world.page, world.tap, []
+
+    def tap_or_cancel(name):
+        tapped_at.append(world.now)
+        if len(tapped_at) > 1:
+            tap(name)
+
+    runner.tap = tap_or_cancel
+    world.page = lambda image: "unknown" if len(tapped_at) == 1 and world.now < tapped_at[0] + 3 else read(image)
+    assert runner.run() == "已打完指定場數"
+    assert tapped_at[1] - tapped_at[0] >= 60
+
+
+def test_account_name_moving_for_a_moment_is_not_a_new_account(tmp_path):
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    reads = iter([False, False])
+    world.is_expected_account = lambda image: next(reads, True)
+    assert runner.run() == "已打完指定場數"
