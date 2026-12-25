@@ -35,7 +35,7 @@ _EVOLUTION = re.compile(r"(?:^evo_|_(?:evo|ev\d+)$)")
 # Units that a card or a champion makes and that look like a card's own unit on screen.
 _MADE_UNITS = {
     "ElixirGolem1": "elixir_golem", "ElixirGolem2": "elixir_golem", "ElixirGolem4": "elixir_golem",
-    "GoblinCurseGoblin": "goblins", "Goblin_Stab": "goblins",
+    "GoblinHut_Rework": "goblin_hut", "GoblinCurseGoblin": "goblins", "Goblin_Stab": "goblins",
     **dict.fromkeys(("SkeletonKingSkeleton", "SkeletonArmy_EV1_General", "SkeletonArmy_EV1_Soldier",
                      "SkeletonArmy_EV1_Spectral", "Witch_EV1_Skeleton_Interval", "Witch_EV1_Healing_Skeleton",
                      "Graveyard_rework_Skeleton"), "skeletons"),

@@ -48,7 +48,6 @@ EVERLIGHT = ROOT / "models/firstlight/everlight.pt"
 OPPONENTS = ("current", "everlight", "snapshot", "scripted")
 TRAIN_SEED_LIMIT = 2**30
 KING_HP_11 = 4824
-ACCOUNT_LEVEL_SHARE = .5
 
 
 def training_seed(seed, game_id):
@@ -398,9 +397,9 @@ def _new_game(match, kind, snapshot, seed, rng, settings, deck_counts, extras):
         own, other = sample_matchup(rng, deck_mix, deck_counts, MIRROR_CHANCE)
         account = live = False
     else:
-        # Half the battles are at the account's own levels, where only cards that exist
+        # A share of the battles is at the deck's own levels, where only cards that exist
         # that low can appear; the rest cover every card and level.
-        account = rng.random() < ACCOUNT_LEVEL_SHARE
+        account = rng.random() < focus.share
         own, live = focus.cards, False
         if account and rng.random() >= deck_mix[0] / sum(deck_mix):
             share = extras["conditions"].live_decks

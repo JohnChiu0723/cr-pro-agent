@@ -42,6 +42,7 @@ class FocusDeck:
     hero: str | None = None
     # Weights of the opponent's towers being so many levels above ours; None: like the live matches.
     gaps: Mapping[int, float] | None = None
+    share: float = .5  # Part of the training battles at these levels; the rest cover every card and level.
     low_arena: bool = False  # Opponents at our levels hold only cards of the low arenas.
 
     @property
@@ -56,6 +57,11 @@ FOCUS_DECKS: dict[str, FocusDeck] = {
         ("skeleton_army", "skeleton_king", "witch", "elixir_golem", "night_witch", "goblin_curse", "rage", "void"),
         (11,) * 8, 11, 11, evolutions=("skeleton_army", "witch"), hero="skeleton_king",
         gaps={-1: .2, 0: .5, 1: .3},
+    ),
+    # The account's deck since 2026-12-25 14:22, about 2000 trophies; opponents' towers are mostly 2 or 3 levels higher.
+    "hog": FocusDeck(
+        ("hog_rider", "skeletons", "cannon", "zap", "fireball", "electro_spirit", "musketeer", "valkyrie"),
+        (7, 7, 8, 7, 6, 7, 6, 6), 6, 7, gaps={1: .2, 2: .4, 3: .3, 4: .1}, share=.75, low_arena=True,
     ),
 }
 
