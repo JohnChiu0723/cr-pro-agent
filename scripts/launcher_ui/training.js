@@ -1,6 +1,6 @@
 "use strict";
 
-/* 訓練頁。數字全部來自訓練紀錄；訓練現場的光點只示意資料流向，格數與進度才是實際值。 */
+/* 訓練頁。數字全部來自訓練紀錄，戰場是用最新一輪的模型在模擬器裡打出來的對局。 */
 const WINDOW = 20;  // 勝率曲線取最近幾輪合併計算
 const RIVALS = [
   ["fixed","固定對手","這條訓練線的起始模型，一直不變，最適合看有沒有變強"],
@@ -20,7 +20,6 @@ const GAUGES = [
 const mono = size => `${size}px "Cascadia Mono",Consolas,"Microsoft JhengHei UI",monospace`;
 const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
 const smooth = v => v * v * (3 - 2 * v);
-const hash = (a, b) => { const v = Math.sin(a * 127.1 + b * 311.7) * 43758.5453; return v - Math.floor(v); };
 const reducedMotion = matchMedia("(prefers-reduced-motion: reduce)");
 const motionOn = () => !reducedMotion.matches && localStorage.getItem("scene-motion") !== "off";
 
@@ -140,7 +139,7 @@ class RateChart extends Surface {
     if (busy) { this.wake(); return; }
     this.last = null;
     // 只剩端點的呼吸圈在動時，每秒畫 16 張就夠
-    if (!this.small && moving && this.view.running && !this.view.asleep) { clearTimeout(this.later); this.later = setTimeout(() => this.wake(), 60); }
+    if (!this.small && moving && this.view.running) { clearTimeout(this.later); this.later = setTimeout(() => this.wake(), 60); }
   }
   draw(now) {
     if (!this.fit()) return;
@@ -270,207 +269,12 @@ class Spark extends Surface {
   }
 }
 
-/* 訓練現場：左邊每塊是一個模擬程序、每格是一局，右邊是正在學習的模型。 */
-class TrainingFloor extends Surface {
-  constructor(id, view) {
-    super(id);
-    this.view = view;
-    this.yaw = -.28; this.pitch = .62; this.zoom = 1; this.time = 0;
-    this.sparks = []; this.lift = []; this.power = 0; this.back = 0; this.pulse = null;
-    this.blocks(10, 48);
-    this.buildNet();
-    this.changed = () => { this.draw(); this.wake(); };
-    const c = this.canvas;
-    const at = e => { const r = c.getBoundingClientRect(); return [e.clientX - r.left, e.clientY - r.top]; };
-    c.onpointerdown = e => { this.drag = at(e); c.setPointerCapture(e.pointerId); c.classList.add("dragging"); };
-    c.onpointermove = e => {
-      const p = at(e);
-      if (this.drag) {
-        this.yaw = clamp(this.yaw - (p[0] - this.drag[0]) * .005, -1.1, 1.1);
-        this.pitch = clamp(this.pitch + (p[1] - this.drag[1]) * .004, .25, 1.45);
-        this.drag = p; this.touched = performance.now();
-      }
-      this.pointer = p; this.wake();
-    };
-    c.onpointerup = c.onpointercancel = () => { this.drag = null; c.classList.remove("dragging"); };
-    c.onpointerleave = () => { this.pointer = null; this.wake(); };
-    c.addEventListener("wheel", e => { e.preventDefault(); this.zoom = clamp(this.zoom * Math.exp(-e.deltaY * .0012), .7, 2.2); this.wake(); }, {passive:false});
-    c.onkeydown = e => {
-      const move = {ArrowLeft:[-.1,0],ArrowRight:[.1,0],ArrowUp:[0,.08],ArrowDown:[0,-.08]}[e.key];
-      if (!move) return;
-      e.preventDefault();
-      this.yaw = clamp(this.yaw + move[0], -1.1, 1.1); this.pitch = clamp(this.pitch + move[1], .25, 1.45);
-      this.touched = performance.now(); this.wake();
-    };
-  }
-  blocks(actors, envs) {
-    if (this.actors === actors && this.envs === envs) return;
-    this.actors = actors; this.envs = envs;
-    const across = Math.ceil(actors / 2), side = 4, gap = .9, cols = Math.ceil(Math.sqrt(envs * .75)), rows = Math.ceil(envs / cols);
-    this.slabs = Array.from({length:actors}, (_, i) => {
-      const x = -19 + (i % across) * (side + gap), z = i < across ? -5.6 : .6, cells = [];
-      const w = side / cols, d = 5 / rows;
-      for (let k = 0; k < envs; k++) cells.push([x + (k % cols) * w, z + Math.floor(k / cols) * d, w * .74, d * .74]);
-      return {x, z, w:side, d:5, cells};
-    });
-    this.lift = this.slabs.map(() => 0);
-    // 上一輪的勝敗要分散地顯示在各格
-    this.order = Array.from({length:actors * envs}, (_, i) => i).sort((a, b) => hash(a, 3) - hash(b, 3));
-  }
-  buildNet() {
-    const shape = [[3,6],[4,8],[5,9],[4,7],[2,4]];
-    this.layers = shape.map(([up, deep], l) => {
-      const nodes = [];
-      for (let a = 0; a < up; a++) for (let b = 0; b < deep; b++) nodes.push([9.4 + l * 2.7, 3.4 + (a - (up - 1) / 2) * 1.35, (b - (deep - 1) / 2) * 1.12]);
-      return nodes;
-    });
-    this.edges = [];
-    for (let l = 0; l < this.layers.length - 1; l++) {
-      this.layers[l].forEach((from, i) => {
-        const near = this.layers[l+1].map((to, k) => [Math.hypot(to[1] - from[1], to[2] - from[2]) + hash(i, k + l * 9) * 1.6, to]).sort((a, b) => a[0] - b[0]);
-        for (const [, to] of near.slice(0, 3)) this.edges.push({from, to, l, seed:hash(i + l * 40, from[2] + to[2])});
-      });
-    }
-  }
-  project(x, y, z) {
-    const X = x * this.cy - z * this.sy, Z = x * this.sy + z * this.cy, depth = 60 - (Z * this.cp + y * this.sp), f = this.scale / depth;
-    return [this.w / 2 + X * f, this.h * .57 - (y * this.cp - Z * this.sp) * f];
-  }
-  wake() { if (!this.raf && this.view.onPage) this.raf = requestAnimationFrame(now => this.tick(now)); }
-  tick(now) {
-    this.raf = 0;
-    if (!this.view.onPage) { this.last = null; return; }
-    if (this.last != null && now - this.last < 38) { this.wake(); return; }
-    const dt = this.last == null ? 0 : Math.min(.1, (now - this.last) / 1000);
-    this.last = now;
-    if (motionOn()) this.time += dt;
-    this.step(dt, now);
-    const begin = performance.now();
-    this.draw();
-    this.cost = (this.cost ?? 0) * .9 + (performance.now() - begin) * .1;
-    if ((motionOn() && this.view.running && !this.view.asleep) || this.pulse || this.drag) this.wake(); else this.last = null;
-  }
-  finish(won, lost) { this.pulse = {age:0, won, lost}; this.wake(); }
-  step(dt, now) {
-    const live = this.view.live, stage = live?.stage, done = new Set(live?.done || []);
-    const ease = motionOn() ? 1 - Math.exp(-dt * 4) : 1;
-    this.lift.forEach((v, i) => { this.lift[i] += ((stage === "learn" || (stage === "collect" && done.has(i)) ? 1 : 0) - v) * ease; });
-    this.power += ((stage === "collect" || stage === "compare" ? .55 : stage === "learn" ? 1 : 0) - this.power) * ease;
-    this.back += ((stage === "learn" ? 1 : 0) - this.back) * ease;
-    if (motionOn() && !this.drag && now - (this.touched || 0) > 4000) this.yaw += (-.28 + Math.sin(this.time * .11) * .16 - this.yaw) * (1 - Math.exp(-dt * .8));
-    if (this.pulse && (this.pulse.age += dt || .05) > 9) this.pulse = null;
-    if (!motionOn()) { this.sparks = []; return; }
-    // 資料流：收集時雙向（局面送進模型、出法送回對局），學習時全部流進模型
-    const want = stage === "collect" || stage === "compare" ? 46 : stage === "learn" ? 80 : 0;
-    this.sparks = this.sparks.filter(s => (s.t += dt * s.v) < 1);
-    for (let k = 0; this.sparks.length < want && k < 4; k++) {
-      const slab = this.slabs[Math.floor(Math.random() * this.slabs.length)], cell = slab.cells[Math.floor(Math.random() * slab.cells.length)];
-      const node = this.layers[0][Math.floor(Math.random() * this.layers[0].length)];
-      this.sparks.push({t:0, v:.45 + Math.random() * .35, cell, node, out:stage !== "learn" && Math.random() < .45, high:3 + Math.random() * 3});
-    }
-  }
-  quad([x, z, w, d], y) { return [this.project(x, y, z), this.project(x + w, y, z), this.project(x + w, y, z + d), this.project(x, y, z + d)]; }
-  trace(list) { const c = this.ctx; list.forEach((p, i) => i ? c.lineTo(p[0], p[1]) : c.moveTo(p[0], p[1])); c.closePath(); }
-  draw() {
-    if (!this.canvas.offsetParent || !this.fit()) return;
-    const {ctx, w, h, time} = this, live = this.view.live, stage = live?.stage;
-    Object.assign(this, {cy:Math.cos(this.yaw), sy:Math.sin(this.yaw), cp:Math.cos(this.pitch), sp:Math.sin(this.pitch),
-      scale:Math.min(w / 44, h / 17.5) * 60 * this.zoom});
-    ctx.lineWidth = 1; ctx.lineJoin = "round";
-    // 地面刻度
-    ctx.strokeStyle = "#ededed"; ctx.globalAlpha = .07; ctx.beginPath();
-    for (let x = -24; x <= 24; x += 2) { const a = this.project(x, 0, -9), b = this.project(x, 0, 9); ctx.moveTo(...a); ctx.lineTo(...b); }
-    for (let z = -9; z <= 9; z += 2) { const a = this.project(-24, 0, z), b = this.project(24, 0, z); ctx.moveTo(...a); ctx.lineTo(...b); }
-    ctx.stroke();
-
-    // 對局格：亮起代表那一局正在往前跑，頻率依實際的決策速度
-    const rate = clamp((this.view.speed || 800) / (this.actors * this.envs), .4, 4), busy = stage === "collect" || stage === "compare";
-    const glow = [[],[],[],[]], tint = [[],[]], results = new Map();
-    if (this.pulse) {
-      const {won, lost, age} = this.pulse, shown = Math.min(won + lost, Math.floor(age * 70));
-      for (let k = 0; k < shown; k++) results.set(this.order[k], hash(k, 7) * (won + lost) < won ? 0 : 1);
-    }
-    ctx.globalAlpha = 1;
-    this.slabs.forEach((slab, s) => {
-      const y = .25 + this.lift[s] * 1.1;
-      ctx.beginPath(); this.trace(this.quad([slab.x - .25, slab.z - .25, slab.w + .3, slab.d + .3], y));
-      ctx.strokeStyle = "#ededed"; ctx.globalAlpha = .3 + this.lift[s] * .7; ctx.stroke();
-      if (y > .4) { ctx.globalAlpha = .2; ctx.beginPath(); for (const [dx, dz] of [[-.25,-.25],[slab.w,-.25],[slab.w,slab.d],[-.25,slab.d]]) { ctx.moveTo(...this.project(slab.x + dx, 0, slab.z + dz)); ctx.lineTo(...this.project(slab.x + dx, y, slab.z + dz)); } ctx.stroke(); }
-      ctx.globalAlpha = .26; ctx.beginPath();
-      slab.cells.forEach((cell, k) => {
-        const id = s * this.envs + k, shape = this.quad(cell, y);
-        this.trace(shape);
-        const mark = results.get(id);
-        if (mark != null) tint[mark].push(shape);
-        else if (busy && !(this.lift[s] > .5)) {
-          const beat = time * rate + hash(id, 1) * 9, fresh = 1 - beat % 1;
-          if (hash(id, Math.floor(beat)) > .35) glow[Math.floor(fresh * 3.99)].push(shape);
-        } else if (this.lift[s] > .5) glow[1 + (Math.sin(time * 3 - cell[0] * .5) > .2 ? 1 : 0)].push(shape);
-      });
-      ctx.stroke();
-    });
-    glow.forEach((list, i) => { if (!list.length) return; ctx.globalAlpha = [.06,.16,.34,.72][i]; ctx.fillStyle = "#ededed"; ctx.beginPath(); list.forEach(q => this.trace(q)); ctx.fill(); });
-    const fade = this.pulse ? clamp(9 - this.pulse.age, 0, 1) : 0;
-    tint.forEach((list, i) => { if (!list.length) return; ctx.globalAlpha = .85 * fade; ctx.fillStyle = i ? "#e05252" : "#6aa3e0"; ctx.beginPath(); list.forEach(q => this.trace(q)); ctx.fill(); });
-
-    // 模型：收集時由左往右推論，學習時由右往左修正
-    const level = [[],[],[],[]], layers = this.layers.length - 1;
-    for (const edge of this.edges) {
-      const place = (edge.l + .5) / layers, wave = (this.back > .5 ? place + time * .75 : place - time * .9) + edge.seed * .22;
-      const lit = this.power * Math.max(0, 1 - Math.abs((wave % 1 + 1) % 1 - .5) * 5);
-      const flash = this.pulse ? Math.exp(-this.pulse.age * 1.3) : 0;
-      level[clamp(Math.floor((lit * (.5 + edge.seed) + flash) * 3.99), 0, 3)].push(edge);
-    }
-    ctx.strokeStyle = "#ededed";
-    level.forEach((list, i) => {
-      if (!list.length) return;
-      ctx.globalAlpha = [.1,.28,.55,1][i]; ctx.beginPath();
-      for (const {from, to} of list) { ctx.moveTo(...this.project(...from)); ctx.lineTo(...this.project(...to)); }
-      ctx.stroke();
-    });
-    ctx.globalAlpha = 1; ctx.fillStyle = "#0a0a0a"; ctx.beginPath();
-    for (const layer of this.layers) for (const node of layer) { const p = this.project(...node); ctx.moveTo(p[0] + 2.6, p[1]); ctx.arc(p[0], p[1], 2.6, 0, 7); }
-    ctx.fill(); ctx.globalAlpha = .45 + this.power * .55; ctx.stroke();
-
-    // 資料流
-    for (const s of this.sparks) {
-      const t = s.out ? 1 - s.t : s.t, tail = s.out ? t + .05 : t - .05;
-      const pos = v => { const k = clamp(v, 0, 1); return this.project(s.cell[0] + (s.node[0] - s.cell[0]) * k, .4 + (s.node[1] - .4) * k + s.high * 4 * k * (1 - k) * .5, s.cell[1] + (s.node[2] - s.cell[1]) * k); };
-      const a = pos(tail), b = pos(t);
-      ctx.globalAlpha = Math.sin(Math.PI * s.t); ctx.strokeStyle = s.out ? "#6aa3e0" : "#ededed"; ctx.lineWidth = 1.4;
-      ctx.beginPath(); ctx.moveTo(...a); ctx.lineTo(...b); ctx.stroke();
-    }
-    ctx.lineWidth = 1;
-    // 一輪完成：新版模型送回所有對局
-    if (this.pulse && this.pulse.age < 3) {
-      ctx.strokeStyle = "#ededed"; ctx.globalAlpha = .6 * (1 - this.pulse.age / 3); ctx.beginPath();
-      for (let i = 0; i <= 64; i++) { const a = i / 64 * 6.2832, r = this.pulse.age * 13, p = this.project(14.5 + Math.cos(a) * r, .05, Math.sin(a) * r); i ? ctx.lineTo(...p) : ctx.moveTo(...p); }
-      ctx.stroke();
-    }
-    ctx.globalAlpha = 1;
-    this.hover(stage, live);
-  }
-  hover(stage, live) {
-    const p = this.pointer;
-    let text = "";
-    if (p && !this.drag) {
-      const inside = quad => quad.every((a, i) => { const b = quad[(i + 1) % 4]; return (b[0] - a[0]) * (p[1] - a[1]) - (b[1] - a[1]) * (p[0] - a[0]) >= 0; });
-      const s = this.slabs.findIndex((slab, i) => inside(this.quad([slab.x, slab.z, slab.w, slab.d], .25 + this.lift[i] * 1.1)));
-      const a = this.project(8.5, 6.5, 0), b = this.project(21, 0, 0);
-      if (s >= 0) text = `模擬程序 ${s + 1}　${stage === "learn" || live?.done?.includes?.(s) ? "這一輪的資料已交回" : stage === "collect" ? `同時進行 ${this.envs} 局` : "待命"}`;
-      else if (p[0] > a[0] && p[0] < b[0] && p[1] > a[1] - 10 && p[1] < b[1] + 20) text = stage === "learn" ? "模型　正在從這一輪的對局學習" : stage === "collect" ? "模型　正在替每一局決定出牌" : "模型";
-    }
-    this.view.tip(text, p, this.w);
-  }
-}
-
 class TrainingView {
-  constructor({api, notify}) {
-    this.api = api; this.notify = notify;
+  constructor({api, notify, replay, picture, label}) {
+    this.api = api; this.notify = notify; this.replay = replay; this.picture = picture; this.label = label;
     this.get = id => document.getElementById(id);
     this.key = "fixed"; this.range = 0; this.cursor = null; this.shown = null; this.breakNames = new Map();
     this.history = null; this.revision = null; this.offset = 0;
-    this.floor = new TrainingFloor("floor", this);
     this.chart = new RateChart("rate-chart", this);
     this.home = new RateChart("home-rate", this, true);
     this.sparks = GAUGES.map(([key, name,,, about = ""]) => {
@@ -494,57 +298,38 @@ class TrainingView {
     }));
     for (const button of this.get("ranges").children) button.onclick = () => { this.range = Number(button.dataset.range); this.choose(); };
     this.get("rate-replay").onclick = () => this.chart.play(9);
-    window.addEventListener("blur", () => { this.blurred = performance.now(); });
-    window.addEventListener("focus", () => { this.blurred = null; this.wake(); });
-    document.addEventListener("pointerover", () => { if (this.blurred) { this.blurred = null; this.wake(); } });
     setInterval(() => this.clock(), 500);
   }
   get running() { return !!this.live && this.state?.running; }
-  get asleep() { return this.blurred && performance.now() - this.blurred > 60000; }
   active(page, hidden) {
     const was = this.onPage;
     this.onPage = page === "training" && !hidden;
     this.onHome = page === "lobby" && !hidden;
-    if (this.onPage && !was) { this.floor.last = null; this.chart.play(1.3); }
+    if (this.onPage && !was) this.chart.play(1.3);
     this.wake();
     this.redraw();
     this.clock();
   }
-  wake() { this.floor.wake(); this.chart.wake(); this.home.wake(); }
+  wake() { this.chart.wake(); this.home.wake(); }
   redraw() {
     for (const spark of [...this.sparks, this.speedChart]) { spark.draw(); this.reading(spark); }
   }
-  tip(text, p, width) {
-    const tip = this.get("floor-tip");
-    tip.hidden = !text;
-    if (!text) return;
-    if (tip.textContent !== text) tip.textContent = text;
-    tip.style.transform = `translate(${clamp(p[0] + 14, 4, width - tip.offsetWidth - 4)}px,${Math.max(4, p[1] - 34)}px)`;
-  }
-
   /* 每次取得狀態時呼叫。有新的一輪才重新取歷史。 */
   async update(state) {
     const training = this.state = state.training;
     this.offset = Date.now() / 1000 - state.now;
     this.live = training.live;
-    if (this.live?.actors && this.live.envs) this.floor.blocks(this.live.actors, this.live.envs);
     this.summary();
     this.clock();
     this.wake();
     if (training.revision === this.revision || this.loading) return;
     this.loading = true;
     try {
-      const history = await this.api("training"), before = this.history?.rounds.at(-1);
+      const history = await this.api("training");
       this.history = history; this.revision = history.revision;
       this.speed = history.metrics.speed?.findLast?.(Number.isFinite);
-      const last = history.rounds.at(-1);
-      this.versions(training.versions);
       this.choose();
       for (const spark of [...this.sparks, this.speedChart]) { spark.set(history); this.reading(spark); }
-      if (before != null && last > before) {
-        const all = Object.values(history.versus).map(list => list.at(-1)), played = all.reduce((sum, v) => sum + v[1], 0), won = all.reduce((sum, v) => sum + v[0], 0);
-        this.floor.finish(won, played - won);
-      }
     } catch (error) { this.notify(error.message, true); }
     finally { this.loading = false; }
   }
@@ -554,15 +339,27 @@ class TrainingView {
     for (const id of ["train-round","hero-number"]) tickTo(id, round ?? NaN, whole);
     tickTo("total-games", t.games ?? NaN, whole);
     tickTo("total-decisions", t.decisions ?? NaN, v => v >= 1e4 ? `${whole(v / 1e4)} 萬` : whole(v));
-    const best = t.versions?.best;
-    this.get("train-origin").textContent = t.iteration == null ? "還沒有訓練紀錄"
-      : `${best ? `實戰使用第 ${best} 版，` : ""}${t.running ? (t.owned ? "由這個視窗啟動" : "由其他視窗啟動") : "沒有在訓練"}`;
+    const best = t.versions?.best, stage = live?.stage;
+    this.get("train-origin").textContent = t.iteration == null && !live ? "" : [t.base ? `起點是${t.base}` : best ? `實戰使用第 ${best} 版` : "",
+      t.running ? (t.owned ? "由這個視窗啟動" : "由其他視窗啟動") : ""].filter(Boolean).join("，");
+    this.get("train-now").textContent = stage ? {start:"正在載入模型", collect:"正在訓練，收集對局中", learn:"正在訓練，學習中",
+      choose:"正在挑選起點", compare:`正在比較${live.name ? `，${live.name}對起點` : "新舊版本"}`}[stage] : t.iteration == null ? "還沒有訓練紀錄" : "目前沒有在訓練";
+    const cards = t.deck || [], signature = cards.join();
+    if (signature !== this.deckSignature && this.replay.ready()) {
+      this.deckSignature = signature;
+      this.get("train-deck").replaceChildren(...cards.map(card => {
+        const node = document.createElement("a");
+        node.title = this.label(card); node.append(this.picture(card));
+        return node;
+      }));
+    }
+    this.versions(t.versions);
   }
   /* 半秒更新一次倒數與進度，不必等下一次查詢。 */
   clock() {
     if (!this.state || !(this.onPage || this.onHome)) return;
     const live = this.live, now = Date.now() / 1000 - this.offset, stage = live?.stage;
-    const names = {start:"載入模型", collect:"收集對局", learn:"學習", compare:"正式比較"};
+    const names = {start:"載入模型", collect:"收集對局", learn:"學習", compare:"正式比較", choose:"挑選起點"};
     const spent = live?.since ? Math.max(0, now - live.since) : 0, part = live?.span ? Math.min(.99, spent / live.span) : 0;
     const learning = live?.round_span && live.span ? live.round_span - live.span : 0;
     const left = !live?.span ? NaN : Math.max(0, live.span - spent) + (stage === "collect" ? learning : 0);
@@ -573,10 +370,11 @@ class TrainingView {
       node.querySelector("b").style.transform = `scaleX(${done})`;
       node.querySelector("em").textContent = note;
     };
-    const compare = stage === "compare", ratio = compare && live.total ? live.done / live.total : 0;
+    const compare = stage === "compare" || stage === "choose", ratio = compare && live.total ? live.done / live.total : 0;
     this.get("phase-compare").hidden = !compare;
+    this.get("phase-compare").firstElementChild.textContent = names[stage] || "";
     for (const id of ["phase-collect","phase-learn"]) this.get(id).hidden = compare;
-    if (compare) row("phase-compare", Math.max(.001, ratio), live.total ? `${live.done.toLocaleString()} / ${live.total.toLocaleString()} 局` : "準備中");
+    if (compare) row("phase-compare", Math.max(.001, ratio), live.total ? `${live.done.toLocaleString()} 局，最多 ${live.total.toLocaleString()}` : "準備中");
     else {
       row("phase-collect", stage === "learn" ? 1 : stage === "collect" ? Math.max(.001, part) : 0, stage === "learn" ? "完成" : stage === "collect" ? duration(spent) : "—");
       row("phase-learn", stage === "learn" ? Math.max(.001, part) : 0, stage === "learn" ? duration(spent) : "—");
@@ -590,9 +388,14 @@ class TrainingView {
     const plan = live?.plan_end ? live.plan_end - now : NaN;
     for (const id of ["round-left","hero-eta"]) this.get(id).textContent = compare ? text(compareLeft) : text(left);
     for (const id of ["plan-left","hero-plan"]) this.get(id).textContent = plan > 0 ? duration(plan) : "—";
-    const speed = this.speed ? `每秒約 ${Math.round(this.speed).toLocaleString("zh-TW")} 次決策` : "";
-    this.get("floor-label").textContent = !stage ? "沒有在訓練" : stage === "collect" ? `收集對局　${live.actors} 個程序 × ${live.envs} 局　${speed}`
-      : stage === "learn" ? "學習　從這一輪的對局更新模型" : stage === "compare" ? "正式比較　新舊兩版打同一批對局" : "載入模型";
+    const ago = this.state.finished ? now - this.state.finished : NaN;
+    this.get("train-updated").textContent = ago >= 0 ? `${ago < 60 ? "剛剛" : ago < 3600 ? `${Math.floor(ago / 60)} 分前` : `${duration(ago)}前`}更新` : "";
+    // 戰場下方寫明這一場是哪來的，不會被當成示意動畫
+    const frame = this.replay.frames[0], id = this.replay.id, recording = this.replay.working();
+    const made = id ? `${id.slice(4,6)}/${id.slice(6,8)} ${id.slice(9,11)}:${id.slice(11,13)} 錄製` : "";
+    this.get("train-source").textContent = !frame ? (recording ? "正在用最新一輪的模型打第一場" : "還沒有對局。訓練時開著這一頁，就會用最新一輪的模型打一場。")
+      : `${made}，不是示意動畫。${recording ? "正在用更新的模型打下一場" : stage ? "約每 15 分鐘換新的一場" : ""}`;
+    if (!frame) this.get("train-game").textContent = "模擬器實際對局";
   }
   choose() {
     if (!this.history) return;
@@ -614,8 +417,6 @@ class TrainingView {
       bar.style.left = `${played ? clamp(p - e, 0, 1) * 100 : 50}%`; bar.style.width = `${played ? 200 * e : 0}%`;
       row.setAttribute("aria-label", played ? `對${row.firstChild.textContent}：${played} 局勝率 ${(p * 100).toFixed(1)}%，誤差 ${(e * 100).toFixed(1)}` : `${row.firstChild.textContent}：對局太少`);
     }
-    const last = Object.values(history.versus).map(list => list.at(-1) || [0,0]), played = last.reduce((a, v) => a + v[1], 0), won = last.reduce((a, v) => a + v[0], 0);
-    this.get("floor-result").textContent = played ? `上一輪 ${won} 勝 ${played - won} 敗` : "";
     this.point(this.cursor);
   }
   /* 游標指到某一輪：曲線、小圖與數字一起對齊那一輪。 */
@@ -647,22 +448,33 @@ class TrainingView {
   }
   /* 正式比較：同一批對局下，空心是舊版、實心是新版。 */
   versions(data) {
-    const items = data?.items || [], target = this.get("versions");
+    const items = data?.items || [], start = data?.start || [], target = this.get("versions");
     this.breakNames = new Map(items.filter(v => v.version && v.round != null).map(v => [v.round, `第 ${v.version} 版`]));
     const signature = JSON.stringify(data);
     if (signature === this.versionSignature) return;
     this.versionSignature = signature;
+    this.get("versions-title").firstChild.textContent = items.length || !start.length ? "正式比較" : "起點怎麼選的";
+    document.querySelector(".training .legend").hidden = !items.length;
+    const choices = [...start].sort((a, b) => b.rate - a.rate).map(v => {
+      const row = document.createElement("div"), name = document.createElement("span"), rate = document.createElement("span"), bar = document.createElement("i"), fill = document.createElement("b");
+      row.className = `choice${v.used ? " used" : ""}`; row.title = `${v.games.toLocaleString("zh-TW")} 局`;
+      name.textContent = v.name + (v.used ? "　採用" : ""); rate.textContent = `${(v.rate * 100).toFixed(1)}%`; fill.style.width = `${v.rate * 100}%`;
+      bar.append(fill); row.append(name, rate, bar);
+      return row;
+    });
+    if (!items.length && choices.length) { target.replaceChildren(...choices); return; }
     if (!items.length) { target.replaceChildren(Object.assign(document.createElement("p"), {className:"dim", textContent:"還沒有正式比較"})); return; }
     const rates = items.flatMap(v => [v.new.rate, v.base.rate]), low = Math.floor(Math.min(...rates) * 20 - .4) / 20, high = Math.ceil(Math.max(...rates) * 20 + .4) / 20;
     const x = v => (v - low) / (high - low) * 100, pc = v => (v * 100).toFixed(1);
     target.replaceChildren(...[...items].reverse().map((v, i) => {
-      const row = document.createElement("div"), used = v.version && v.version === data.best;
+      const row = document.createElement("div"), used = v.best || (v.version && v.version === data.best);
       row.className = `version${used ? " used" : ""}`;
       row.innerHTML = "<header><span></span><em></em></header><i><s></s><u></u><b></b></i><footer><span></span><span></span></footer>";
       const [head, bar, foot] = row.children, gain = (v.new.rate - v.base.rate) * 100;
-      head.children[0].textContent = `${v.version ? `第 ${v.version} 版` : `新版 ${v.name.replace(/^candidate-/, "")}`}${used ? "　使用中" : v.version ? "" : "　未採用"}`;
+      head.children[0].textContent = data.own ? `${v.name}${used ? "　目前最好" : ""}`
+        : `${v.version ? `第 ${v.version} 版` : `新版 ${v.name.replace(/^candidate-/, "")}`}${used ? "　使用中" : v.version ? "" : "　未採用"}`;
       head.children[1].textContent = `${gain >= 0 ? "+" : "−"}${Math.abs(gain).toFixed(1)}`;
-      foot.children[0].textContent = `${v.old ? `第 ${v.old} 版` : "起始模型"} ${pc(v.base.rate)}%`;
+      foot.children[0].textContent = `${v.old ? `第 ${v.old} 版` : data.own ? "起點" : "起始模型"} ${pc(v.base.rate)}%`;
       foot.children[1].textContent = `${pc(v.new.rate)}%`;
       const [line, old, fresh] = bar.children, a = x(v.base.rate), b = x(v.new.rate);
       line.style.left = `${Math.min(a, b)}%`; line.style.width = `${Math.abs(b - a)}%`; old.style.left = `${a}%`; fresh.style.left = `${b}%`;

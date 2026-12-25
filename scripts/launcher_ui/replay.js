@@ -20,6 +20,9 @@ class ArenaReplay {
     this.onHome = false;
     this.generation = 0;
     this.home = new ArenaScene(this, "scene", "scene-tip");
+    this.train = new ArenaScene(this, "train-scene", "train-tip");
+    this.train.named = true;
+    this.train.userZoom = 1.15;
     this.board = new ArenaScene(this, "board", "board-tip", true);
     this.strip = new MatchStrip(this);
     this.drops = new DropMap(this, this.home);
@@ -56,6 +59,7 @@ class ArenaReplay {
   }
   redraw() {
     this.home.wake();
+    this.train.wake();
     this.board.wake();
   }
   drawn() {
@@ -74,14 +78,17 @@ class ArenaReplay {
   active(page, hidden) {
     const board = page === "demo" && !hidden;
     this.onHome = page === "lobby" && !hidden;
+    this.onTrain = page === "training" && !hidden;
+    this.loops = this.onHome || this.onTrain;  // 主控台和訓練頁自動播放最新一場
     this.home.active(this.onHome);
+    this.train.active(this.onTrain);
     this.board.active(board);
-    const show = this.onHome || board;
+    const show = this.loops || board;
     if (show && !this.visible) {
       this.visible = true;
       this.lastNow = null;
       this.poll();
-      this.interval = setInterval(() => this.poll(), 1200);
+      this.interval = setInterval(() => { this.poll(); this.renew(); }, 1200);
     } else if (!show && this.visible) {
       this.visible = false;
       clearInterval(this.interval);
@@ -111,19 +118,25 @@ class ArenaReplay {
     const pace = this.working() && end.result == null ? Math.min(1, Math.max(0, end.seconds - this.seconds) / 1.5) : 1;
     this.seconds += Math.min(.1, Math.max(0, (now - last) / 1000)) * this.speed * pace;
     if (this.seconds >= end.seconds) {
-      if (this.onHome && !this.working() && this.seconds > end.seconds + 3) {
-        this.seconds = 0;  // 主控台循環播放，結尾停三秒
-      } else if (!this.onHome) {
+      if (this.loops && end.result != null && this.seconds > end.seconds + 3) {
+        this.seconds = 0;  // 循環播放，結尾停三秒
+      } else if (!this.loops) {
         this.seconds = end.seconds;
         if (end.result != null && !(this.follow && this.working())) {
           this.playing = false;
           this.permissions();
         }
-      } else if (this.working()) this.seconds = end.seconds;
+      } else if (end.result == null) this.seconds = end.seconds;
     }
     this.index = this.indexAt(this.seconds);
   }
 
+  // 訓練頁開著時，隔一段時間請啟動器用最新的模型再打一場。要不要錄由啟動器決定。
+  async renew() {
+    if (!this.onTrain || !this.view.canWrite() || this.working() || performance.now() - (this.asked ?? -1e9) < 20000) return;
+    this.asked = performance.now();
+    try { if ((await this.view.api("spectate", {auto:true})).job) this.view.refresh(); } catch { /* 下次再試 */ }
+  }
   async start() {
     if (!this.view.canWrite() || this.starting) return;
     this.starting = true;
@@ -207,7 +220,9 @@ class ArenaReplay {
         const data = await this.view.api(`replay?id=${encodeURIComponent(this.id)}&offset=${this.offset}`);
         if (generation !== this.generation || !this.visible) return;
         this.games = data.games;
-        if (this.follow && this.playing && data.games[0] && data.games[0] !== data.id) {
+        // 新的一場還在錄時先播完整的上一場；錄完再換，播放才不會停頓
+        const fresh = data.games[0] && data.games[0] !== data.id;
+        if (fresh && (this.loops ? !this.working() : this.follow && this.playing)) {
           this.choose(data.games[0]);
           continue;
         }
@@ -219,7 +234,7 @@ class ArenaReplay {
       this.get("board-empty").hidden = !!this.frames.length;
       if (this.frames.length) {
         this.get("replay-slider").max = this.frames.length - 1;
-        if (first && this.onHome) this.playing = this.home.moving;
+        if (first && this.loops) this.playing = this.home.moving;
         this.redraw();
       } else if (this.working()) this.get("board-empty").textContent = "載入模型中";
       this.permissions();
@@ -239,8 +254,10 @@ class ArenaReplay {
     outcome.hidden = !outcome.textContent;
     const [blue, red] = frame.models || Array(2).fill(frame.round ? `第 ${frame.round} 輪模型` : "起始模型");
     this.get("replay-label").textContent = frame.models ? `藍方是${blue}，紅方是${red}` : `${blue}自己對打`;
-    this.get("scene-label").textContent = `示範對局　${blue === red ? blue : `${blue}對${red}`}　${time}`;
-    this.get("scene-score").textContent = `紅 ${frame.crowns[1]} : ${frame.crowns[0]} 藍`;
+    const versus = blue === red ? blue : `${blue}對${red}`, score = `紅 ${frame.crowns[1]} : ${frame.crowns[0]} 藍`;
+    this.get("scene-label").textContent = `${frame.run ? "模擬對局" : "示範對局"}　${versus}　${time}`;
+    this.get("train-game").textContent = `模擬器實際對局　${blue}（藍）對${red}（紅）　${time}`;
+    for (const id of ["scene-score","train-score"]) this.get(id).textContent = score;
     frame.sides.forEach((side, i) => {
       const target = names[i];
       this.get(`score-${target}`).textContent = frame.crowns[i];
@@ -269,7 +286,7 @@ class ArenaReplay {
       at.textContent = this.clock(event.tick * .05);
       side.className = names[event.side];
       side.textContent = event.side ? "紅" : "藍";
-      row.append(at, side, this.label(event.card));
+      row.append(at, side, this.label(event.card) + (event.ability ? "的技能" : ""));
       return row;
     }));
   }

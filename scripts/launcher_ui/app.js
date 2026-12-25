@@ -81,7 +81,7 @@ const replay = new ArenaReplay({api, label, picture, notify, countText,
   canWrite: () => !!state && !state.read_only,
   job: () => state?.jobs?.spectate,
   refresh: () => refreshState()});
-const training = new TrainingView({api, notify});
+const training = new TrainingView({api, notify, replay, picture, label});
 
 function navigate() {
   const requested = location.hash.slice(1);

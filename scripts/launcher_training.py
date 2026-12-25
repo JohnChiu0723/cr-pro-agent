@@ -28,6 +28,7 @@ OPPONENTS = {"everlight": "fixed", "current": "self", "snapshot": "past", "rush"
              "saver": "saver", "push_left": "push", "push_right": "push"}
 METRICS = {"plays": "plays_per_game", "wait": "full_elixir_wait_ratio", "value": "explained_variance",
            "drift": "post_update_reference_kl", "speed": "decisions_per_second"}
+CONTINUING = re.compile(r"\(continuing at (\d+),")
 STARTUP = 180  # seconds a restarted trainer may take before its first collection
 
 
@@ -103,11 +104,12 @@ def compact(row):
 
 class TrainingMonitor:
     def __init__(self, root, clock=time.time):
-        self.root = Path(root)
+        self.root = Path(root).resolve()
         self.base = self.root / "runs/crforge"
         self.clock = clock
         self.lock = threading.RLock()
         self.folder = None
+        self.setup = {}
         self.reset()
         self.cache = {}
         self.births = {}
@@ -138,30 +140,66 @@ class TrainingMonitor:
                         found[slot] = (pid, argv)
         return found
 
-    def out_folder(self, argv):
+    def out_path(self, argv):
         value = option(argv, "--out")
-        if not value:
-            return None
-        path = Path(value)
-        path = (path if path.is_absolute() else self.root / path).resolve()
-        return path if path.is_relative_to(self.base.resolve()) else None
+        return (self.root / value).resolve() if value else None
+
+    def out_folder(self, argv):
+        path = self.out_path(argv)
+        return path if path and path.is_relative_to(self.base.resolve()) else None
 
     def born(self, pid):
         if pid not in self.births:
             self.births = {pid: process_started(pid), **dict(list(self.births.items())[-4:])}
         return self.births[pid]
 
-    def choose(self, supervisor, trainer):
+    def choose(self, supervisor, trainer, arena=None):
+        """The folder of the running training; else the line being compared; else the last one that trained."""
         for item in (trainer, supervisor):
             if item and (folder := self.out_folder(item[1])):
                 return folder
-        newest = None
-        for path in self.base.glob("ppo*/metrics.jsonl"):
-            try:
-                newest = max(newest or (0, path), (path.stat().st_mtime, path))
-            except OSError:
-                pass
-        return newest[1].parent.resolve() if newest else None
+        if arena and (report := self.out_folder(arena[1])) and report.parent.name == "arena":
+            return self.newest(report.parent.parent, "*/metrics.jsonl") or report.parent.parent
+        return self.newest(self.base, "*/metrics.jsonl", "*/*/metrics.jsonl")
+
+    @staticmethod
+    def newest(base, *patterns):
+        found = [(at, path) for pattern in patterns for path in base.glob(pattern)
+                 if (at := TrainingMonitor.stamp(path))]
+        return max(found)[1].parent.resolve() if found else None
+
+    @property
+    def line(self):
+        """The folder that holds this training together with its own comparisons, or None for the account's line."""
+        folder = self.folder
+        for path in (folder, folder.parent):
+            if path != self.base.resolve() and (path / "arena").is_dir():
+                return path
+        return None
+
+    @property
+    def log(self):
+        """The trainer's output, kept beside or just above its folder."""
+        return next((path for folder in (self.folder, self.folder.parent) if (path := folder / "train.log").is_file()),
+                    self.folder / "train.log")
+
+    def remember(self, supervisor, trainer):
+        """The deck and the starting model of this training. They are only on the command line, so keep them."""
+        path = self.root / "runs/ui/training.json"
+        item = trainer or supervisor
+        if item and option(item[1], "--base"):
+            self.setup = dict(out=str(self.folder), base=option(item[1], "--base"),
+                              focus=option(item[1], "--focus-deck") or "account")
+        elif self.setup.get("out") != str(self.folder):
+            known = self.cached(path, json.loads)
+            self.setup = known if isinstance(known, dict) and known.get("out") == str(self.folder) else {}
+
+    def contestants(self):
+        """What a shown game needs: this training's folder, its starting model and its deck."""
+        with self.lock:
+            if not self.folder or not self.setup.get("base") or not self.rounds or not (self.folder / "policy.pt").is_file():
+                return None
+            return dict(folder=str(self.folder), round=max(self.rounds), base=self.setup["base"], focus=self.setup["focus"])
 
     # --- finished rounds ---------------------------------------------------------------------------
     def update(self):
@@ -220,12 +258,49 @@ class TrainingMonitor:
                 for r in (first, *others)]
 
     @staticmethod
+    def title(player):
+        """A short name for a checkpoint path."""
+        path = Path(player.replace("\\", "/"))
+        if match := re.fullmatch(r"(block|snapshot)-(\d+)", path.stem):
+            return f"第 {match[2]} {'段' if match[1] == 'block' else '輪'}"
+        if match := re.fullmatch(r"round-(\d+)", path.parent.name):
+            return f"{'原牌組' if path.parent.parent.name == 'account' else '通用'}第 {match[1]} 版"
+        return {"everlight": "原始 Everlight", "everlight_sharp": "調整過的 Everlight", "best": "最好的一段"}.get(path.stem, path.stem)
+
+    def line_versions(self, line):
+        """A line with its own arena folder: the choice of its starting point, then one scorecard per block."""
+        best = self.cached(line / "best.txt", lambda text: int(text)) if (line / "best.txt").is_file() else None
+        chosen = Path(self.setup.get("base", "")).as_posix().lower()
+
+        def parse(text):
+            results = json.loads(text)["results"]
+            if any(Path(r["player"]).is_relative_to(line) for r in results):
+                return self.comparison(text)
+            return [dict(player=r["player"], rate=r["win_rate"], games=r["valid_games"]) for r in results]
+
+        start, items = None, []
+        for path in sorted((line / "arena").glob("*.json"), key=lambda p: self.stamp(p) or 0):
+            found = self.cached(path, parse) or []
+            if found and "new" not in found[0]:
+                start = [dict(name=self.title(r["player"]), rate=r["rate"], games=r["games"],
+                              used=bool(chosen) and Path(r["player"]).as_posix().lower().endswith(chosen)) for r in found]
+                continue
+            for item in found:
+                block = re.fullmatch(r"block-(\d+)", Path(item["player"]).stem)
+                items.append({**{k: item[k] for k in ("new", "base")}, "old": None, "version": None, "round": None,
+                              "name": "最後考試" if path.stem == "final" else self.title(item["player"]),
+                              "best": bool(block) and int(block[1]) == best, "at": self.stamp(path)})
+        return dict(best=None, deck=None, items=items, start=start, own=True)
+
+    @staticmethod
     def version_of(player):
         match = re.search(r"/account/round-(\d+)/", player.replace("\\", "/"))
         return int(match[1]) if match else None  # None is the model this line started from
 
     def versions(self):
         """Every adopted version with the comparison that let it in, then comparisons not adopted yet."""
+        if line := self.line:
+            return self.line_versions(line)
         account = self.base / "account"
         state = self.cached(account / "state.json", json.loads) or {}
         best = state.get("best_round")
@@ -280,12 +355,12 @@ class TrainingMonitor:
         begin = finished or now
         stage = "collect"
         if born and born > begin:  # restarted since the last finished round
-            log = self.cached(self.folder / "train.log", lambda text: text)
+            log = self.cached(self.log, lambda text: text)
             begin = born
             tail = (log or "").rpartition("[train] resumed from")[2]
             if "actor(s) ready" not in tail and now - born < STARTUP:
                 stage = "start"
-            elif ready := self.stamp(self.folder / "train.log"):
+            elif ready := self.stamp(self.log):
                 begin = max(born, min(ready, now))
         stamps = [self.stamp(self.folder / "scratch" / f"actor-{i}.pt") for i in range(actors)]
         done = [at for at in stamps if at and at > begin]
@@ -304,15 +379,21 @@ class TrainingMonitor:
                 result["plan_end"] = born + float(hours) * 3600
             except ValueError:
                 pass
+        elif total and stage != "start" and (rounds := option(trainer[1], "--iterations")) and rounds.isdecimal():
+            starts = self.cached(self.log, CONTINUING.findall) or [0]
+            left = int(starts[-1]) + int(rounds) - result["iteration"] if last is not None else int(rounds)
+            if left > 0:
+                result["plan_end"] = begin + total * left
         return result
 
     def compare_progress(self, argv):
-        value = option(argv, "--out")
+        path = self.out_path(argv)
         result = dict(stage="compare")
-        if value:
-            path = Path(value)
-            log = (path if path.is_absolute() else self.root / path).with_suffix(".log")
-            found = self.cached(log, ARENA_LINE.findall)
+        if path:
+            if path.parent.name == "arena" and self.out_folder(argv):  # a training line's own comparison
+                result.update(stage="choose" if path.stem.startswith("base") else "compare",
+                              name="最後考試" if path.stem == "final" else self.title(path.stem))
+            found = self.cached(path.with_suffix(".log"), ARENA_LINE.findall)
             if found:
                 done, total, rate = map(int, found[-1])
                 result.update(done=done, total=total, rate=rate)
@@ -322,12 +403,13 @@ class TrainingMonitor:
     def status(self, processes):
         with self.lock:
             supervisor, trainer, arena = self.find(processes)
-            folder = self.choose(supervisor, trainer)
+            folder = self.choose(supervisor, trainer, arena)
             if folder != self.folder:
                 self.folder = folder
                 self.reset()
             if folder is None:
                 return dict(running=False, live=None, revision=self.revision, iteration=None, name=None)
+            self.remember(supervisor, trainer)
             self.update()
             live = None
             if trainer:
@@ -338,6 +420,7 @@ class TrainingMonitor:
                 live = dict(stage="start")
             rows = self.rounds.values()
             return dict(running=bool(live), live=live, revision=self.revision, name=folder.name,
+                        focus=self.setup.get("focus"), base=self.title(self.setup["base"]) if self.setup.get("base") else None,
                         iteration=max(self.rounds, default=None),
                         finished=self.stamp(folder / "metrics.jsonl"),
                         games=sum(r["games"] for r in rows), decisions=sum(r["decisions"] for r in rows),

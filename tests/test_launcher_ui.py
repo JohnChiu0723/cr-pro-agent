@@ -338,8 +338,9 @@ def test_demo_yields_to_training_and_live_battles(root, serve, monkeypatch):
 
     monkeypatch.setattr(app, "launch", launch)
     monkeypatch.setattr(app, "conflicts", lambda: [])
-    app.processes = [(7, "python.exe scripts/run_live.py --mode live")]
-    assert request(server, "/api/spectate", {}, cookie=cookie)[0] == 409 and not launched
+    app.processes = [(7, "python.exe scripts/run_live.py --mode live")]  # ladder battles never pause: record gently
+    assert request(server, "/api/spectate", {}, cookie=cookie)[0] == 200 and "--gentle" in launched[-1]
+    app.jobs.clear()
     app.processes = []
     assert request(server, "/api/spectate", {}, cookie=cookie)[0] == 200
     assert "--gentle" not in launched[-1]
@@ -351,6 +352,128 @@ def test_demo_yields_to_training_and_live_battles(root, serve, monkeypatch):
     app.processes = ppo_process("runs/crforge/ppo_account3")
     status, _, body = request(server, "/api/spectate", {}, cookie=cookie)
     assert status == 200 and json.loads(body)["single"] and launched[-1][-3:] == ["--games", "1", "--gentle"]
+
+
+DECK_RUN = ("python.exe -m training.crforge_rl.train_ppo --base runs/crforge/account/round-3/policy.pt "
+            "--out runs/crforge/deck_x/ppo_v1 --resume --focus-deck skeleton_king --actors 2 --envs 4 --iterations 40")
+
+
+def deck_line(root):
+    run = root / "runs/crforge/deck_x/ppo_v1"
+    run.mkdir(parents=True)
+    (run.parent / "arena").mkdir()
+    (run / "policy.pt").touch()
+    (run.parent / "train.log").write_text("[train] resumed from iteration 9 (continuing at 10, policy_step=1)\n")
+    (run / "metrics.jsonl").write_text(ppo_round(10) + ppo_round(11))
+    old = root / "runs/crforge/ppo_account3"
+    old.mkdir()
+    (old / "metrics.jsonl").write_text(ppo_round(500))
+    os.utime(old / "metrics.jsonl", (1000, 1000))
+    return run
+
+
+def test_any_training_is_followed_with_its_own_comparisons(root, monkeypatch):
+    run = deck_line(root)
+    monkeypatch.setattr(launcher_training, "process_started", lambda pid: 500)
+    monitor = launcher_training.TrainingMonitor(root)
+    side = lambda player, wins: dict(player=str(player), wins=wins, valid_games=100, win_rate=wins / 100)
+    base = root / "runs/crforge/account/round-3/policy.pt"
+    arena = run.parent / "arena"
+    (arena / "base-1.json").write_text(json.dumps(dict(results=[side("C:/x/everlight.pt", 40), side(base, 70)])))
+    state = monitor.status([(4, DECK_RUN)])
+    assert (state["name"], state["iteration"], state["focus"], state["base"]) == ("ppo_v1", 11, "skeleton_king", "原牌組第 3 版")
+    assert [(v["name"], v["used"]) for v in state["versions"]["start"]] == [("原始 Everlight", False), ("原牌組第 3 版", True)]
+    assert state["live"]["plan_end"] - monitor.stamp(run / "metrics.jsonl") == pytest.approx(38 * 200, abs=2)
+    assert monitor.contestants() == dict(folder=str(run), round=11, base="runs/crforge/account/round-3/policy.pt",
+                                         focus="skeleton_king")
+
+    (arena / "block-1.json").write_text(json.dumps(dict(results=[side(run.parent / "block-1.pt", 76), side(base, 70)])))
+    (run.parent / "best.txt").write_text("1\n")
+    report = "python.exe -m training.crforge_rl.arena --out runs/crforge/deck_x/arena/{}.json"
+    for name, stage, title in (("base-2", "choose", "base-2"), ("block-2", "compare", "第 2 段")):
+        state = monitor.status([(5, report.format(name))])
+        assert (state["name"], state["live"]["stage"], state["live"]["name"]) == ("ppo_v1", stage, title)
+    item, = state["versions"]["items"]
+    assert (item["name"], item["best"], item["new"]["wins"], item["base"]["wins"]) == ("第 1 段", True, 76, 70)
+    state = monitor.status([])  # idle: the last training stays on the page
+    assert (state["name"], state["running"], state["focus"]) == ("ppo_v1", False, "skeleton_king")
+
+
+def test_training_page_gets_a_new_game_only_now_and_then(root, serve, monkeypatch):
+    run = deck_line(root)
+    app, server = serve()
+    cookie, launched = auth(app, server), []
+
+    class Running:
+        poll = staticmethod(lambda: None)
+
+    def launch(kind, command, **_):
+        launched.append(command)
+        app.jobs[kind] = dict(id=ui.Launcher.new_id(kind), pid=1, kind=kind, process=Running, started=0)
+        return {"kind": kind}
+
+    monkeypatch.setattr(app, "launch", launch)
+    ask = lambda: json.loads(request(server, "/api/spectate", {"auto": True}, cookie=cookie)[2])["job"]
+    app.processes = []
+    assert ask() is None and not launched  # nothing is known about any training
+    app.processes = [(4, DECK_RUN)]
+    assert app.state()["training"]["deck"][1] == "skeleton_king"
+    assert ask() and "--gentle" in launched[0]
+    assert launched[0][launched[0].index("--training"):] == [
+        "--training", str(run), "--base", str(root / "runs/crforge/account/round-3/policy.pt"), "--focus", "skeleton_king"]
+    app.jobs.clear()
+    assert ask() is None  # just recorded one
+    app.shown_at = 0
+    game = root / "runs/ui/spectate/20260101-000000-0123456789"
+    game.mkdir(parents=True)
+    (game / "frames.jsonl").write_text('{"run":"ppo_v1","iteration":11}\n')
+    assert ask() is None  # this round has been shown
+    assert app.replay("", 0)["id"] is None  # and that game was cut short
+    (game / "frames.jsonl").write_text('{"run":"ppo_v1","iteration":10}\n{"result":0}\n')
+    assert app.replay("", 0)["id"] == game.name
+    assert ask() and len(launched) == 2
+
+
+def test_copying_the_model_never_holds_it_for_long(tmp_path, monkeypatch):
+    from scripts import launcher_spectate as spectate
+
+    monkeypatch.setitem(sys.modules, "launcher_data", launcher_data)
+    now = [10_000.]
+    monkeypatch.setattr(spectate.time, "time", lambda: now[0])
+    monkeypatch.setattr(spectate.time, "monotonic", lambda: now[0])
+    def later(seconds):
+        now[0] += seconds
+    monkeypatch.setattr(spectate.time, "sleep", later)
+    policy, metrics = tmp_path / "policy.pt", tmp_path / "metrics.jsonl"
+    policy.write_bytes(b"new")
+    metrics.write_text('{"iteration": 7}\n')
+    for path in (policy, metrics):
+        os.utime(path, (now[0] - 5,) * 2)
+    assert spectate.newest(tmp_path, tmp_path / "copy.pt") == 7 and (tmp_path / "copy.pt").read_bytes() == b"new"
+    os.utime(policy, (now[0] - 60,) * 2)  # the next replacement may be near
+    (tmp_path / "copy.pt").unlink()
+    with pytest.raises(SystemExit):
+        spectate.newest(tmp_path, tmp_path / "copy.pt")
+    assert not (tmp_path / "copy.pt").exists()
+
+
+def test_opening_again_shows_a_window_while_the_old_launcher_lingers(root, serve, monkeypatch):
+    app, server = serve()
+    opened = []
+    monkeypatch.setattr(ui, "show_window", lambda: False)
+    monkeypatch.setattr(ui, "browser_executable", lambda: "edge")
+    monkeypatch.setattr(ui.subprocess, "Popen", lambda command: opened.append(command))
+    assert not ui.reopen(root)
+    note = ui.window_file(root)
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_text(json.dumps(dict(port=server.server_port, token="old")))
+    assert not ui.reopen(root) and not opened
+    note.write_text(json.dumps(dict(port=server.server_port, token=app.token)))
+    with ui.launcher_lock(root):
+        assert ui.main(["--root", str(root)]) == 0
+    assert opened[0][1] == f"--app=http://127.0.0.1:{server.server_port}/?token={app.token}"
+    monkeypatch.setattr(ui, "show_window", lambda: True)
+    assert ui.reopen(root) and len(opened) == 1  # a window that is still there comes to the front instead
 
 
 def test_matches_include_automatic_battles_from_other_checkouts(root):

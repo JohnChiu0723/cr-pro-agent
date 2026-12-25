@@ -35,6 +35,7 @@ class ArenaScene {
   constructor(view, id, tip, plan = false) {
     this.view = view;
     this.plan = plan;
+    this.named = plan;  // 標出卡圖、單位名稱與血量
     this.canvas = document.getElementById(id);
     this.ctx = this.canvas.getContext("2d");
     this.tip = document.getElementById(tip);
@@ -468,7 +469,7 @@ class ArenaScene {
     else {
       const at = (a,b,c) => this.project(unit.x + a*r, y + b*r, unit.z + c*r);
       const top = at(0,1.25,0), low = at(0,-1,0), ring = [at(1,0,0),at(0,0,1),at(-1,0,0),at(0,0,-1)];
-      const image = this.plan && this.view.art(unit.name);
+      const image = this.named && this.view.art(unit.name);
       if (image) {
         // 俯視棋盤用卡圖，外框是陣營色。
         const [x, z] = at(0,0,0), half = 11 + r * 4, size = Math.min(image.naturalWidth, image.naturalHeight) * .86;
@@ -516,7 +517,7 @@ class ArenaScene {
     if (this.cam.zoom > .7) for (const [top, tower] of callouts) {
       this.callout(top, String(tower.hp), SIDE[tower.side], boxes, tower.hp / tower.max);
     }
-    if (this.plan) this.drawNames(boxes);
+    if (this.named) this.drawNames(boxes);
     return boxes;
   }
   drawNames(boxes) {

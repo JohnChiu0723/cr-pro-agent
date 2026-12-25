@@ -43,9 +43,44 @@ def contestants(root, assets, read):
     return [(path, f"第 {number} 版", tuple(deck)), (general, "起始模型", None)]
 
 
+def newest(folder, target, *, patience=300):
+    """Copy the running training's current model without getting in its way; return its round.
+
+    The trainer replaces policy.pt at the end of every round, gives up when it cannot do so for two
+    seconds, and Windows refuses while anyone has the file open. So copy only just after it was
+    replaced (a round takes over a minute), and let go of it after one second whatever happens.
+    """
+    from launcher_data import read_shared
+
+    source, metrics = folder / "policy.pt", folder / "metrics.jsonl"
+    give_up = time.monotonic() + patience
+    while time.monotonic() < give_up:
+        written = source.stat().st_mtime
+        age = time.time() - written
+        if (1 <= age <= 25 or age > 1200) and metrics.stat().st_mtime >= written:
+            limit, whole = time.monotonic() + 1, True
+            with source.open("rb") as model, target.open("wb") as copy:
+                while block := model.read(1 << 22):
+                    if time.monotonic() > limit:
+                        whole = False
+                        break
+                    copy.write(block)
+            if whole and source.stat().st_mtime == written:
+                return json.loads(read_shared(metrics).splitlines()[-1])["iteration"]
+        time.sleep(1)
+    raise SystemExit("訓練的模型一直在更新，這次先不錄。")
+
+
 def run(args):
     os.environ["CUDA_VISIBLE_DEVICES"] = "-1"
     sys.dont_write_bytecode = True
+    root, assets = args.root.resolve(), args.assets_root.resolve()
+    sys.path[:0] = [str(CODE_ROOT), str(CODE_ROOT / "src")]
+    replay = root / "runs/ui/spectate"
+    replay.mkdir(parents=True, exist_ok=True)
+    model, iteration = replay / "model.pt", None
+    if args.training:  # before the priority drops, so that the copy is quick
+        iteration = newest(args.training, model)
     if os.name == "nt":
         import ctypes
 
@@ -53,22 +88,20 @@ def run(args):
         kernel.GetCurrentProcess.restype = ctypes.c_void_p
         kernel.SetPriorityClass.argtypes = (ctypes.c_void_p, ctypes.c_ulong)
         kernel.SetPriorityClass(kernel.GetCurrentProcess(), 0x40 if args.gentle else 0x4000)  # IDLE or BELOW_NORMAL
-    sys.path[:0] = [str(CODE_ROOT), str(CODE_ROOT / "src")]
     import torch
 
-    torch.set_num_threads(2)
+    torch.set_num_threads(1 if args.gentle else 2)
     from cr_agent.state.tables import load_catalog
     from launcher_data import read_shared
     from training.crforge_rl import decks, duel
-    from training.crforge_rl.sim_policy import BatchedFirstLight, decode_play
+    from training.crforge_rl.live_conditions import busy, give, reactions
+    from training.crforge_rl.rollout import Match, _commands, _infer
+    from training.crforge_rl.sim_policy import WAIT, BatchedFirstLight, MaskStats, decode_play
     from training.crforge_rl.sim_state import SeatState, convert_observation
 
-    root, assets = args.root.resolve(), args.assets_root.resolve()
     duel.EXTERNAL = assets / "external"
     duel.INSTALL = duel.EXTERNAL / "crforge/env/build/install/env"
     duel.TABLES = duel.EXTERNAL / "crforge-cache/tables/17.456.261213"
-    replay = root / "runs/ui/spectate"
-    replay.mkdir(parents=True, exist_ok=True)
     catalog = load_catalog(str(root / "configs/cards.yaml"))
     rng = random.Random()
     policies = {}
@@ -76,7 +109,9 @@ def run(args):
     state_key = None
     sides = None
     completed = 0
-    with duel.open_engine(1) as vector:
+    focus = decks.FOCUS_DECKS[args.focus] if args.training else None
+    stats = MaskStats()
+    with torch.inference_mode(), duel.open_engine(1) as vector:
         schema = vector.schema
         cache = duel.DeckRowCache(vector)
         read = schema.field
@@ -87,7 +122,8 @@ def run(args):
             except OSError:
                 updated = None
             if sides is None or updated != state_key:
-                sides = contestants(root, assets, read_shared)
+                sides = ([(model, f"第 {iteration} 輪", focus.cards), (args.base, "起點模型", None)] if focus
+                         else contestants(root, assets, read_shared))
                 state_key = updated
                 policies = {path: policies.get(path) or BatchedFirstLight.load(
                     str(path), device="cpu", catalog=catalog, temperature=1.0,
@@ -95,11 +131,14 @@ def run(args):
                     decision_ticks=duel.DECISION_TICKS) for path, _, _ in sides}
             players = [policies[path] for path, _, _ in sides]
             models = [name for _, name, _ in sides]
-            selected = [cache(deck or tuple(decks.sample_deck(rng))) for _, _, deck in sides]
-            vector.reset([rng.randrange(1, 2**31)], [selected[0]], [selected[1]])
+            model.unlink(missing_ok=True)  # it is loaded, and a copy is 70 MB
+            blue, red = (deck or tuple(decks.sample_deck(rng)) for _, _, deck in sides)
+            seed = rng.randrange(1, 2**31)
+            # The same battle loop as in training: evolutions, abilities and the delay before a card lands.
+            match = Match(vector, None, players[0], cache)
+            match.reset("arena", None, 0, seed, blue, red, {"vision_noise": False}, reactions=reactions(seed), focus=focus)
+            match.memory = [player._new_seat() for player in players]
             memories = [SeatState(), SeatState()]
-            for seat in (0, 1):
-                players[seat].reset(seat)
             game_id = datetime.now().strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(5)
             dest = replay / game_id
             dest.mkdir()
@@ -111,6 +150,7 @@ def run(args):
             print(f"示範對局 {game_id}｜{models[0]} 對 {models[1]}｜CPU", flush=True)
             play_counts = [0, 0]
             pending = [deque(maxlen=24), deque(maxlen=24)]
+            skills = {}
             with (dest / "frames.jsonl").open("x", encoding="utf-8", buffering=1) as output:
                 while True:
                     started = time.perf_counter()
@@ -146,7 +186,10 @@ def run(args):
                             events.append(dict(side=seat, card=name, x=x, y=y,
                                                spell=bool(item and item.kind == "spell"), tick=at))
                         play_counts[seat] = count
+                    events += skills.values()
+                    skills.clear()
                     frame = dict(tick=tick, seconds=round(states[0].elapsed_s, 2), models=models,
+                                 **(dict(run=args.training.name, iteration=iteration) if focus else {}),
                                  sides=[dict(elixir=s.own_elixir, hand=[c.name for c in s.hand],
                                              next=s.next_card.name if s.next_card else None) for s in states],
                                  towers=towers, crowns=[info["crowns_0"], info["crowns_1"]], events=events,
@@ -162,21 +205,26 @@ def run(args):
                     output.write(json.dumps(frame, ensure_ascii=False, separators=(",", ":")) + "\n")
                     if "result" in frame:
                         break
-                    masks = vector.masks[0]
-                    actions = {}
-                    for player in dict.fromkeys(players):
-                        seats = [i for i in (0, 1) if players[i] is player]
-                        actions |= player.act({i: (states[i], masks[i]) for i in seats}, ticks=dict.fromkeys(seats, tick))
+                    vector.actions.fill(WAIT)
+                    turns = {}
                     for seat in (0, 1):
-                        action = int(actions[seat])
-                        if not 0 <= action < schema.actions or not masks[seat][action]:
-                            action = schema.wait
+                        if not busy(match.reactions, seat):
+                            turns.setdefault(players[seat], []).append((match, seat, match.encode(seat, cache.names)))
+                    for player, rows in turns.items():
+                        _commands(rows, _infer(player.net, player.device, rows), stats)
+                    give(vector, match.reactions)
+                    for seat in (0, 1):
+                        action = int(vector.actions[0, seat])
                         if 0 < action < schema.first_ability:
                             slot, x, y = decode_play(action)
                             pending[seat].append(dict(tick=tick, card=states[seat].hand[slot].name,
                                                       x=x + .5 if seat == 0 else 17.5 - x,
                                                       y=y + .5 if seat == 0 else 31.5 - y))
-                        vector.actions[0, seat] = action
+                        elif action >= schema.first_ability:
+                            used = next((u for u in states[seat].units if u.side == "ally" and u.name == focus.hero), None)
+                            skills[seat] = dict(side=seat, card=focus.hero, ability=True, spell=False, tick=tick,
+                                                x=used and (used.x if seat == 0 else 18 - used.x),
+                                                y=used and (used.y if seat == 0 else 32 - used.y))
                     vector.step()
                     speed = args.speed
                     try:
@@ -196,10 +244,15 @@ def main():
     parser.add_argument("--assets-root", type=Path, default=CODE_ROOT)
     parser.add_argument("--speed", type=int, choices=(1, 2, 4), default=1)
     parser.add_argument("--games", type=int, default=0)
+    parser.add_argument("--training", type=Path, help="show the current model of the training in this folder")
+    parser.add_argument("--base", type=Path, help="the model that training started from; it plays the other side")
+    parser.add_argument("--focus", default="account", help="the deck being trained, a name in FOCUS_DECKS")
     parser.add_argument("--gentle", action="store_true", help="only use processor time nothing else wants")
     args = parser.parse_args()
     if args.games < 0:
         parser.error("--games must not be negative")
+    if args.training and not args.base:
+        parser.error("--training needs --base")
     try:
         run(args)
     except KeyboardInterrupt:
