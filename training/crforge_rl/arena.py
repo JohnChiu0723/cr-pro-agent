@@ -30,7 +30,7 @@ from time import perf_counter
 import traceback
 
 from . import duel
-from .decks import ACCOUNT_DECK, ACCOUNT_KING, ACCOUNT_LEVELS, ACCOUNT_TOWER, LivePool, low_arena_pool, sample_deck
+from .decks import DEFAULT_POOL, FOCUS_DECKS, LivePool, low_arena_pool, sample_deck
 from .evaluate import _random_deck_pairs, evaluation_schedule
 from .live_conditions import GAPS, LIVE_GAPS, Conditions, LevelSampler, busy, give
 from .styles import PUSHES, SCRIPTED, SELF, STYLES
@@ -105,6 +105,7 @@ class Game:
     live: bool = False  # ``other`` is drawn from the cards of live opponents.
     levels: tuple | None = None  # Fixed Levels of ``a`` and ``b``; None draws them from the seed.
     noise: tuple = (False, False)  # Whether ``a`` and ``b`` see the board with live recognition errors.
+    focus: str = "account"  # The deck's name in FOCUS_DECKS.
 
 
 def schedule(weights: Path, opponent: Opponent, pairs: int, seed: int) -> list[Game]:
@@ -126,8 +127,8 @@ def schedule(weights: Path, opponent: Opponent, pairs: int, seed: int) -> list[G
 
 
 def account_schedule(weights: Path, rival: Path, opponents, pairs: int, seed: int, live_decks: float = 0.,
-                     also=()) -> list[Game]:
-    """Battles with the account's deck, each played by ``weights``, by ``rival`` and by the versions in ``also``.
+                     also=(), focus="account") -> list[Game]:
+    """Battles with the deck ``focus``, each played by ``weights``, by ``rival`` and by the versions in ``also``.
 
     In every block of 4 x len(opponents) battles, each opponent model plays both seats
     with a deck and levels like the account's and with the usual wide range. A share
@@ -144,7 +145,8 @@ def account_schedule(weights: Path, rival: Path, opponents, pairs: int, seed: in
         live = not wide and rng.random() < live_decks
         style = rng.choice((SELF, SELF, *PUSHES)) if live else SELF
         group = f"{opponent.parent.name}/{opponent.stem} {'wide' if wide else 'live' if live else 'account'}"
-        games.extend(Game(index + 1, leg, seat, spec.seed, ACCOUNT_DECK, other, player, opponent, style, group, live)
+        games.extend(Game(index + 1, leg, seat, spec.seed, FOCUS_DECKS[focus].cards, other, player, opponent, style, group,
+                          live, focus=focus)
                      for leg, player in enumerate((weights, rival, *also)))
     return games
 
@@ -285,6 +287,7 @@ def _play(args, name, games, results, stop, stack):
 
     def begin(match, game):
         # Both games of a pair share the seed, so the seats keep their levels and delays.
+        focus = FOCUS_DECKS[game.focus]
         order = (lambda a, b: (a, b)) if game.seat == 0 else (lambda a, b: (b, a))
         if game.levels:
             other, levels = game.other, order(*game.levels)
@@ -292,13 +295,13 @@ def _play(args, name, games, results, stop, stack):
             other = game.other
             levels = args.conditions.levels(sampler, game.seed, *order(cache(game.deck), cache(other)))
         else:
-            other = (live_pool if game.live else low_pool).sample(random.Random(f"deck-{game.seed}"))
-            levels = order(*sampler.sample_account(random.Random(f"levels-{game.seed}"), ACCOUNT_LEVELS, cache(other),
-                                                   tower=ACCOUNT_TOWER, king=ACCOUNT_KING,
-                                                   gaps=LIVE_GAPS if game.live else GAPS))
+            other = (DEFAULT_POOL if not focus.low_arena else live_pool if game.live else low_pool).sample(random.Random(f"deck-{game.seed}"))
+            levels = order(*sampler.sample_account(random.Random(f"levels-{game.seed}"), focus.levels, cache(other),
+                                                   tower=focus.tower, king=focus.king,
+                                                   gaps=focus.gaps or (LIVE_GAPS if game.live else GAPS)))
         view = {"vision_noise": any(game.noise), "opponent_noise": game.noise[1], "live_noise": True, "see_levels": True}
         match.reset("arena", None, game.seat, game.seed, game.deck, other, view,
-                    levels=levels, reactions=args.conditions.reactions(game.seed))
+                    levels=levels, reactions=args.conditions.reactions(game.seed), focus=focus)
         for side, path in enumerate(order(game.a, game.b)):
             if path not in args.see_levels:
                 match.tower_scales[side] = (1., 1.)  # This version learned with every tower at level 11.
@@ -582,6 +585,8 @@ def main(argv=None):
                       help="the candidate and RIVAL each play the account's deck against the same --opponents")
     p.add_argument("--opponents", type=Path, nargs="+", default=[],
                    help="checkpoints that play the other side of --account in turn")
+    p.add_argument("--focus-deck", choices=tuple(FOCUS_DECKS), default="account",
+                   help="the deck that --account battles are played with")
     p.add_argument("--weights", type=Path, required=True, help="candidate checkpoint")
     p.add_argument("--also", type=Path, nargs="+", default=[],
                    help="more candidates that play the battles of --account; they do not decide an early stop")
@@ -637,7 +642,7 @@ def main(argv=None):
     start, legs = perf_counter(), 2 + len(args.also)
     if args.account:
         schedules = {"account": account_schedule(args.weights, needed[0], needed[1:], args.pairs, args.seed,
-                                                 args.conditions.live_decks, args.also)}
+                                                 args.conditions.live_decks, args.also, args.focus_deck)}
         values, criterion = pair_gains, SAME_BATTLES
     else:
         schedules = {o.name: schedule(args.weights, o, args.pairs, args.seed) for o in opponents}
@@ -672,6 +677,7 @@ def main(argv=None):
         "seed_offset": args.seed, "workers": args.workers, "envs_per_worker": args.envs, "level": LEVEL,
         "tower_level": TOWER_LEVEL, "conditions": asdict(args.conditions) | {"live_noise": args.live_noise},
         "sees_levels": sorted(map(str, args.see_levels)), "decision_ticks": duel.DECISION_TICKS,
+        "focus_deck": args.focus_deck if args.account else None,
         "seconds": perf_counter() - start,
         "results": results,
     }

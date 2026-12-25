@@ -235,7 +235,7 @@ def test_live_decks_repeat_the_cards_and_level_lead_of_live_opponents():
     assert set(draw({})) == {1, 2, 3} and set(draw({"gaps": LIVE_GAPS})) == {2, 3, 4}
 
 
-@pytest.mark.parametrize("where", ["cpu", "server", "anchor"])
+@pytest.mark.parametrize("where", ["cpu", "server", "anchor", "focus"])
 def test_ppo_collection_with_the_account_deck(local_engine, tmp_path, monkeypatch, where):
     """Every stream gets its quota, and the rewards of delayed plays add up to the change in potential."""
     import torch
@@ -246,13 +246,15 @@ def test_ppo_collection_with_the_account_deck(local_engine, tmp_path, monkeypatc
     if not base.is_file():
         pytest.skip("local Everlight model is missing")
     monkeypatch.setenv("CUDA_VISIBLE_DEVICES", "")
+    focused, where = where == "focus", "server" if where == "focus" else where
     anchored, where = where == "anchor", "cpu" if where == "cpu" else "server"
     args = train_ppo._parser().parse_args(
         ["--base", str(base), "--out", str(tmp_path), "--actors", "2", "--envs", "2", "--actor-device", where,
          "--no-bf16", "--decisions-per-actor", "320", "--no-vision-noise", "--league", "0.4", "0.3", "0.3", "0",
          "--gamma", "1", "--account-deck", "--live-delay", "--live-levels", "1",
          "--critic", "units" if where == "server" else "plain", *(["--anchor", str(base), "--explore", "2", "3", "--opponent-styles", "rush=1", "push=1", "--see-levels", "--live-decks", "1",
-            "--delay-mix", "0.1", "0.6", "0.3"] if anchored else [])])
+            "--delay-mix", "0.1", "0.6", "0.3"] if anchored else []),
+         *(["--focus-deck", "skeleton_king"] if focused else [])])
     settings = train_ppo._build_settings(args)
     bundle, device = train_ppo.load_catalog_bundle(), torch.device("cpu")
     net = train_ppo.load_firstlight_model(base, bundle=bundle, device=device)

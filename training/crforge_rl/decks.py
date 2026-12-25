@@ -28,6 +28,38 @@ ACCOUNT_TOWER, ACCOUNT_KING = 2, 4  # the two princess towers, the king tower
 # Commons, rares and epics exist at this level; legendaries and champions do not.
 LOW_ARENA_LEVEL = 6
 
+
+
+@dataclass(frozen=True)
+class FocusDeck:
+    """The one deck that a run trains, and the conditions it is played under."""
+
+    cards: Deck
+    levels: tuple[int, ...]
+    tower: int
+    king: int
+    evolutions: tuple[str, ...] = ()
+    hero: str | None = None
+    # Weights of the opponent's towers being so many levels above ours; None: like the live matches.
+    gaps: Mapping[int, float] | None = None
+    low_arena: bool = False  # Opponents at our levels hold only cards of the low arenas.
+
+    @property
+    def slotted(self) -> bool:
+        return bool(self.evolutions or self.hero)
+
+
+FOCUS_DECKS: dict[str, FocusDeck] = {
+    "account": FocusDeck(ACCOUNT_DECK, ACCOUNT_LEVELS, ACCOUNT_TOWER, ACCOUNT_KING, low_arena=True),
+    # Chosen by the user on 2026-12-25. Skeleton King exists from level 11 on.
+    "skeleton_king": FocusDeck(
+        ("skeleton_army", "skeleton_king", "witch", "elixir_golem", "night_witch", "goblin_curse", "rage", "void"),
+        (11,) * 8, 11, 11, evolutions=("skeleton_army", "witch"), hero="skeleton_king",
+        gaps={-1: .2, 0: .5, 1: .3},
+    ),
+}
+
+
 TRAIN_DECKS: tuple[Deck, ...] = (
     # Hog 2.6; Hog Earthquake.
     ("hog_rider", "musketeer", "ice_golem", "skeletons", "ice_spirit", "cannon", "fireball", "the_log"),

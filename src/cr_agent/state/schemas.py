@@ -71,6 +71,16 @@ class TowerState:
 
 
 @dataclass(frozen=True)
+class AbilityState:
+    """己方場上英雄的技能按鈕。"""
+
+    name: str
+    slot: int  # 第幾個技能按鈕
+    ready: bool  # 現在按得下去
+    track_id: int | None = None  # 英雄本體在 units 裡的編號
+
+
+@dataclass(frozen=True)
 class GameState:
     elapsed_s: float
     phase: int
@@ -85,6 +95,7 @@ class GameState:
     towers: dict[str, TowerState] = field(default_factory=dict)
     screen: str = "battle"
     own_deck: tuple[str, ...] = ()
+    abilities: tuple[AbilityState, ...] = ()
 
     def __post_init__(self) -> None:
         if len(self.hand) != 4:

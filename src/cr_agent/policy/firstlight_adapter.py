@@ -25,6 +25,7 @@ from cr_agent.policy.firstlight_v4.config import (
 )
 from cr_agent.policy.firstlight_v4.names import ACTIVE_EFFECT_RUNTIME_FEATURE_NAMES
 from cr_agent.policy.firstlight_v4.tensors import (
+    CANDIDATE_ABILITY,
     TARGET_GRID,
     TARGET_NONE,
     ActionCandidatesV4,
@@ -155,6 +156,10 @@ def _blocked_tower_cells(destroyed_enemy_lanes: frozenset[str]) -> frozenset[tup
 
 def _base_own_territory(y: int) -> bool:
     return y <= _OWN_TERRITORY_MAX_ROW
+
+
+# Champion abilities the policy can use: its ability number and the elixir cost.
+CHAMPION_ABILITIES = {"skeleton_king": (20, 2)}
 
 
 def _own_pocket(x: int, y: int, destroyed_enemy_lanes: frozenset[str]) -> bool:
@@ -393,7 +398,8 @@ class FirstLightAdapter:
         if not name:
             return UNKNOWN_VOCAB
         resolved = resolve_card_name(name)
-        found = self.names.get(resolved)
+        # The pieces of an elixir golem are read as the golem, as in training.
+        found = self.names.get("elixir_golem" if resolved == "elixir_golemite" else resolved)
         if found is not None:
             return int(found)
         found = self.names.get(prototype_for(resolved, self.catalog))
@@ -435,8 +441,8 @@ class FirstLightAdapter:
         )
         return batch, plan
 
-    def remember_action(self, vocab: int, form: int, cell: int) -> None:
-        self.previous = {"vocab": int(vocab), "form": int(form), "cell": int(cell)}
+    def remember_action(self, vocab: int, form: int, cell: int, ability: int = 0) -> None:
+        self.previous = {"vocab": int(vocab), "form": int(form), "cell": int(cell), "ability": int(ability)}
 
     def remember_wait(self) -> None:
         self.previous = None
@@ -885,7 +891,6 @@ class FirstLightAdapter:
     def _candidate_tensors(self, state: GameState, plan: list[dict]):
         import torch
 
-        del state
         config = self.config
         height = int(config.board_height)
         width = int(config.board_width)
@@ -954,6 +959,27 @@ class FirstLightAdapter:
                 rows, fraction = self._placement(item["placement_rows"])
                 placement[0, index] = rows
             runtime.append([item["cost"] / 10.0, fraction][:runtime_width] + [0.0] * max(0, runtime_width - 2))
+        for button in state.abilities:
+            known = CHAMPION_ABILITIES.get(button.name)
+            if known is None or not button.ready or len(mask) >= capacity:
+                continue
+            ability_id, price = known
+            vocab = self.vocab_of(button.name)
+            unit = self._group_row(state, button.track_id)
+            pad()
+            last = len(mask) - 1
+            mask[last] = True
+            uid[last] = _candidate_uid(vocab, vocab, -1 - button.slot)
+            variant[last] = CANDIDATE_ABILITY
+            visible[last] = effective[last] = vocab
+            own_row[last] = self._own_row.get(vocab, -1)
+            group_row[last] = child_row[last] = unit
+            ability[last] = ability_id
+            cost[last] = float(price)
+            exclusion[last] = 2000 + button.slot
+            source_entity[last] = button.slot
+            native_id[last] = self.raw_of(vocab)
+            runtime[last] = [price / 10.0] + [0.0] * (runtime_width - 1)
         while len(mask) < capacity:
             pad()
         elixir = plan[0]["elixir"] if plan else 0.0
@@ -984,6 +1010,14 @@ class FirstLightAdapter:
             native_visible_card_id=_tensor([native_id], dtype=torch.long),
         )
 
+    def _group_row(self, state: GameState, track_id) -> int:
+        """Row of one unit among the encoded groups, -1 if it has none."""
+        shown = [unit for unit in state.units if unit.side in {"ally", "enemy", "unknown"}]
+        for row, unit in enumerate(shown[:int(self.config.max_battle_groups)]):
+            if track_id is not None and unit.side == "ally" and unit.track_id == track_id:
+                return row
+        return -1
+
     def _previous_action(self):
         import torch
 
@@ -997,21 +1031,24 @@ class FirstLightAdapter:
         cell = [-1] * steps
         delay = [-1] * steps
         action_mask = [False] * steps
+        ability = [0] * steps
+        variant = [0] * steps
         if active:
+            ability[0] = int(previous.get("ability", 0))
+            variant[0] = CANDIDATE_ABILITY if ability[0] else 0
             vocab[0] = int(previous["vocab"])
             form[0] = int(previous["form"])
             cell[0] = int(previous["cell"])
             delay[0] = 0
             action_mask[0] = True
-        zeros = [0] * steps
         return PreviousActionV4(
             gate=_tensor([gate], dtype=torch.long),
             micro_action_count=_tensor([count], dtype=torch.long),
-            variant=_tensor([zeros], dtype=torch.long),
+            variant=_tensor([variant], dtype=torch.long),
             visible_card_vocab_id=_tensor([vocab], dtype=torch.long),
             effective_card_vocab_id=_tensor([vocab], dtype=torch.long),
             effective_form=_tensor([form], dtype=torch.long),
-            ability_vocab_id=_tensor([zeros], dtype=torch.long),
+            ability_vocab_id=_tensor([ability], dtype=torch.long),
             target_cell=_tensor([cell], dtype=torch.long),
             delay_offset_bin=_tensor([delay], dtype=torch.long),
             source_position=torch.zeros(1, steps, 2, dtype=torch.float32),

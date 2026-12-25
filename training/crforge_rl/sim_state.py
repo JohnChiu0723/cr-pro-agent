@@ -18,6 +18,7 @@ from cr_agent.estimator.clock import is_overtime, multiplier
 from cr_agent.perception.hp_reader import estimate_tower_abs_hp
 from cr_agent.policy.firstlight_names import CRFORGE_ALIASES
 from cr_agent.state.schemas import (
+    AbilityState,
     CardSlot,
     CycleState,
     ElixirInterval,
@@ -30,6 +31,15 @@ from cr_agent.state.tables import load_mapping, resolve_card_name
 
 _CARDS_YAML = Path(__file__).resolve().parents[2] / "configs" / "cards.yaml"
 _EVOLUTION = re.compile(r"(?:^evo_|_(?:evo|ev\d+)$)")
+
+# Units that a card or a champion makes and that look like a card's own unit on screen.
+_MADE_UNITS = {
+    "ElixirGolem1": "elixir_golem", "ElixirGolem2": "elixir_golem", "ElixirGolem4": "elixir_golem",
+    "GoblinCurseGoblin": "goblins", "Goblin_Stab": "goblins",
+    **dict.fromkeys(("SkeletonKingSkeleton", "SkeletonArmy_EV1_General", "SkeletonArmy_EV1_Soldier",
+                     "SkeletonArmy_EV1_Spectral", "Witch_EV1_Skeleton_Interval", "Witch_EV1_Healing_Skeleton",
+                     "Graveyard_rework_Skeleton"), "skeletons"),
+}
 
 
 def _snake(raw: str) -> str:
@@ -57,6 +67,8 @@ class NameMap:
         self._evolved = tuple(bool(_EVOLUTION.search(_snake(raw))) for raw in self.raw_names)
 
     def _normalize(self, raw: str) -> str | None:
+        if raw in _MADE_UNITS:
+            return _MADE_UNITS[raw]
         key = _EVOLUTION.sub("", _snake(raw)).removesuffix("_hero")
         key = CRFORGE_ALIASES.get(key, key)
         # Mirror the YAML aliases locally rather than changing the live process's
@@ -316,12 +328,23 @@ def _elixir(value, scale: int) -> float:
     return max(0.0, min(10.0, float(value) / scale))
 
 
-def convert_observation(observation, schema, names: NameMap, state: SeatState, tower_scales=(1., 1.)) -> GameState:
+def _abilities(obs: _Observation, names: NameMap, open_buttons) -> tuple[AbilityState, ...]:
+    champions, units = obs.get("ability_champion", ()), obs.get("ability_unit", ())
+    return tuple(
+        AbilityState(name, slot, bool(ready), int(units[slot]))
+        for slot, ready in enumerate(open_buttons)
+        if _item(units, slot, -1) >= 0 and (name := names.resolve(champions[slot])) is not None
+    )
+
+
+def convert_observation(observation, schema, names: NameMap, state: SeatState, tower_scales=(1., 1.),
+                        open_buttons=()) -> GameState:
     """Read a flat single-seat v4 row with ``schema`` (or a decoded field mapping).
 
     Only ``state`` and ``names.unknown_counts`` are changed. A ``SeatState``
     must not be shared between seats. Elixir is crforge's seat-visible count,
     not the opposing seat's real gauge; the estimate forms a point interval.
+    ``open_buttons`` is the ability part of the action mask.
     """
     if getattr(schema, "version", 4) != 4:
         raise ValueError("sim_state requires crforge schema v4")
@@ -356,4 +379,5 @@ def convert_observation(observation, schema, names: NameMap, state: SeatState, t
         towers=_towers(obs, tower_scales),
         screen="battle" if obs.get("result", 0) == 0 else "non_battle",
         own_deck=tuple(name for vocab_id in deck_ids if (name := names.resolve(vocab_id)) is not None),
+        abilities=_abilities(obs, names, open_buttons),
     )

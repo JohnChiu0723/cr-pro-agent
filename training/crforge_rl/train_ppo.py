@@ -35,7 +35,7 @@ from cr_agent.policy.firstlight_v4.tensors import (
     concatenate_tensor_records,
 )
 
-from .decks import ACCOUNT_DECK
+from .decks import ACCOUNT_DECK, FOCUS_DECKS
 from .duel import ROOT, engine_unavailable_reason
 from .inference_server import PolicyServer
 from .live_conditions import Conditions
@@ -151,6 +151,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--account-deck", action="store_true",
                         help="the learner always plays the account's deck (deck-mix then picks the opponent's: "
                              "mirror / TRAIN_DECKS / random), half the time at the account's levels")
+    parser.add_argument("--focus-deck", choices=tuple(FOCUS_DECKS), default="account",
+                        help="which deck --account-deck stands for")
     Conditions.add_arguments(parser)
     parser.add_argument("--vision-noise", action=argparse.BooleanOptionalAction,
                         default=DEFAULTS["vision_noise"])
@@ -209,6 +211,7 @@ def _build_settings(args: argparse.Namespace) -> dict:
         "league": list(args.league),
         "deck_mix": list(args.deck_mix),
         "account_deck": args.account_deck,
+        "focus_deck": args.focus_deck,
         "live_delay": args.live_delay,
         "live_levels": args.live_levels,
         "delay_mix": args.delay_mix,
@@ -1085,6 +1088,8 @@ def main(argv: list[str] | None = None) -> int:
     if len(args.deck_mix) != 3 or any(value < 0 for value in args.deck_mix) or sum(args.deck_mix) <= 0:
         parser.error("--deck-mix must be three nonnegative weights with a positive sum")
     conditions = Conditions.from_args(parser, args)
+    if args.focus_deck != "account" and (not args.account_deck or args.pool or conditions.live_decks):
+        parser.error("--focus-deck needs --account-deck, and no --pool or --live-decks")
     if args.account_deck and not conditions.live_levels:
         parser.error("--account-deck needs --live-levels")
     if args.actor_device not in ("cpu", "server") and not torch.cuda.is_available():
