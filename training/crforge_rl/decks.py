@@ -60,13 +60,16 @@ FOCUS_DECKS: dict[str, FocusDeck] = {
     ),
     # The account's deck since 2026-12-25 14:22, about 2000 trophies. That day opponents' towers were 2 levels
     # higher in 39 of 66 matches, 3 in 23 and 1 in 3.
+    # The simulated opponents play better than those people: with the same gaps the starting model won 3% at 2
+    # levels and none of 231 at 3, against about half of the real matches. So the gaps here are smaller, for
+    # battles that can go either way.
     "hog": FocusDeck(
         ("hog_rider", "skeletons", "cannon", "zap", "fireball", "electro_spirit", "musketeer", "valkyrie"),
-        (7, 7, 8, 7, 6, 7, 6, 6), 6, 7, gaps={1: .1, 2: .5, 3: .35, 4: .05}, share=.75, low_arena=True,
+        (7, 7, 8, 7, 6, 7, 6, 6), 6, 7, gaps={-1: .15, 0: .3, 1: .35, 2: .2}, share=.75, low_arena=True,
     ),
     # The deck before that one with the upgrades known by then, to compare the two against the same opponents.
     "account_now": FocusDeck(
-        ACCOUNT_DECK, (3, 7, 5, 5, 6, 6, 6, 6), 6, 7, gaps={1: .1, 2: .5, 3: .35, 4: .05}, low_arena=True,
+        ACCOUNT_DECK, (3, 7, 5, 5, 6, 6, 6, 6), 6, 7, gaps={-1: .15, 0: .3, 1: .35, 2: .2}, low_arena=True,
     ),
 }
 
