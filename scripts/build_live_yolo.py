@@ -125,6 +125,7 @@ def main() -> int:
     parser.add_argument("--segment", type=Path, default=real.SEGMENT, help="KataCR 切片資料夾。")
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--deck", default="", help="之後要用的牌組會出現在場上的單位，逗號分隔；合成畫面多貼我方的這些。")
+    parser.add_argument("--plates", type=Path, help="額外背景：沒有單位的 720x1280 畫面資料夾，補還沒錄到的競技場。")
     parser.add_argument("--synth", type=int, default=4500)
     parser.add_argument("--repeat", type=int, default=2, help="實戰畫面在一輪裡出現幾次。")
     parser.add_argument("--seed", type=int, default=4)
@@ -184,6 +185,11 @@ def main() -> int:
             pick = rng.sample(part, min(21, len(part)))
             if len(pick) >= 9:
                 plates.append(np.median(np.stack(pick), axis=0).astype(np.uint8))
+    for path in sorted(args.plates.glob("*")) if args.plates else ():
+        image = cv2.imread(str(path))
+        if image is None or image.shape[:2] != (1280, 720):
+            raise ValueError(f"背景不是 720x1280：{path}")
+        plates.append(image[Y0:Y1, X0:X1].copy())
     print("剪下的牌", {side: len(patches) for side, patches in cut.items()}, "背景", len(plates), flush=True)
     from cr_agent.state.tables import load_catalog
 
