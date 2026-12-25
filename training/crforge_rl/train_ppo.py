@@ -35,7 +35,7 @@ from cr_agent.policy.firstlight_v4.tensors import (
     concatenate_tensor_records,
 )
 
-from .decks import ACCOUNT_DECK, FOCUS_DECKS
+from .decks import FOCUS_DECKS
 from .duel import ROOT, engine_unavailable_reason
 from .inference_server import PolicyServer
 from .live_conditions import Conditions
@@ -330,7 +330,7 @@ def _policy_server(net, settings: dict, bundle, device: torch.device) -> PolicyS
     recorder = None
     if settings["pool"]:
         anchor, names = None, bundle["name_to_vocab"]
-        recorder = Recorder(settings["actors"] * settings["envs"], [int(names[card]) for card in ACCOUNT_DECK], device)
+        recorder = Recorder(settings["actors"] * settings["envs"], [int(names[card]) for card in FOCUS_DECKS[settings["focus_deck"]].cards], device)
     return PolicyServer(net, fixed(settings["base"]), settings, device, autocast, load_snapshot,
                         anchor=fixed(anchor) if anchor else None, recorder=recorder)
 
@@ -1088,8 +1088,8 @@ def main(argv: list[str] | None = None) -> int:
     if len(args.deck_mix) != 3 or any(value < 0 for value in args.deck_mix) or sum(args.deck_mix) <= 0:
         parser.error("--deck-mix must be three nonnegative weights with a positive sum")
     conditions = Conditions.from_args(parser, args)
-    if args.focus_deck != "account" and (not args.account_deck or args.pool):
-        parser.error("--focus-deck needs --account-deck and no --pool")
+    if args.focus_deck != "account" and not args.account_deck:
+        parser.error("--focus-deck needs --account-deck")
     if conditions.live_decks and not FOCUS_DECKS[args.focus_deck].low_arena:
         parser.error("--live-decks needs a deck of the low arenas")
     if args.account_deck and not conditions.live_levels:
