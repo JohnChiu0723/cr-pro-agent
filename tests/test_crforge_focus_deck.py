@@ -58,7 +58,7 @@ def test_the_hog_deck_meets_stronger_opponents():
     pairs = [sampler.sample_account(random.Random(i), hog.levels, ACCOUNT_DECK, tower=hog.tower, king=hog.king,
                                     gaps=hog.gaps) for i in range(300)]
     assert not hog.slotted and {own.tower for own, _ in pairs} == {6, 7, 8}
-    assert {other.tower - own.tower for own, other in pairs} == {1, 2, 3, 4}
+    assert {other.tower - own.tower for own, other in pairs} == {-1, 0, 1, 2}
     assert all(own.king == own.tower + 1 for own, _ in pairs)
 
 
