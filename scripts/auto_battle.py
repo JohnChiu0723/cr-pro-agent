@@ -292,6 +292,8 @@ class AutoBattle:
 
     def collect_result(self, timeout_s: float = 75.0) -> None:
         """最後一場打完，把結算頁收掉，停在大廳。"""
+        if self.navigator.mode == "friend":
+            return
         end = self.clock() + timeout_s
         while self.clock() < end and not self.emergency():
             page = self.read_page(self.grab())
@@ -307,8 +309,9 @@ class AutoBattle:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("battle", "camp"), required=True,
-                        help="battle 是配對真人的一般對戰，camp 是訓練營。")
+    parser.add_argument("--mode", choices=("battle", "camp", "friend"), required=True,
+                        help="battle 是配對真人的一般對戰，camp 是訓練營，friend 是友誼賽："
+                             "不點任何對戰外的畫面，等人自己接受邀請，只打一場。")
     parser.add_argument("--matches", type=int, default=1, help="打幾場，預設 1。")
     parser.add_argument("--hours", type=float, default=2.0, help="最多跑幾小時，時間到就不再開新局。")
     parser.add_argument("--training", type=Path, default=None, metavar="DIR",
@@ -331,6 +334,8 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     if not 0.1 <= args.frame_seconds <= 10:
         build_parser().error("--frame-seconds 要在 0.1 到 10 之間")
+    if args.mode == "friend":
+        args.matches = 1
     if PageReader().account is None:
         print("找不到 assets/nav/account.png，無法確認帳號，不開打。", file=sys.stderr, flush=True)
         return 1
@@ -406,7 +411,9 @@ def main(argv=None) -> int:
             start_child=start_child, out=out, matches=args.matches,
             deadline=time.monotonic() + args.hours * 3600,
             emergency=emergency_stop_requested, save=save,
-            recover=None if args.no_recover else recover,
+            # 等人邀請可能要一陣子，也不能在等的時候重開遊戲。
+            match_timeout_s=3600.0 if args.mode == "friend" else 900.0,
+            recover=None if args.no_recover or args.mode == "friend" else recover,
             record=None if args.no_frames else record, frame_s=args.frame_seconds,
             memory=(lambda: (*free_memory_gb()[:2], float("inf"))) if args.cpu else free_memory_gb,
         )

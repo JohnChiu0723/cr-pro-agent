@@ -346,3 +346,13 @@ def test_dense_frames_are_saved_during_the_match_only_when_asked(tmp_path):
 
     assert max(gaps(0.25)) <= 0.25 + 1e-6
     assert min(gaps(1.0)) >= 0.5 - 1e-6
+
+
+def test_friendly_match_never_taps_outside_the_battle():
+    nav = Navigator("friend")
+    for now in range(0, 2000, 10):
+        for page in ("lobby", "unknown", "news", "battle", "battle_result", "chest"):
+            assert nav.step(page, float(now), ready=True) is None
+    for now in range(2000, 4000):
+        assert nav.step("unknown", float(now), ready=True) is None
+    assert nav.stop_reason is None

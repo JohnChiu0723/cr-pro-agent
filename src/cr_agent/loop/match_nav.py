@@ -134,7 +134,7 @@ class Navigator:
     stop_reason: str | None = field(default=None)
 
     def __post_init__(self) -> None:
-        if self.mode not in ("battle", "camp"):
+        if self.mode not in ("battle", "camp", "friend"):
             raise ValueError(f"未知模式：{self.mode}")
 
     def reset(self) -> None:
@@ -158,7 +158,8 @@ class Navigator:
             self._page, self._since, self._seen = page, now, 0
             self._tapped_at, self._taps = None, 0
         self._seen += 1
-        if page == "battle":
+        # 友誼賽由人自己接受邀請、自己收結算頁，這裡一下都不點，也不催。
+        if page == "battle" or self.mode == "friend":
             return None
         name = self.target(page, ready=ready)
         if name is None:
