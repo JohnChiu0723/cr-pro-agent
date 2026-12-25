@@ -8,8 +8,9 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, replace
-from math import hypot
+from math import floor, hypot
 
+from cr_agent.perception.detector import Detection
 from cr_agent.state.schemas import CardSlot, UnitState
 
 # 牌放下後 0.3 秒內，畫面都已經扣好。超過這麼久還對不上，代表遊戲沒收這張牌，改信畫面。
@@ -32,6 +33,15 @@ LOOK_SLACK = 6
 SAME_LOOK = 0.6
 LOOK_AFTER_S = 1.3
 BUILDING_GONE_S = 1.0
+# 我方建築一落地頭上就有藍色等級牌，而且不會動，比外觀可靠：偵測模型認不出角落的牢籠，
+# 還立著的畫面只有 15% 看得到。值是（牌離占地中心, 偵測框大小），像素，量自 134 個牢籠；
+# 牌換算回格子，中位誤差 1 像素，最多 4.5。
+BUILT = {"goblin_cage": ((-18.6, -70.6), (81, 96))}
+FRONT_PX = 32
+BADGE_FROM_S = 0.7
+ON_GRID_PX, SAME_BADGE_PX = 5.0, 6.0
+# 牌偶爾被別的牌名或特效遮住；看過這麼多次才算確定是它的牌。
+BADGE_HIDDEN_S, BADGE_GONE_S, SURE_BADGES = 0.65, 1.5, 3
 
 
 @dataclass
@@ -42,6 +52,10 @@ class _Placed:
     taken: bool = False  # 遊戲收下這張牌了
     look: object = None
     alike_at: float = 0.0
+    broken: bool = False
+    badge: tuple[float, float] | None = None
+    badge_at: float = 0.0
+    badges: int = 0
 
 
 class JustPlayed:
@@ -50,11 +64,13 @@ class JustPlayed:
         self._at = 0.0
         self._slots: dict[int, tuple[str, float]] = {}
         self._placed: list[_Placed] = []
+        self._buildings: list[_Placed] = []
 
     def clear(self) -> None:
         self._left = None
         self._slots.clear()
         self._placed.clear()
+        self._buildings.clear()
 
     def note(self, now: float, card: CardSlot, elixir: float, units: tuple[UnitState, ...] = ()) -> None:
         """牌在 now 放下。elixir 是放下那一刻、還沒扣的聖水，units 是落地時會站在場上的單位。"""
@@ -63,6 +79,8 @@ class JustPlayed:
             self._slots[card.index] = (card.name, now)
         if units:
             self._placed.append(_Placed(now, card, units))
+            if units[0].category == "building":
+                self._buildings = [play for play in self._buildings if now - play.at < 60.0] + [self._placed[-1]]
 
     def correct(
         self, now: float, elixir: float, hand: tuple[CardSlot, ...], regen_per_s: float
@@ -104,17 +122,90 @@ class JustPlayed:
             unit for play in self._placed if play.taken and LANDS_S <= now - play.at <= WALKS_S for unit in play.units
         ]
 
+    def built(self, now: float, name: str, lasts_s: float) -> list[UnitState]:
+        """這段時間內蓋過的這種建築，不管現在還在不在。"""
+        return [
+            play.units[0] for play in self._buildings
+            if play.taken and play.units[0].name == name and LANDS_S <= now - play.at <= lasts_s
+        ]
+
+    def broke(self, name: str, x: float, y: float) -> None:
+        """這種建築在 (x, y) 附近的那一棟已經被打破。"""
+        for play in self._buildings:
+            unit = play.units[0]
+            if unit.name == name and hypot(unit.x - x, unit.y - y) <= SAME_SPOT:
+                play.broken = True
+
+    def check_badges(self, now: float, badges, calibration) -> None:
+        """用等級牌確認自己的建築在哪裡、還在不在。落點被塔或河道擋住時，遊戲會把建築移開 1 格。"""
+        free = [badge for badge in badges if badge.side == "ally"]
+        for play in reversed(self._buildings):
+            unit = play.units[0]
+            if unit.name not in BUILT or not play.taken or play.broken or now - play.at < BADGE_FROM_S:
+                continue
+            (dx, dy), _ = BUILT[unit.name]
+            found = []
+            for badge in free:
+                if play.badge is not None:
+                    off = max(abs(badge.x - play.badge[0]), abs(badge.y - play.badge[1]))
+                    if off <= SAME_BADGE_PX:
+                        found.append((off, badge, unit))
+                    continue
+                x, y = calibration.screen_to_arena(badge.x - dx, badge.y - dy)
+                x, y = floor(x) + 0.5, floor(y) + 0.5
+                px, py = calibration.arena_to_screen(x, y)
+                if (max(abs(x - unit.x), abs(y - unit.y)) <= 1.01
+                        and max(abs(px + dx - badge.x), abs(py + dy - badge.y)) <= ON_GRID_PX):
+                    found.append((hypot(x - unit.x, y - unit.y), badge, replace(unit, x=x, y=y)))
+            if found:
+                _off, badge, unit = min(found, key=lambda item: item[0])
+                free.remove(badge)
+                play.units, play.badge_at, play.badges = (unit,), now, play.badges + 1
+                play.badge = play.badge or (badge.x, badge.y)
+            elif play.badge is not None and now - play.badge_at > BADGE_GONE_S:
+                play.broken = play.badges >= SURE_BADGES
+                play.badge, play.badges = None, 0
+
+    def standing(self, now: float, calibration, hidden_s: float = BADGE_HIDDEN_S) -> list[Detection]:
+        """牌還在的自己的建築，寫成偵測結果。hidden_s 是牌看不到多久以內還算在。"""
+        found = []
+        for play in self._buildings:
+            if play.badge is None or play.broken or now - play.badge_at > hidden_s:
+                continue
+            unit = play.units[0]
+            px, py = calibration.arena_to_screen(unit.x, unit.y)
+            width, height = BUILT[unit.name][1]
+            foot = py + FRONT_PX
+            found.append(Detection(
+                name=unit.name, category="unit", side="ally", confidence=0.6, foot_x_norm=px / 720, foot_y_norm=foot / 1280,
+                bbox=((px - width / 2) / 720, (foot - height) / 1280, width / 720, height / 1280),
+            ))
+        return found
+
     def unseen(self, now: float, seen: tuple[UnitState, ...], image=None, to_screen=None) -> tuple[UnitState, ...]:
         """seen 裡還沒有的自己的單位。"""
         added: list[UnitState] = []
         kept = []
         for play in self._placed:
             age = now - play.at
+            if play.broken:
+                continue
             building = play.units[0].category == "building"
-            if building and play.taken and age >= LOOK_AFTER_S and image is not None and to_screen is not None:
-                self._look(now, play, image, to_screen)
-            standing = age <= (ALONE_S if len(play.units) == 1 and not building else WALKS_S) or (building and play.look is not None and now - play.alike_at <= BUILDING_GONE_S)
+            if play.badge is not None:
+                # 看得到牌的建築由 standing() 補進偵測結果，這裡只在牌被遮住時看樣子。
+                if image is not None and to_screen is not None:
+                    if now == play.badge_at:
+                        play.look = None
+                    self._look(now, play, image, to_screen)
+                standing = now - max(play.badge_at, play.alike_at) <= BADGE_HIDDEN_S
+            else:
+                if building and play.taken and age >= LOOK_AFTER_S and image is not None and to_screen is not None:
+                    self._look(now, play, image, to_screen)
+                standing = age <= (ALONE_S if len(play.units) == 1 and not building else WALKS_S) or (
+                    building and play.look is not None and now - play.alike_at <= BUILDING_GONE_S)
             if not standing:
+                if play.badge is not None:
+                    kept.append(play)
                 continue
             kept.append(play)
             if not play.taken or age < LANDS_S:

@@ -28,9 +28,14 @@ from cr_agent.perception.tower_level import TowerLevels
 from cr_agent.perception.tracks import DeploymentTracker
 from cr_agent.perception.deploy_clock import find_enemy_clocks
 from cr_agent.perception.opponent_plays import FLYING_SPELLS, NO_CLOCK, OpponentPlays
-from cr_agent.perception.own_units import BRAWLER_READ_AS, SPAWNS, allowed_names, keep_possible
+from cr_agent.perception.own_units import (
+    BRAWLER_READ_AS, SPAWNS, allowed_names, keep_possible, with_own_buildings,
+)
+from cr_agent.perception.own_brawler import (
+    CAGE, CAGE_LASTS_S, CAGE_MIDDLE, find_own_brawlers, with_own_brawlers,
+)
 from cr_agent.perception.own_valkyrie import BODY_H, NAME as VALKYRIE, find_own_valkyries, with_own_valkyries
-from cr_agent.perception.unit_tracker import UnitTracker, trust_badges
+from cr_agent.perception.unit_tracker import BRAWLER, UnitTracker, trust_badges
 from cr_agent.policy.base import Policy
 from cr_agent.policy.rule_policy import MIN_DEPLOY_Y
 from cr_agent.loop.just_played import JustPlayed
@@ -57,6 +62,12 @@ REJECT_CONFIRM_S = 1.2
 REJECT_BAN_S = 8.0
 # 自己放的法術這麼久以內看到同名投射物，算自己的。
 OWN_SPELL_S = 4.0
+# 建築占 3x3 格，偵測框的下緣是占地的前緣，中心還要再往後這麼多格。
+# 60 幾場實戰裡自己放的牢籠都是 1.16；對手的加農砲、地獄塔、墓碑、炸彈塔換算後也都對齊格子（差 0.3 格以內）。
+BUILDING_FRONT = 1.16
+# 飛行單位畫得比所在的格子高，位置要往下修這麼多格。小兵量自自己剛放下的，其餘量自對手的落兵時鐘；沒量過的修 1 格。
+# 蝙蝠的位置取自框的中心，不是下緣，所以多修一點。
+FLYING_LIFT = {"minions": 0.7, "minion_horde": 0.7, "mega_minion": 0.0, "skeleton_dragons": 1.2, "bats": 1.4}
 # 一次出幾隻的牌，落地時各站在離落點多遠（格）。和模擬相同。
 LANDING_SPOTS = {1: ((0.0, 0.0),), 3: ((0.0, 0.58), (-0.5, -0.29), (0.5, -0.29))}
 # 同一張法術要再輪回手上才能再放，這段時間內重複看到算同一發。
@@ -307,12 +318,14 @@ class Engine:
         detected = time.perf_counter()
         # 落兵時鐘、手牌聖水和我方瓦基麗，都和單位偵測同時讀，不多花時間。
         # 別種尺寸的畫面沒有時鐘可比，照舊用單位軌計數。
-        clocks = valkyries = badges = None
-        if screen == "battle" and image is not None and getattr(image, "shape", ())[:2] == (1280, 720):
+        clocks = valkyries = brawlers = badges = None
+        if screen == "battle" and _phone_size(image):
             clocks = self._side_pool.submit(find_enemy_clocks, image)
             badges = self._side_pool.submit(find_badges, image)
             if VALKYRIE in self.own_deck:
                 valkyries = self._side_pool.submit(find_own_valkyries, image, self._own_valkyries(elapsed_s))
+            if CAGE in self.own_deck:
+                brawlers = self._side_pool.submit(find_own_brawlers, image, self._own_brawlers(elapsed_s))
         reading = self._side_pool.submit(self._read_hud, frame)
         if screen != "battle":
             tracked = []
@@ -334,6 +347,20 @@ class Engine:
             detections = self.detector.detect(frame)
             if valkyries is not None:
                 detections = with_own_valkyries(detections, valkyries.result())
+            cages = []
+            if badges is not None and self.calibration is not None:
+                self.just_played.check_badges(elapsed_s, badges.result(), self.calibration)
+                cages = self.just_played.standing(elapsed_s, self.calibration, hidden_s=0.0)
+            if brawlers is not None:
+                detections = with_own_brawlers(detections, brawlers.result(), cages)
+                for his in detections:
+                    if his.name == BRAWLER:
+                        # 牠出來了，牢籠就是破了。
+                        out = self._unit_from_detection(frame, his)
+                        self.just_played.broke(CAGE, out.x, out.y)
+                        self.unit_tracker.forget(CAGE, out.x, out.y)
+            if badges is not None and self.calibration is not None:
+                detections = with_own_buildings(detections, self.just_played.standing(elapsed_s, self.calibration))
             deck_known = allowed_names(self.own_deck) is not None
             units = [self._unit_from_detection(frame, det) for det in detections]
             faint = []
@@ -349,10 +376,15 @@ class Engine:
             if badges is not None:
                 units = self.unit_tracker.follow(
                     badges.result(),
-                    lambda unit, dx, dy: self._moved(image, unit, dx, dy),
+                    self._moved,
                     faint=keep_possible(faint, self.own_deck),
                     side_of_new=lambda unit: self._resolve_new(unit, elapsed_s, image),
                 )
+                # 還沒看過血條的都沒受過傷。模型把「沒有血量」當成快死了，不能留空白。
+                units = [
+                    replace(unit, hp_ratio=1.0) if unit.hp_ratio is None and unit.category != "spell_projectile"
+                    else unit for unit in units
+                ]
             units = self._with_side_flips(units, image)
             self.claims.observe(units, self.unit_tracker.held, elapsed_s)
             tracked, fresh = self.tracker.update(units)
@@ -423,21 +455,26 @@ class Engine:
         return tuple(unit for unit in tracked if (unit.name, unit.x, unit.y) not in gone)
 
     def _on_field(self, elapsed_s: float, tracked: list[UnitState], image) -> tuple[UnitState, ...]:
-        """給模型看的單位：死掉的不能一直留著，自己剛放下的不能等偵測器認到才算。"""
+        """給模型看的單位：死掉的不能一直留著，自己剛放下的不能等偵測器認到才算。
+
+        和訓練時同一套標法：飛行中的法術不算單位，覺醒的自成一類。
+        """
         units = self._not_gone(tracked)
         to_screen = None if self.calibration is None else self.calibration.arena_to_screen
-        return units + self.just_played.unseen(elapsed_s, units, image, to_screen)
+        units += self.just_played.unseen(elapsed_s, units, image, to_screen)
+        return tuple(
+            replace(unit, category="evolution") if unit.evolved else unit
+            for unit in units if unit.category != "spell_projectile" and not self._is_spell(unit.name)
+        )
 
-    def _moved(self, image, unit: UnitState, dx: float, dy: float) -> UnitState:
+    def _moved(self, unit: UnitState, dx: float, dy: float) -> UnitState:
         """偵測器漏看、但等級牌還在的單位：在畫面上移了 dx、dy 像素。"""
         if self.calibration is None or unit.bbox is None:
             return unit
         px, py = self.calibration.arena_to_screen(unit.x, unit.y)
         x, y = self.calibration.screen_to_arena(px + dx, py + dy)
         left, top, width, height = unit.bbox
-        bbox = (left + dx / 720, top + dy / 1280, width, height)
-        hp = ratio_above_bbox(image, bbox)
-        return replace(unit, x=x, y=y, bbox=bbox, hp_ratio=unit.hp_ratio if hp is None else hp)
+        return replace(unit, x=x, y=y, bbox=(left + dx / 720, top + dy / 1280, width, height))
 
     def _landing(self, name: str | None, x: float, y: float) -> tuple[UnitState, ...]:
         """這張牌落地時場上多出來的單位。法術、成群的牌和出來的單位另有名字的牌，交給偵測器。"""
@@ -446,8 +483,8 @@ class Engine:
             return ()
         building = stats.kind == "building"
         if building:
-            # 建築占 3x3 格，放在最邊邊時遊戲會往場內移。
-            x, y = min(max(x, 1.5), 16.5), max(y, 1.5)
+            # 建築占 3x3 格，放在最邊邊時遊戲會往場內移；最底下那一排只有國王塔後面能用。
+            x, y = min(max(x, 1.5), 16.5), max(y, 2.5)
         return tuple(
             UnitState(
                 name=name, category="building" if building else "unit", side="ally",
@@ -468,6 +505,19 @@ class Engine:
                 if unit.name == VALKYRIE:
                     px, py = self.calibration.arena_to_screen(unit.x, unit.y)
                     spots.append((px, py - BODY_H))
+        return spots
+
+    def _own_brawlers(self, elapsed_s: float) -> list[tuple[float, float]]:
+        """我方硬漢哥布林應該在畫面哪裡（身體中央的像素）：牠剛才的位置，和自己放過的牢籠。"""
+        spots = [
+            ((unit.bbox[0] + unit.bbox[2] / 2) * 720, (unit.bbox[1] + unit.bbox[3] / 2) * 1280)
+            for unit in self.unit_tracker.units
+            if unit.name == BRAWLER and unit.side == "ally" and unit.bbox is not None
+        ]
+        if self.calibration is not None:
+            for cage in self.just_played.built(elapsed_s, CAGE, CAGE_LASTS_S):
+                px, py = self.calibration.arena_to_screen(cage.x, cage.y)
+                spots.append((px, py - CAGE_MIDDLE))
         return spots
 
     def _counts(self, name: str) -> bool:
@@ -642,19 +692,30 @@ class Engine:
         else:
             x = det.foot_x_norm * 18.0
             y = (1.0 - det.foot_y_norm) * 32.0
+        name = resolve_card_name(det.name)
+        category, air = det.category, det.air
+        stats = None if self.catalog is None else self.catalog.get(name)
+        if stats is not None and stats.kind in ("troop", "building") and category not in ("tower_troop", "spell_projectile"):
+            # 偵測器只知道少數幾種是建築或會飛，其餘一律當成地面部隊；模型是照卡片資料學的。
+            category, air = "building" if stats.kind == "building" else "unit", stats.air
+        if stats is not None and stats.kind == "building":
+            y += BUILDING_FRONT
+        elif air and category == "unit":
+            y -= FLYING_LIFT.get(name, 1.0)
         hp = None
         image = getattr(frame, "image", None)
-        if image is not None:
+        if image is not None and not _phone_size(image):
+            # 手機大小的畫面由等級牌旁邊的血條決定，框頂上方那一條多半不是血條。
             hp = ratio_above_bbox(image, det.bbox)
         return UnitState(
-            name=resolve_card_name(det.name),
-            category=det.category,
+            name=name,
+            category=category,
             side=det.side or "unknown",
             x=x,
             y=y,
             hp_ratio=hp,
             evolved=det.evolved,
-            air=det.air,
+            air=air,
             bbox=tuple(float(v) for v in det.bbox),
         )
 
@@ -722,6 +783,11 @@ class Engine:
             troop = "king" if "king" in name else "princess"
             towers[name] = TowerState(hp=None if hp is None else float(hp), hp_ratio=ratio, troop=troop)
         return towers
+
+
+def _phone_size(image) -> bool:
+    """等級牌、時鐘和血條的樣子只在 720x1280 的畫面上比對過。"""
+    return getattr(image, "shape", ())[:2] == (1280, 720)
 
 
 def only_deck_cards(hand: tuple[CardSlot, ...], deck: tuple[str, ...]) -> tuple[CardSlot, ...]:

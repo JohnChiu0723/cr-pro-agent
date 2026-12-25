@@ -982,7 +982,8 @@ def _run(args, mumu) -> int:
         catalog,
         arena,
         hud=hud,
-        humanizer=Humanizer(),
+        # 379 次實戰出牌，兩種手勢遊戲都收、落點一樣準；拖曳平均 82 ms，點兩下 216 ms，少掉的時間就是反應更快。
+        humanizer=Humanizer(drag_probability=1.0),
         driver=driver,
         execute=live,
         pace=live,

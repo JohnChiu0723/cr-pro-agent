@@ -193,7 +193,7 @@ def test_the_engine_shows_the_card_it_just_played():
     assert [(unit.name, unit.side, unit.x, unit.y) for unit in shown] == [("giant", "ally", 3.5, 12.0)]
     assert [round(unit.y, 2) for unit in engine._landing("minions", 3.5, 12.0)] == [12.58, 11.71, 11.71]
     assert engine._landing("fireball", 3.5, 12.0) == engine._landing("three_musketeers", 3.5, 12.0) == ()
-    assert [(unit.x, unit.y) for unit in engine._landing("goblin_cage", 17.5, 1.5)] == [(16.5, 1.5)]
+    assert [(unit.x, unit.y) for unit in engine._landing("goblin_cage", 17.5, 1.5)] == [(16.5, 2.5)]
 
 
 def test_the_engine_knows_where_to_look_for_our_valkyrie():

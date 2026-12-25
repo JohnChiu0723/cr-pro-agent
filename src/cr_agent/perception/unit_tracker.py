@@ -22,6 +22,9 @@ BADGE_ONLY_FRAMES = 40
 SURE_HITS = 3
 DISPUTE_FRAMES = 3
 SAME_BADGE_PX = 16.0
+# 血量只會減少。忽然變多，多半是血條被擋住一下；連續幾幀都這樣，才是同一處換了一隻新的。
+HEALTH_STEP = 0.05
+HEALED_FRAMES = 3
 # 偵測器沒有硬漢哥布林這一類，正面多半認成火箭。飛行中的火箭頭上不會有牌。
 BRAWLER, BRAWLER_READ_AS = "goblin_brawler", "rocket"
 # 頭上不會有等級牌的東西。
@@ -70,6 +73,10 @@ class _Track:
     # 最後一次看清楚之後，總共幾幀找不到牌。
     lost: int = 0
     disputed: int = 0
+    # 連續幾幀讀到的血量比之前多。
+    healed: int = 0
+    # 幾幀被看成覺醒的。
+    evolved: int = 0
     alive: bool | None = None
 
 
@@ -209,6 +216,12 @@ class UnitTracker:
     def _note_badge(track: _Track, badge) -> None:
         track.badge = (float(badge.x), float(badge.y))
         track.badged += 1
+        if badge.health is None:
+            return
+        known = track.unit.hp_ratio
+        track.healed = track.healed + 1 if known is not None and badge.health > known + HEALTH_STEP else 0
+        if track.healed in (0, HEALED_FRAMES):
+            track.unit, track.healed = replace(track.unit, hp_ratio=badge.health), 0
 
     def _settle_names(self, owner: dict[int, _Track]) -> None:
         """同一塊敵方的牌忽然換成這場沒出現過的名字，多半只閃一下：先沿用舊名字，連續幾幀都這樣才改。
@@ -293,11 +306,18 @@ class UnitTracker:
             if track_index in matched:
                 unit, box = incoming[matched[track_index]]
                 kept = unit if unit.side == track.unit.side else replace(unit, side=track.unit.side)
+                if kept.hp_ratio is None:
+                    kept = replace(kept, hp_ratio=track.unit.hp_ratio)
+                # 普通的單位偶爾有一兩幀被看成覺醒的：過半的畫面都這樣才算。
+                evolved = track.evolved + int(unit.evolved)
+                if kept.evolved != (2 * evolved > track.hits + 1):
+                    kept = replace(kept, evolved=not kept.evolved)
                 output.append(_Track(self._carry_id(kept, track.unit.track_id), box, 0, 1.0, _known_side(unit),
-                                     track.hits + 1, badge=track.badge, badged=track.badged))
+                                     track.hits + 1, badge=track.badge, badged=track.badged, healed=track.healed,
+                                     evolved=evolved))
                 continue
-            # 有牌可看的單位，死活由 follow() 看牌決定，血少也先留著。
-            if not _holdable(track.unit, self.hp_keep if track.badge is None else -1.0):
+            # 看過牌的單位，死活由 follow() 看牌決定；血少也先留著，再出現時才不會被當成滿血的新單位。
+            if not _holdable(track.unit, -1.0 if track.badged else self.hp_keep):
                 continue
             missing = track.missing + 1
             if missing > (
@@ -307,7 +327,8 @@ class UnitTracker:
                 continue
             confidence = max(0.0, 1.0 - missing / float(self.max_hold_frames))
             output.append(_Track(track.unit, track.box, missing, confidence, hits=track.hits, badge=track.badge,
-                                 badged=track.badged, followed=track.followed, lost=track.lost, disputed=track.disputed))
+                                 badged=track.badged, followed=track.followed, lost=track.lost, disputed=track.disputed,
+                                 healed=track.healed, evolved=track.evolved))
         self._tracks = output
         for unit_index, (unit, box) in enumerate(incoming):
             if unit_index not in used_units:
@@ -327,7 +348,7 @@ class UnitTracker:
                 unit = replace(unit, side=side)
             if track_id is not None:
                 unit = replace(unit, track_id=int(track_id))
-        self._tracks.append(_Track(self._carry_id(unit, unit.track_id), box, 0, 1.0, seen))
+        self._tracks.append(_Track(self._carry_id(unit, unit.track_id), box, 0, 1.0, seen, evolved=int(unit.evolved)))
 
     def _carry_id(self, unit: UnitState, previous: int | None) -> UnitState:
         track_id = previous if previous is not None else unit.track_id
@@ -339,6 +360,14 @@ class UnitTracker:
         if unit.track_id == track_id:
             return unit
         return replace(unit, track_id=track_id)
+
+    def forget(self, name: str, x: float, y: float) -> None:
+        """我方在 (x, y) 附近的這種單位確定已經不在了，連記著的軌一起丟掉，免得又接上別人的牌。"""
+        self._tracks = [
+            track for track in self._tracks
+            if track.unit.name != name or track.unit.side != "ally"
+            or (track.unit.x - x) ** 2 + (track.unit.y - y) ** 2 > (2 * self.match_radius) ** 2
+        ]
 
     def force_sides(self, sides: dict[int, str]) -> None:
         """敵我翻轉後，把黏住的 side 同步到下一幀。"""
@@ -370,6 +399,9 @@ def trust_badges(units, faint, badges, owners=()) -> tuple[list[UnitState], list
         if index in done or number in used:
             continue
         unit, badge = both[index], badges[number]
+        # 偵測模型沒有硬漢哥布林這一類，走到這裡已經有名字的，是照顏色在自己的牢籠旁邊找到的。
+        if badge.side != unit.side and unit.name == BRAWLER:
+            continue
         if badge.side != unit.side and any(
             side == badge.side and name != unit.name and max(abs(x - badge.x), abs(y - badge.y)) <= SAME_BADGE_PX
             for side, name, x, y in owners

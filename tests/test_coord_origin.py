@@ -26,6 +26,7 @@ def _arena():
 def _engine_with_calibration(arena):
     engine = object.__new__(Engine)
     engine.calibration = arena
+    engine.catalog = None
     return engine
 
 

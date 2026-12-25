@@ -7,7 +7,9 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
+
+from cr_agent.perception.unit_health import unit_health
 
 # 等級牌的顏色窗（HSV，OpenCV 0..180）。與 detector.py 的血條色一致範圍。
 _RED = ((0, 12), (172, 180))
@@ -40,11 +42,12 @@ _OWN_KING = (345, 815, 415, 870)
 
 @dataclass(frozen=True)
 class Badge:
-    """一塊等級牌。x、y 是牌子中心，用 720x1280 畫面的像素。"""
+    """一塊等級牌。x、y 是牌子中心，用 720x1280 畫面的像素；health 是旁邊血條的比例，看不清楚是 None。"""
 
     side: str
     x: float
     y: float
+    health: float | None = None
 
 
 def find_badges(image_rgb) -> list[Badge]:
@@ -53,7 +56,8 @@ def find_badges(image_rgb) -> list[Badge]:
     import numpy as np
 
     left, top, right, bottom = FIELD
-    field = np.ascontiguousarray(np.asarray(image_rgb)[top:bottom, left:right, :3])
+    image = np.asarray(image_rgb)
+    field = np.ascontiguousarray(image[top:bottom, left:right, :3])
     red, green, blue = cv2.split(field)
     white = cv2.inRange(field, (205, 205, 205), (255, 255, 255))
     lettered = cv2.inRange(_share(white), 26, 122)
@@ -83,7 +87,7 @@ def find_badges(image_rgb) -> list[Badge]:
                 continue
             if _is_framed_digit(white, edge, x, y):
                 found.append(Badge(side, float(x + left), float(y + top)))
-    return found
+    return [replace(badge, health=unit_health(image, badge, found)) for badge in found]
 
 
 def _share(mask):

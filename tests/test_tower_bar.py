@@ -42,6 +42,13 @@ def _bar(image, name, filled, *, dx=0, dy=0, flash=False):
     ally = name.startswith("ally")
     fill = (245, 204, 230) if flash else (45, 101, 230) if ally else (231, 48, 88)
     slot = (95, 72, 58) if name.endswith("king") else (58, 62, 113) if ally else (100, 47, 55)
+    if name.endswith("king"):
+        # A gold frame of 21 rows. The reader looks at the half away from the health number.
+        top = y0 + dy - (4 if ally else 10)
+        image[top:top + 21, x0 + dx - 4:x1 + dx + 4] = (240, 200, 75)
+        image[top + 3:top + 18, x0 + dx:x1 + dx] = slot
+        image[top + 3:top + 18, x0 + dx:x0 + dx + filled] = fill
+        return
     band = image[y0 + dy:y1 + dy, x0 + dx:x1 + dx]
     band[:] = slot
     band[:, :filled] = fill
@@ -185,6 +192,41 @@ def test_king_retains_last_value_indefinitely(tracker, name):
     frames = list(_track(tracker, [(0, None), (1, 50), (3, None), (100, None)], name))
     saved = frames[1][1]
     assert [value for value, _ in frames] == [None, saved, saved, saved]
+
+
+def test_wall_behind_a_waking_king_is_not_an_empty_bar(reader):
+    # Match r3d 1: a brown wall gave our king 2% health until his bar appeared.
+    image = _blank()
+    image[950:990] = (104, 70, 57)
+    assert reader(image, "ally_king") is None
+    _bar(image, "ally_king", 0)
+    assert reader(image, "ally_king") == 0.02
+
+
+@pytest.mark.parametrize("dy", [-27, -13, 0, 4])
+def test_enemy_king_bar_is_found_wherever_his_tower_puts_it(reader, dy):
+    image = _blank()
+    _bar(image, "enemy_king", 40, dy=dy)
+    # The health number hides a part of the upper gold line.
+    image[max(0, 25 + dy):42 + dy, 343:393] = (250, 205, 235)
+    assert reader(image, "enemy_king") == pytest.approx(43 / 109)
+
+
+def test_enemy_king_bar_is_read_while_a_card_is_held():
+    """實機裁片：對手國王塔 1986、2295（拿著牌時整片變紅）、884、72 滴血，造型各不相同。"""
+    from pathlib import Path
+
+    import cv2
+
+    from cr_agent.perception.tower_bar import tower_bar_ratio
+
+    strip = cv2.imread(str(Path(__file__).parent / "fixtures" / "enemy_king_bars.png"))[..., ::-1]
+    seen = []
+    for crop in np.split(strip, 4):
+        image = np.zeros((1280, 720, 3), dtype=np.uint8)
+        image[:90, 315:435] = crop
+        seen.append(tower_bar_ratio(image, "enemy_king"))
+    assert seen == [pytest.approx(1986 / 3312, abs=0.02), pytest.approx(2295 / 3312, abs=0.02), pytest.approx(884 / 3528, abs=0.02), 0.02]
 
 
 def test_time_reversal_and_explicit_reset_clear_state(tracker):

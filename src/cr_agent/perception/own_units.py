@@ -46,6 +46,8 @@ SPAWNS: dict[str, tuple[str, ...]] = {
     "witch": ("skeletons",),
 }
 SAME_UNIT_TILES = 1.75
+# 同一棟建築的兩個框，中心差不到這麼多像素。
+SAME_BUILDING_PX = 45
 # 我方的硬漢哥布林背對鏡頭，偵測器認成火箭或哥布林。
 OWN_BRAWLER_READ_AS = (BRAWLER_READ_AS, "goblins")
 
@@ -56,6 +58,21 @@ def allowed_names(deck: Iterable[str]) -> frozenset[str] | None:
     if len(deck) != 8:
         return None
     return frozenset(deck.union(*(SPAWNS.get(name, ()) for name in deck)))
+
+
+def with_own_buildings(detections: list, standing: list) -> list:
+    """補上偵測器沒認到、但等級牌還在的自己的建築。"""
+
+    def seen(building) -> bool:
+        left, top, width, height = building.bbox
+        return any(
+            d.name == building.name and d.side == "ally"
+            and abs(d.bbox[0] + d.bbox[2] / 2 - left - width / 2) * 720 <= SAME_BUILDING_PX
+            and abs(d.bbox[1] + d.bbox[3] / 2 - top - height / 2) * 1280 <= SAME_BUILDING_PX
+            for d in detections
+        )
+
+    return detections + [building for building in standing if not seen(building)]
 
 
 def keep_possible(units: list[UnitState], deck: Iterable[str], tracked: Iterable[UnitState] = ()) -> list[UnitState]:
