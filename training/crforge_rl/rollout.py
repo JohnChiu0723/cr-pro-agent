@@ -37,6 +37,7 @@ from .decks import (
 from .duel import DECISION_TICKS, INSTALL, ROOT, TABLES, DeckRowCache, _engine_module
 from .inference_server import ask
 from .live_conditions import GAPS, LIVE_GAPS, Conditions, LevelSampler, busy, give
+from .live_view import LiveView
 from .ppo_core import MAX_TOKENS, TOKEN_DIM, atomic_save, first_distribution, first_step, shaped_reward
 from .sim_policy import BatchedFirstLight, MaskStats, WAIT, encode_play, project_play
 from .styles import SELF, draw
@@ -428,7 +429,7 @@ def _new_game(match, kind, snapshot, seed, rng, settings, deck_counts, extras):
 
 
 def collect(matches, names, pools, settings, models, paths, rng, actor, iteration, pipe, record_policy,
-            deck_counts=None, extras=None, served=False):
+            deck_counts=None, extras=None, served=False, view=None):
     """Collect each match's quota of learner decisions.
 
     With reaction delays a chosen card is played 1 to 3 ticks later and the seat neither
@@ -620,6 +621,8 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
             info = vector.info(0)
             broken = bool(info["fault"] or info["truncated"])
             m.done = broken or bool(vector.dones[0])
+            if view and i == 0:
+                view.send(m, iteration)
             terminal = None
             if broken:
                 # One refused battle must not end an overnight run. It has no result:
@@ -706,6 +709,7 @@ def actor_main(pipe, actor, settings, scratch):
                 ))
                 matches.append(Match(v, engine.ScriptedBot().bind(v), wrapper, DeckRowCache(v)))
             names = NameMap(v.metadata)
+            view = LiveView(v) if actor == 0 else None  # The launcher can watch one battle.
             pools = [USER_DECK, *TRAIN_DECKS]
             deck_counts = Counter()
             extras = None
@@ -735,7 +739,7 @@ def actor_main(pipe, actor, settings, scratch):
                         model.refresh_rollout_static_memory()
                 load_seconds = perf_counter() - started
                 result, snapshot = collect(matches, names, pools, settings, models, (snapshot, snapshots),
-                                           rng, actor, iteration, pipe, record_policy, deck_counts, extras, served)
+                                           rng, actor, iteration, pipe, record_policy, deck_counts, extras, served, view)
                 if result is None:
                     return
                 artifact = Path(scratch) / f"actor-{actor}.pt"
