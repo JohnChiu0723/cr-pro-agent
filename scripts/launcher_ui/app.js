@@ -82,7 +82,7 @@ const replay = new ArenaReplay({api, label, picture, notify, countText,
   job: () => state?.jobs?.spectate,
   refresh: () => refreshState(),
   redraw: () => live.redraw()});
-const live = new LiveGame({api, stage: () => state ? state.training.live?.stage : "wait"}, replay);
+const live = new LiveGame({api, stage: () => state ? state.training.live?.stage : "wait", round: () => state?.training?.live?.iteration}, replay);
 const training = new TrainingView({api, notify, ready: () => cardMap.size, picture, label});
 
 function navigate() {

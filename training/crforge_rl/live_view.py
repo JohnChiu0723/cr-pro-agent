@@ -17,12 +17,13 @@ from .styles import SELF
 REQUEST = ROOT / "runs/ui/live-view.json"
 FRESH = 12.0  # seconds after the last request until sending stops
 CHECK = 1.0  # seconds between two looks at the request
+FAULTS = 1000  # pictures lost before the view gives up
 
 
 class LiveView:
     def __init__(self, vector, request=REQUEST):
         self.request, self.names, self.schema = request, NameMap(vector.metadata), vector.schema
-        self.address, self.checked, self.game, self.failed = None, -CHECK, None, False
+        self.address, self.checked, self.game, self.faults = None, -CHECK, None, 0
         self.socket = None
 
     def wanted(self):
@@ -40,8 +41,8 @@ class LiveView:
         return self.address is not None
 
     def send(self, match, iteration):
-        """Send the battle as it stands. A fault here ends the view, never the training."""
-        if self.failed:
+        """Send the battle as it stands. A fault here costs one picture, never the training."""
+        if self.faults >= FAULTS:
             return
         try:
             if self.wanted():
@@ -53,8 +54,9 @@ class LiveView:
         except OSError:
             pass  # the launcher has just closed, or its buffer is full: skip this tick
         except Exception as exc:
-            self.failed = True
-            print(f"[live view] off: {exc!r}", flush=True)
+            self.faults += 1
+            if self.faults in (1, FAULTS):
+                print(f"[live view] {'off' if self.faults == FAULTS else 'one picture lost'}: {exc!r}", flush=True)
 
     def frame(self, match, iteration):
         """The battle seen from the learner's side of the river: the learner is side 0."""
@@ -94,5 +96,5 @@ class LiveView:
                     for side in (0, 1) for lane in ("left", "right", "king")],
             crowns=[int(info[f"crowns_{seat}"]) for seat in order], events=events, result=result,
             units=[dict(id=u.track_id, name=u.name, side=int(u.side == "enemy"), x=round(float(u.x), 2),
-                        y=round(float(u.y), 2), hp=round(float(u.hp_ratio), 3), air=bool(u.air),
+                        y=round(float(u.y), 2), hp=None if u.hp_ratio is None else round(float(u.hp_ratio), 3), air=bool(u.air),
                         building=u.category == "building") for u in states[0].units])

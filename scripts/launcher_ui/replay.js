@@ -362,7 +362,7 @@ class LiveGame {
     const frame = this.frames.at(-1), rate = this.rate;
     const doing = {wait:"讀取中", start:"正在載入模型，對局還沒開始。", choose:"正在挑選起點，現在沒有訓練對局。", compare:"正在考試比較新舊版本，現在沒有訓練對局。",
       learn:frame ? "這一輪收集完了，AI 正在學習。這場停在這裡，下一輪接著打。" : "AI 正在學習，下一輪開始收集就會有畫面。",
-      collect:frame ? "這場這一輪的份量打完了，正在等其他對局。" : "正在等訓練送出畫面。"}[stage]
+      collect:frame ? (frame.iteration === this.view.round() ? "這場這一輪的份量打完了，正在等其他對局。" : "新的一輪正要開始，這場會接著打。") : "正在等訓練送出畫面。"}[stage]
       || "目前沒有在訓練。開始訓練後，這裡會直接播放正在打的對局。";
     const text = flowing ? ["同步播放訓練中的對局", Number.isFinite(rate) ? `約 ${rate.toFixed(rate < 1 ? 2 : 1)} 倍速` : "", this.last].filter(Boolean).join("，") + "。" : doing;
     const versus = frame ? `第 ${frame.iteration} 輪　AI（藍）對${OPPONENTS[frame.rival] || "對手"}（紅）　${this.clock(frame.seconds)}` : "";

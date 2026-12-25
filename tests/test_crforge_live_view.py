@@ -66,7 +66,7 @@ def test_whole_battles_are_shown_from_the_learners_side(tmp_path, listener, seat
         os.utime(request, (1, 1))  # the launcher was closed
         view.checked = -10
         view.send(match, 7)
-        assert FRESH < 60 and not received(listener) and not view.failed
+        assert FRESH < 60 and not received(listener) and not view.faults
     assert list(dict.fromkeys(f["game"] for f in frames)) == ["1-1", "2-2"]
     events = [e for f in frames for e in f["events"]]
     assert {e["side"] for e in events} == {0, 1}
@@ -79,9 +79,11 @@ def test_whole_battles_are_shown_from_the_learners_side(tmp_path, listener, seat
         assert rows and sum(rows) >= .9 * len(rows)
 
 
-def test_a_fault_ends_the_view_only():
-    view = LiveView.__new__(LiveView)
-    view.failed, view.wanted = False, lambda: True
-    view.frame = lambda *_: 1 / 0
-    view.send(None, 1)
-    assert view.failed
+def test_a_fault_costs_one_picture_and_never_reaches_the_training(monkeypatch):
+    monkeypatch.setattr("training.crforge_rl.live_view.FAULTS", 3)
+    view, tried = LiveView.__new__(LiveView), []
+    view.faults, view.wanted = 0, lambda: True
+    view.frame = lambda *_: tried.append(1) or 1 / 0
+    for _ in range(9):
+        view.send(None, 1)
+    assert len(tried) == 3
