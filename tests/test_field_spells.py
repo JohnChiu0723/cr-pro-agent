@@ -36,7 +36,7 @@ def test_area_spells_belong_to_whoever_just_played_them():
 
 
 def test_the_engine_shows_spells_only_when_asked():
-    from tests.test_just_played import PlaysGiant, RecordingDriver, engine_with
+    from test_just_played import PlaysGiant, RecordingDriver, engine_with
 
     engine = engine_with(PlaysGiant(), RecordingDriver())
     fly = lambda t, y: engine._spells_on_field(t, [seen("fireball", 9, y)])  # noqa: E731
