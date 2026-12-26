@@ -429,7 +429,7 @@ def test_spells_and_unnamed_units_stay_out_unless_asked_for(busy_board):
     assert {u.name for u in plain.units} == {"knight", "archers", "cannon"}
     full = convert_observation(observation, FixtureSchema(), names, SeatState(), full_view=True)
     assert full.units[:2] == plain.units[:2]
-    assert replace(full, units=plain.units) == plain
+    assert replace(full, units=plain.units, full_view=False) == plain
 
 
 def test_full_view_shows_a_rolling_log_with_its_direction(busy_board):
@@ -473,3 +473,33 @@ def test_both_encoders_describe_spells_alike(busy_board):
     assert torch.equal(fast._planes(game), FirstLightAdapter._planes(fast, game))
     kinds = dict(zip((u.name for u in game.units), plain.child_type[0].tolist()))
     assert (kinds["the_log"], kinds["poison"], kinds["knight"]) == (3, 4, 0)
+
+
+def test_full_view_tells_the_king_state_and_the_opponents_order(busy_board):
+    from cr_agent.policy.firstlight_adapter import FirstLightAdapter
+    from cr_agent.policy.firstlight_v4.config import CARD_RUNTIME_FEATURE_NAMES, TOWER_FEATURE_NAMES
+    from cr_agent.state.schemas import CycleState, TowerState
+
+    observation, names = busy_board
+    weights = Path(__file__).resolve().parents[1] / "models" / "firstlight"
+    if not all((weights / name).is_file() for name in ("everlight.pt", "catalog_bundle.pt")):
+        pytest.skip("local Everlight model or catalog bundle is missing")
+    from cr_agent.state.tables import load_catalog
+    catalog = load_catalog(str(weights.parents[1] / "configs" / "cards.yaml"))
+    policy = BatchedFirstLight.load(weights / "everlight.pt", catalog, bundle_path=weights / "catalog_bundle.pt")
+    adapter = policy._new_seat().adapter
+    played = ("knight", "archers", "giant", "minions", "knight", "fireball")
+    cycle = CycleState(tuple(dict.fromkeys(played)), played, None, (), 3, {}, (), ())
+    towers = {f"{side}_{lane}": TowerState(None, 1., "king" if lane == "king" else "princess")
+              for side in ("ally", "enemy") for lane in ("left", "right", "king")}
+    towers["enemy_left"] = TowerState(0., 0., "princess")
+    game = replace(convert_observation(observation, FixtureSchema(), names, SeatState(), full_view=True),
+                   opponent_cycle=cycle, towers=towers)
+    distance, awake = CARD_RUNTIME_FEATURE_NAMES.index("public_cycle_distance_over_4"), TOWER_FEATURE_NAMES.index("king_activated")
+    for full in (True, False):
+        batch = adapter.encode(replace(game, full_view=full))[0]
+        cards = dict(zip(batch.opponent_cards.card_vocab_id[0].tolist(),
+                         batch.opponent_cards.runtime_features[0, :, distance].tolist()))
+        found = [cards[adapter.vocab_of(name)] for name in ("fireball", "knight", "minions", "giant", "archers")]
+        assert found == ([1, .75, .5, .25, 0] if full else [0] * 5)
+        assert batch.towers.features[0, :, awake].tolist() == [0, 0, 0, float(full), 0, 0]

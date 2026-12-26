@@ -97,6 +97,7 @@ class GameState:
     screen: str = "battle"
     own_deck: tuple[str, ...] = ()
     abilities: tuple[AbilityState, ...] = ()
+    full_view: bool = False  # 也告訴模型國王塔是否啟動、對手每張牌離回手還差幾張；只給學過的版本
 
     def __post_init__(self) -> None:
         if len(self.hand) != 4:

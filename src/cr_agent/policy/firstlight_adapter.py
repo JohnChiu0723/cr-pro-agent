@@ -622,6 +622,14 @@ class FirstLightAdapter:
         features = [[0.0] * width for _ in range(9)]
         for row_index in range(len(visible)):
             self._write_runtime(features[row_index], in_hand=False, is_next=False, evo=False, revealed=True)
+        if state.full_view:
+            # How many other cards the opponent must play before this one can be back in hand.
+            distance = CARD_RUNTIME_FEATURE_NAMES.index("public_cycle_distance_over_4")
+            for later, name in enumerate(reversed(cycle.play_log[-4:])):
+                vocab = self.vocab_of(str(name))
+                if vocab in visible:
+                    row = features[visible.index(vocab)]
+                    row[distance] = max(row[distance], (4 - later) / 4)
         if unknown_count and "unknown_opponent_card_fraction" in CARD_RUNTIME_FEATURE_NAMES:
             index = CARD_RUNTIME_FEATURE_NAMES.index("unknown_opponent_card_fraction")
             if index < width:
@@ -656,6 +664,10 @@ class FirstLightAdapter:
                 feature[current_index] = current / 5000.0
             if maximum is not None and maximum_index < width:
                 feature[maximum_index] = maximum / 5000.0
+            if kind == "king" and state.full_view:
+                # A king wakes when it is hit or loses a princess tower; both can be seen in play.
+                lost = any(self._tower_ratios.get(other, 1.0) <= 0 for _, side, other, _ in _TOWERS if side == owner)
+                feature[TOWER_FEATURE_NAMES.index("king_activated")] = float(ratio < 1 or lost)
             fx, fy = cr_tile_to_firstlight(*default)
             half = 2.0 if kind == "king" else 1.5
             types.append(_TOWER_TYPE[kind])

@@ -469,4 +469,5 @@ def convert_observation(observation, schema, names: NameMap, state: SeatState, t
         screen="battle" if obs.get("result", 0) == 0 else "non_battle",
         own_deck=tuple(name for vocab_id in deck_ids if (name := names.resolve(vocab_id)) is not None),
         abilities=_abilities(obs, names, open_buttons),
+        full_view=full_view,
     )
