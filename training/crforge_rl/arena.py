@@ -301,7 +301,7 @@ def _play(args, name, games, results, stop, stack):
             levels = order(*sampler.sample_account(random.Random(f"levels-{game.seed}"), focus.levels, cache(other),
                                                    tower=focus.tower, king=focus.king,
                                                    gaps=focus.gaps or (LIVE_GAPS if game.live else GAPS)))
-        view = {"vision_noise": any(game.noise), "opponent_noise": game.noise[1], "live_noise": getattr(args, "noise_kind", True), "see_levels": True}
+        view = {"vision_noise": any(game.noise), "opponent_noise": game.noise[1], "live_noise": getattr(args, "noise_kind", args.live_noise or True), "see_levels": True}
         match.reset("arena", None, game.seat, game.seed, game.deck, other, view,
                     levels=levels, reactions=args.conditions.reactions(game.seed), focus=focus)
         for side, path in enumerate(order(game.a, game.b)):
@@ -606,8 +606,9 @@ def main(argv=None):
     p.add_argument("--envs", type=int, default=48, help="battles per worker")
     p.add_argument("--minutes", type=float, help="stop playing after this long and judge what finished")
     p.add_argument("--device")
-    p.add_argument("--live-noise", action="store_true",
-                   help="our versions see the board with the recognition errors measured in live matches")
+    p.add_argument("--live-noise", nargs="?", const=True, default=False, choices=("measured",),
+                   help="our versions see the board with the recognition errors seen in live matches; 'measured' takes "
+                        "the rates counted on 2026-12-26")
     p.add_argument("--see-levels", type=Path, nargs="+", default=[], metavar="CHECKPOINT",
                    help="which of the checkpoints learned to see tower levels, besides those next to a view.json")
     p.add_argument("--full-view", type=Path, nargs="+", default=[], metavar="CHECKPOINT",

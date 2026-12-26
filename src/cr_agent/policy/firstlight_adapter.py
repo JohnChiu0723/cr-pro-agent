@@ -173,6 +173,9 @@ def _own_zone(x: int, y: int, destroyed_enemy_lanes: frozenset[str]) -> bool:
     return _base_own_territory(y) or _own_pocket(x, y, destroyed_enemy_lanes)
 
 
+_SMALL_BUILDINGS = frozenset({"tesla"})
+
+
 def _physical_mask_for(
     *,
     card_name: str | None,
@@ -191,6 +194,14 @@ def _physical_mask_for(
     full_spell = card_kind == "spell" and not half_spell and not full_deploy and not own_territory_spell
     spell_deploy = full_deploy and card_kind == "spell"
     building = card_kind == "building" and not full_deploy
+    # 建築占 3×3 格（特斯拉 2×2），整塊都要能放，否則遊戲會把它推到旁邊。
+    # 12/27 實機 428 次加農砲：符合的 258 次有 10 次被移動，不符合的 170 次有 161 次。
+    wide = building and resolved not in _SMALL_BUILDINGS
+
+    def open_ground(x: int, y: int) -> bool:
+        ground = building_terrain_walkable(x, y) if building else terrain_walkable(x, y)
+        return _own_zone(x, y, destroyed) and ground and (x, y) not in blocked
+
     rows: list[list[bool]] = []
     for y in range(GRID_HEIGHT):
         row: list[bool] = []
@@ -206,9 +217,10 @@ def _physical_mask_for(
             elif full_deploy:
                 # 礦工、哥布林鑽井走全場可走地形，再扣掉塔座。
                 legal = terrain_walkable(x, y) and not on_tower
+            elif wide:
+                legal = all(open_ground(x + dx, y + dy) for dy in (-1, 0, 1) for dx in (-1, 0, 1))
             else:
-                ground = building_terrain_walkable(x, y) if building else terrain_walkable(x, y)
-                legal = _own_zone(x, y, destroyed) and ground and not on_tower
+                legal = open_ground(x, y)
             row.append(bool(legal))
         rows.append(row)
     return rows
