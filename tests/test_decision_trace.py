@@ -274,7 +274,7 @@ class DecisionTraceTests(unittest.TestCase):
         self.assertEqual(row["units"][0], {
             "name": "knight", "category": "evolution", "side": "ally",
             "x": 8.123456789, "y": 10.234567891, "hp_ratio": 0.345678912,
-            "evolved": True, "air": False, "track_id": None, "bbox": None,
+            "evolved": True, "air": False, "track_id": None, "bbox": None, "velocity": None,
         })
         self.assertEqual(row["units"][1]["name"], "minions")
         self.assertIs(row["units"][1]["air"], True)
