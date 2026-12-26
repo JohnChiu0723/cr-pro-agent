@@ -156,8 +156,9 @@ def _parser() -> argparse.ArgumentParser:
     Conditions.add_arguments(parser)
     parser.add_argument("--vision-noise", action=argparse.BooleanOptionalAction,
                         default=DEFAULTS["vision_noise"])
-    parser.add_argument("--live-noise", action="store_true",
-                        help="use the recognition errors measured in live matches (see vision_noise.py)")
+    parser.add_argument("--live-noise", nargs="?", const=True, default=False, choices=("measured",),
+                        help="use the recognition errors seen in live matches; 'measured' takes the rates counted on "
+                             "2026-12-26 (see vision_noise.py)")
     parser.add_argument("--see-levels", action="store_true",
                         help="give each side the towers' health at their levels, relative to its own cards")
     parser.add_argument("--full-view", action="store_true",

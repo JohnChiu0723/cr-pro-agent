@@ -273,7 +273,8 @@ class Match:
         self.own_deck = tuple(own_deck)
         self.other_deck = tuple(other_deck)
         self.rng = np.random.default_rng(seed)
-        config = NoiseConfig.live() if settings.get("live_noise") else NoiseConfig()
+        kind = settings.get("live_noise")
+        config = NoiseConfig.measured() if kind == "measured" else NoiseConfig.live() if kind else NoiseConfig()
         self.noise = [VisionNoise(seed * 2 + i, config) if settings["vision_noise"] and
                       (i == seat or settings["opponent_noise"]) else None for i in range(2)]
         self.buttons = focus is not None and focus.slotted  # Whether the policies may use abilities.
@@ -306,14 +307,15 @@ class Match:
         return trim_padding(adapter.encode(state)[0])
 
 
-def _infer(net, device, rows, *, bf16=False, forced=None):
+def _infer(net, device, rows, *, bf16=False, forced=None, heat=None):
     """Batched inference at one decision tick.
 
     ``rows`` are ``(match, side, encoded_observation)``; ``side`` may be ``0``,
     ``1`` or ``"ref"`` (the reference-policy recurrent state). ``forced`` is an
     optional per-row list: a 3-element action tensor forces that row, ``None``
     samples it. Mixing sampled and forced rows lets the fixed Everlight
-    opponent and the Everlight reference share a single model forward.
+    opponent and the Everlight reference share a single model forward. ``heat`` holds a
+    card and tile temperature per row and needs every row to be sampled.
     """
     if not rows:
         return None
@@ -324,7 +326,7 @@ def _infer(net, device, rows, *, bf16=False, forced=None):
     initial = RecurrentPolicyStateV4(hidden=hidden, cell=cell)
     if forced is None:
         with autocast(device, bf16):
-            step = first_step(net, batches, initial)
+            step = first_step(net, batches, initial, heat=heat)
     else:
         sample = [f is None for f in forced]
         if all(sample):
