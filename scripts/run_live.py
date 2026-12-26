@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import os
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -1296,7 +1297,24 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def keep_full_speed() -> None:
+    """不讓 Windows 把這個背景程序放到省電核心：同樣的畫面，一輪 265 ms 會變成 150 ms。"""
+    if os.name != "nt":
+        return
+    import ctypes
+
+    class Throttling(ctypes.Structure):
+        _fields_ = [("version", ctypes.c_ulong), ("control", ctypes.c_ulong), ("state", ctypes.c_ulong)]
+
+    kernel = ctypes.windll.kernel32
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    wanted = Throttling(1, 1, 0)  # 版本 1；管執行速度這一項；不要省電。
+    # 4 是 ProcessPowerThrottling。舊版 Windows 沒有這一項，失敗就照舊。
+    kernel.SetProcessInformation(ctypes.c_void_p(kernel.GetCurrentProcess()), 4, ctypes.byref(wanted), ctypes.sizeof(wanted))
+
+
 def main() -> int:
+    keep_full_speed()
     return run(build_parser().parse_args())
 
 

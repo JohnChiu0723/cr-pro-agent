@@ -22,6 +22,8 @@ LIVE_FOLDER = Path(__file__).resolve().parents[3] / "assets" / "live_cards"
 SURE_SCORE = 0.65
 # 約半秒的穩定讀數才算看過一張牌；零星誤讀在 16,093 格裡只有個位數。
 VOTES = 8
+# 停著不動的牌，兩次裁片的灰階平均差不到 1；滑動中的差十幾以上。
+STILL_DIFF = 5.0
 # 鎖定後，牌組外的卡要累積更多證據才推翻，避免一段誤讀就重學。
 RELEARN_VOTES = 24
 
@@ -39,6 +41,7 @@ class AutoDeckClassifier(CardClassifier):
         self._votes: Counter[str] = Counter()
         self._outsiders: Counter[str] = Counter()
         self._crops: dict[str, object] = {}
+        self._last: dict[str, object] = {}
 
     def identify(self, image) -> str | None:
         if self._locked is None:
@@ -70,6 +73,11 @@ class AutoDeckClassifier(CardClassifier):
         return resolve_card_name(name)
 
     def _learn(self, name: str, image) -> None:
+        # 發牌時牌還在滑進來。拿那時的裁片當模板，同一張牌停好之後整場都會認不出來。
+        rgb = as_rgb_array(image)
+        before, self._last[name] = self._last.get(name), LiveCardClassifier.template(rgb)
+        if before is not None and not _same_spot(before, self._last[name]):
+            self._votes[name] = 0
         self._votes[name] += 1
         if self._votes[name] == VOTES:
             self._crops[name] = as_rgb_array(image).copy()
@@ -90,3 +98,10 @@ class AutoDeckClassifier(CardClassifier):
         self._votes.clear()
         self._outsiders.clear()
         self._crops.clear()
+        self._last.clear()
+
+
+def _same_spot(before, now) -> bool:
+    import numpy as np
+
+    return float(np.abs(before.astype(np.int16) - now.astype(np.int16)).mean()) <= STILL_DIFF

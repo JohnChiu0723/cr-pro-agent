@@ -34,3 +34,16 @@ def test_the_last_deck_is_assumed_until_another_card_shows_up(monkeypatch, tmp_p
     assert reader.deck == last
     reader.identify(other)
     assert reader.deck == ()
+
+
+def test_a_card_still_sliding_in_is_not_kept_as_the_picture_to_compare_with(monkeypatch, tmp_path):
+    reader = auto_deck.AutoDeckClassifier(CardClassifier(), tmp_path)
+    monkeypatch.setattr(auto_deck, "is_ready", lambda image: True)
+    monkeypatch.setattr(reader, "_read", lambda image: "hog_rider")
+    card = np.random.default_rng(1).integers(0, 255, (12, 11, 3), np.uint8).repeat(10, 0).repeat(10, 1)
+    for step in range(auto_deck.VOTES + 4):
+        reader.identify(np.roll(card, 15 * (step + 1), axis=0))
+    assert reader._crops == {}
+    for _ in range(auto_deck.VOTES + 1):
+        reader.identify(card)
+    assert (reader._crops["hog_rider"] == card).all()

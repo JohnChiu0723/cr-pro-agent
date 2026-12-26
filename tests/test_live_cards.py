@@ -47,7 +47,7 @@ class LiveCardTests(unittest.TestCase):
         self.assertIsNone(self.reader.identify(noise))
 
     def test_deck_with_missing_template_uses_fallback(self):
-        reader = LiveCardClassifier(DECK[:7] + ("hog_rider",), Wrong())
+        reader = LiveCardClassifier(DECK[:7] + ("no_picture_card",), Wrong())
         self.assertEqual(reader.identify(np.full((118, 108, 3), 90, np.uint8)), "rage")
 
     def test_deck_argument(self):
