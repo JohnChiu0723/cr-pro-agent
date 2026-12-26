@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import auto_battle  # noqa: E402
 from cr_agent.loop.game_recovery import PACKAGE, GameControl, RecoveryError  # noqa: E402
 from cr_agent.loop.match_nav import (  # noqa: E402
-    ACCOUNT_PATCH, ASSETS, CHEST_FLOOR, PAGE_PATCHES, TAPS, Navigator, PageReader,
+    ACCOUNT_PATCH, ASSETS, CHEST_FLOOR, LIKE_CHEST, PAGE_PATCHES, TAPS, Navigator, PageReader,
 )
 
 
@@ -28,7 +28,7 @@ def _screen(reader, page):
 def test_reads_each_page_but_not_when_dimmed(page):
     reader = PageReader()
     image = _screen(reader, page)
-    assert reader.page(image) == page
+    assert reader.page(image) == ("chest" if page in LIKE_CHEST else page)
     assert reader.page((image * 0.3).astype(np.uint8)) == "unknown"
 
 

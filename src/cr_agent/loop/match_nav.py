@@ -24,7 +24,14 @@ PAGE_PATCHES = {
     "trophy_road": ((285, 1200, 435, 1262), (20, 1185, 250, 1270), (4, 1080, 60, 1170)),
     # 重開遊戲後跳出來的活動公告。只認右上角的紅色叉叉，也只按它。
     "news": ((626, 160, 664, 198),),
+    # 節慶活動贏了會送的吊飾：先「點擊打開」，再點一下收掉。只認白字和金屬吊環，球的顏色隨稀有度變。
+    "ornament": ((288, 430, 432, 500), (285, 1160, 435, 1200)),
+    "ornament_open": ((300, 318, 422, 380), (308, 788, 402, 815)),
 }
+# 和寶箱一樣點中間就好的頁。
+LIKE_CHEST = ("ornament", "ornament_open")
+# 吊飾會晃、背景光點會動：同頁最高 27，其他存下的 1543 張頁面最低 66。
+MAX_DIFF_SWAY = 40.0
 # 開寶箱：底色隨等級變，地板花紋不變。實機寶箱畫面 0.66 以上，其他畫面最高 0.10。
 CHEST_FLOOR = ((0, 900, 200, 1130), (520, 900, 720, 1130))
 MIN_FLOOR = 0.45
@@ -91,6 +98,8 @@ class PageReader:
 
     def page(self, image_rgb) -> str:
         page, diff = min(self.scores(image_rgb).items(), key=lambda item: item[1])
+        if page in LIKE_CHEST and diff <= MAX_DIFF_SWAY:
+            return "chest"
         if diff <= MAX_DIFF:
             return page
         return "chest" if self.floor_score(image_rgb) >= MIN_FLOOR else "unknown"
