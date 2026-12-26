@@ -16,6 +16,11 @@ from cr_agent.state.schemas import UnitState
 
 # 從第一次看到時鐘到定案的時間：同一張牌認到夠多次就提早定案，扣費才不會晚太多。
 DECIDE_AFTER_S, DECIDE_EARLY_S, EARLY_SIGHTINGS = 1.1, 0.6, 3
+# 還認不出是哪張牌時多等一下：放在國王塔後面的兵，要走兩秒多才會進到偵測範圍。
+# 這時先看到的骷髏多半是女巫帶來的，等本尊走進來再說。
+DECIDE_LATE_S = 3.0
+# 每秒判斷四次，超過 DECIDE_AFTER_S 的第一次判斷還算準時。
+LATE_MARGIN_S = 0.3
 # 時鐘約停 1.5 秒，而且釘在原地不動。同一處隔這麼久沒再看到就是新的一個。
 SAME_CLOCK_S, SAME_CLOCK_PX = 1.6, 8.0
 # 單位框底部中心到時鐘圓心的距離。群體兵會散開。
@@ -133,8 +138,12 @@ class OpponentPlays:
             age = now - clock.first
             sure = age >= DECIDE_EARLY_S and max(clock.votes.values(), default=0) >= EARLY_SIGHTINGS
             if clock.building or sure or age >= DECIDE_AFTER_S:
-                clock.decided = True
                 name, evolved = (clock.building, None) if clock.building else _name(clock, self._released)
+                if age > DECIDE_AFTER_S + LATE_MARGIN_S and name == "skeletons":
+                    name, evolved = None, None
+                if name is None and age < DECIDE_LATE_S:
+                    continue
+                clock.decided = True
                 self._released.add(RELEASES.get(name, ""))
                 self.has_cage = self.has_cage or name == "goblin_cage"
                 # 小皮卡常被認成皮卡。付不起 7 滴，或出過小皮卡的對手，就當小皮卡。

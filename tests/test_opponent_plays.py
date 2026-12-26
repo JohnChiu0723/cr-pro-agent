@@ -209,7 +209,7 @@ def test_units_already_on_the_field_do_not_name_a_card_dropped_among_them():
     def pekka_by_minions(t):
         return clock_at(t, 4.0), [unit("minions", i if i or t < 4.0 else 9, 280 + 20 * i) for i in range(3)]
 
-    assert play(witch_in_army) == play(pekka_by_minions) == [None]
+    assert play(witch_in_army, 8.0) == play(pekka_by_minions, 8.0) == [None]
 
 
 def test_the_same_card_played_beside_its_older_units_is_still_named():
@@ -230,3 +230,30 @@ def test_an_army_is_not_mistaken_for_what_a_witch_raises():
         return clock_at(t, 1.0) + clock_at(t, 5.0, 300.0, 520.0), units if t >= 1.0 else []
 
     assert play(scene, 8.0) == ["witch", "skeleton_army"]
+
+
+def test_a_card_dropped_behind_the_king_is_named_when_it_walks_into_view():
+    def scene(t):
+        return clock_at(t, 1.0), [unit("musketeer", 1, 290, 540)] if t >= 3.0 else []
+
+    assert play(scene) == ["musketeer"]
+
+
+def test_skeletons_that_come_into_view_first_wait_for_their_witch():
+    def with_witch(t):
+        units = [unit("skeletons", i, 270 + 20 * i, 540) for i in range(3)] if t >= 2.6 else []
+        return clock_at(t, 1.0), units + ([unit("witch", 9, 300, 530)] if t >= 3.2 else [])
+
+    def alone(t):
+        return clock_at(t, 1.0), [unit("skeletons", i, 270 + 20 * i, 540) for i in range(3)] if t >= 2.6 else []
+
+    assert play(with_witch) == ["witch"]
+    assert play(alone) == [None]
+
+
+def test_clock_of_a_card_dropped_behind_the_king_is_found():
+    image = np.full((1280, 720, 3), (222, 170, 95), dtype=np.uint8)
+    patch = cv2.cvtColor(cv2.imread(str(FIXTURES / "enemy_clock.png")), cv2.COLOR_BGR2RGB)
+    image[64:184, 300:420] = patch
+    ((_x, y, _building),) = find_enemy_clocks(image)
+    assert abs(y - 124) <= 2
