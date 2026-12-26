@@ -14,6 +14,7 @@ from cr_agent.estimator.clock import elixir_per_second, multiplier
 from cr_agent.exec.humanizer import Gesture, Humanizer, after_waiting
 from cr_agent.perception.badge import badge_side, find_badges
 from cr_agent.perception.detector import ColorBlobUnitDetector, Detection, Detector, select_detector
+from cr_agent.perception.field_spells import FieldSpells
 from cr_agent.perception.hp_reader import (
     DigitTemplateReader,
     digit_band_roi,
@@ -62,6 +63,8 @@ REJECT_CONFIRM_S = 1.2
 REJECT_BAN_S = 8.0
 # 自己放的法術這麼久以內看到同名投射物，算自己的。
 OWN_SPELL_S = 4.0
+# 範圍法術最久的（毒藥、墓園）約十秒。
+OWN_AREA_S = 11.0
 # 建築占 3x3 格，偵測框的下緣是占地的前緣，中心還要再往後這麼多格。
 # 60 幾場實戰裡自己放的牢籠都是 1.16；對手的加農砲、地獄塔、墓碑、炸彈塔換算後也都對齊格子（差 0.3 格以內）。
 BUILDING_FRONT = 1.16
@@ -127,7 +130,11 @@ class Engine:
         pure_model: bool = False,
         unit_tracker: UnitTracker | None = None,
         own_deck: tuple[str, ...] = (),
+        full_view: bool = False,
     ) -> None:
+        # 模型訓練時看得到飛行和範圍法術才打開；沒練過的版本看到會亂掉。
+        self.full_view = bool(full_view)
+        self.field_spells = FieldSpells()
         self.own_deck = tuple(own_deck)
         self.belief = belief
         self.pure_model = bool(pure_model)
@@ -175,6 +182,7 @@ class Engine:
         self.unit_tracker.reset()
         self.claims.clear()
         self.opponent_plays.reset()
+        self.field_spells.reset()
         self._deploy_attempts.clear()
         self._reject_until.clear()
         self.just_played.clear()
@@ -334,6 +342,7 @@ class Engine:
             self.unit_tracker.reset()
             self.claims.clear()
             self.opponent_plays.reset()
+            self.field_spells.reset()
             self._deploy_attempts.clear()
             self._reject_until.clear()
         elif isinstance(self.detector, ColorBlobUnitDetector):
@@ -444,7 +453,7 @@ class Engine:
             hand=hand,
             overtime=overtime,
             next_card=nxt,
-            units=() if screen != "battle" else self._on_field(elapsed_s, tracked, image),
+            units=() if screen != "battle" else self._on_field(elapsed_s, tracked, image) + self._spells_on_field(elapsed_s, seen),
             towers={} if screen != "battle" else towers,
             screen=screen,
             projectiles=() if screen != "battle" else tuple(projectiles),
@@ -472,6 +481,20 @@ class Engine:
         return tuple(
             replace(unit, category="evolution") if unit.evolved else unit
             for unit in units if unit.category != "spell_projectile" and not self._is_spell(unit.name)
+        )
+
+    def _spells_on_field(self, elapsed_s: float, seen: list[UnitState]) -> tuple[UnitState, ...]:
+        if not self.full_view:
+            return ()
+        centred = []
+        for unit in seen:
+            if unit.bbox is not None and self.calibration is not None:
+                left, top, width, height = unit.bbox
+                x, y = self.calibration.screen_to_arena((left + width / 2) * 720, (top + height / 2) * 1280)
+                unit = replace(unit, x=x, y=y)
+            centred.append(unit)
+        return self.field_spells.update(
+            elapsed_s, centred, lambda name: self.claims.played_recently("ally", name, elapsed_s, OWN_AREA_S)
         )
 
     def _moved(self, unit: UnitState, dx: float, dy: float) -> UnitState:
