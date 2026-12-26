@@ -201,6 +201,7 @@ def ppo_round(iteration, won=6, lost=4, **extra):
                        "decisions_per_second": 800.0, "opponent_results": {
                            "everlight": {"win": won, "loss": lost, "draw": 0},
                            "push_left": {"win": 1, "loss": 0, "draw": 0}, "push_right": {"win": 0, "loss": 1, "draw": 0}},
+                       "post_update_reference_kl": .03,
                        "stage_seconds": {"collect": 100.0, "total": 200.0}, **extra}) + "\n"
 
 
@@ -267,14 +268,27 @@ def test_versions_show_the_round_and_the_comparison(root):
 
     (account / "state.json").write_text('{"best_round": 1, "deck": []}')
     (account / "arena-1.json").write_text(report("a", r"C:\x\runs\crforge\lookahead_v1\round-2\policy.pt"))
-    (root / "runs/arena/account-night.json").write_text(report("a", "same comparison"))
-    (root / "runs/arena/account-later.json").write_text(report("b", r"C:\x\runs\crforge\account\round-1\policy.pt"))
+    (root / "runs/arena/account-night.json").write_text(report("a", r"C:\x\runs\crforge\lookahead_v1\round-2\policy.pt"))
+    three = json.loads(report("c", r"C:\x\runs\crforge\account\round-1\policy.pt"))
+    for result, player, wins in zip(three["results"], ("steady.pt", three["results"][1]["player"]), (60, 50)):
+        result.update(player=player, wins=wins)
+    three["results"].append({**three["results"][0], "player": "bold.pt", "wins": 70})
+    (root / "runs/arena/account-later.json").write_text(json.dumps(three))
+    exam = json.loads(report("d", "old.pt"))  # an exam of the version in use is not a step
+    exam["results"][0]["player"] = r"C:\x\runs\crforge\account\round-1\policy.pt"
+    (root / "runs/arena/account-exam.json").write_text(json.dumps(exam))
     monitor = launcher_training.TrainingMonitor(root)
     versions = monitor.status([])["versions"]
     assert versions["best"] == 1
-    assert [(v["version"], v["old"], v["round"]) for v in versions["items"]] == [(1, None, 186), (None, 1, 186)]
+    assert [(v["version"], v["old"], v["round"]) for v in versions["items"]] == [
+        (1, None, 186), (None, 1, None), (None, 1, None)]
+    assert [(v["name"], v["new"]["wins"], v["base"]["wins"]) for v in versions["items"][1:]] == [
+        ("steady", 60, 50), ("bold", 70, 50)]
     assert versions["items"][0]["new"]["rate"] == .57
     assert monitor.history()["breaks"] == [186]
+    with (run / "metrics.jsonl").open("a") as file:  # rounds that only collect games carry no policy numbers
+        file.write(ppo_round(190, post_update_reference_kl=None) + ppo_round(191, post_update_reference_kl=None))
+    assert monitor.status([]) and monitor.history()["breaks"] == [186, 189]
 
 
 def test_comparison_progress_and_foreign_commands(root):
@@ -324,8 +338,9 @@ def test_demo_yields_to_training_and_live_battles(root, serve, monkeypatch):
 
     monkeypatch.setattr(app, "launch", launch)
     monkeypatch.setattr(app, "conflicts", lambda: [])
-    app.processes = [(7, "python.exe scripts/run_live.py --mode live")]
-    assert request(server, "/api/spectate", {}, cookie=cookie)[0] == 409 and not launched
+    app.processes = [(7, "python.exe scripts/run_live.py --mode live")]  # ladder battles never pause: record gently
+    assert request(server, "/api/spectate", {}, cookie=cookie)[0] == 200 and "--gentle" in launched[-1]
+    app.jobs.clear()
     app.processes = []
     assert request(server, "/api/spectate", {}, cookie=cookie)[0] == 200
     assert "--gentle" not in launched[-1]
@@ -337,6 +352,130 @@ def test_demo_yields_to_training_and_live_battles(root, serve, monkeypatch):
     app.processes = ppo_process("runs/crforge/ppo_account3")
     status, _, body = request(server, "/api/spectate", {}, cookie=cookie)
     assert status == 200 and json.loads(body)["single"] and launched[-1][-3:] == ["--games", "1", "--gentle"]
+
+
+DECK_RUN = ("python.exe -m training.crforge_rl.train_ppo --base runs/crforge/account/round-3/policy.pt "
+            "--out runs/crforge/deck_x/ppo_v1 --resume --focus-deck skeleton_king --actors 2 --envs 4 --iterations 40")
+
+
+def deck_line(root):
+    run = root / "runs/crforge/deck_x/ppo_v1"
+    run.mkdir(parents=True)
+    (run.parent / "arena").mkdir()
+    (run / "policy.pt").touch()
+    (run.parent / "train.log").write_text("[train] resumed from iteration 9 (continuing at 10, policy_step=1)\n")
+    (run / "metrics.jsonl").write_text(ppo_round(10) + ppo_round(11))
+    old = root / "runs/crforge/ppo_account3"
+    old.mkdir()
+    (old / "metrics.jsonl").write_text(ppo_round(500))
+    os.utime(old / "metrics.jsonl", (1000, 1000))
+    return run
+
+
+def test_any_training_is_followed_with_its_own_comparisons(root, monkeypatch):
+    run = deck_line(root)
+    monkeypatch.setattr(launcher_training, "process_started", lambda pid: 500)
+    monitor = launcher_training.TrainingMonitor(root)
+    side = lambda player, wins: dict(player=str(player), wins=wins, valid_games=100, win_rate=wins / 100)
+    base = root / "runs/crforge/account/round-3/policy.pt"
+    arena = run.parent / "arena"
+    (arena / "base-1.json").write_text(json.dumps(dict(results=[side("C:/x/everlight.pt", 40), side(base, 70)])))
+    state = monitor.status([(4, DECK_RUN)])
+    assert (state["name"], state["iteration"], state["focus"], state["base"]) == ("ppo_v1", 11, "skeleton_king", "原牌組第 3 版")
+    assert [(v["name"], v["used"]) for v in state["versions"]["start"]] == [("原始 Everlight", False), ("原牌組第 3 版", True)]
+    assert state["live"]["plan_end"] - monitor.stamp(run / "metrics.jsonl") == pytest.approx(38 * 200, abs=2)
+    assert monitor.contestants() == dict(folder=str(run), round=11, base="runs/crforge/account/round-3/policy.pt",
+                                         focus="skeleton_king")
+
+    (arena / "block-1.json").write_text(json.dumps(dict(results=[side(run.parent / "block-1.pt", 76), side(base, 70)])))
+    (run.parent / "best.txt").write_text("1\n")
+    report = "python.exe -m training.crforge_rl.arena --out runs/crforge/deck_x/arena/{}.json"
+    for name, stage, title in (("base-2", "choose", "base-2"), ("block-2", "compare", "第 2 段")):
+        state = monitor.status([(5, report.format(name))])
+        assert (state["name"], state["live"]["stage"], state["live"]["name"]) == ("ppo_v1", stage, title)
+    item, = state["versions"]["items"]
+    assert (item["name"], item["best"], item["new"]["wins"], item["base"]["wins"]) == ("第 1 段", True, 76, 70)
+    state = monitor.status([])  # idle: the last training stays on the page
+    assert (state["name"], state["running"], state["focus"]) == ("ppo_v1", False, "skeleton_king")
+
+
+def test_live_battle_is_asked_for_received_and_followed(root, serve, monkeypatch):
+    import socket
+
+    monkeypatch.setattr(ui.LiveFeed, "wait", .2)
+    app, server = serve()
+    cookie = auth(app, server)
+    read = lambda after=0: json.loads(request(server, f"/api/live?after={after}", cookie=cookie)[2])["frames"]
+    note = root / "runs/ui/live-view.json"
+    assert not note.exists()  # the trainer sends nothing until a page shows the battle
+    assert read() == []
+    ask = json.loads(note.read_text(encoding="utf-8"))
+
+    def send(count, **frame):
+        with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sock:
+            sock.sendto(json.dumps({"key": ask["key"], **frame}).encode(), ("127.0.0.1", ask["port"]))
+        with app.live.news:
+            assert app.live.news.wait_for(lambda: app.live.count >= count, 3)
+
+    send(0, game="a", tick=0, key="someone else")
+    send(1, game="a", tick=5)
+    send(2, game="a", tick=10, result=0)
+    assert [f["tick"] for f in read()] == [5, 10] and "key" not in read()[0]
+    send(3, game="b", tick=0)
+    assert [(f["game"], f["tick"]) for f in read(1)] == [("a", 10), ("b", 0)]  # the end is not lost
+    assert [f["game"] for f in read()] == ["b"]  # a page opened now starts with this battle
+    assert read(3) == [] and [f["game"] for f in read(99)] == ["b"]
+    app.live.close()
+    assert not note.exists()
+
+
+def test_read_only_launcher_never_asks_for_the_live_battle(root, serve, monkeypatch):
+    monkeypatch.setattr(ui.LiveFeed, "wait", .1)
+    app, server = serve(read_only=True)
+    assert json.loads(request(server, "/api/live", cookie=auth(app, server))[2])["frames"] == []
+    assert not (root / "runs/ui/live-view.json").exists()
+
+
+def test_copying_the_model_never_holds_it_for_long(tmp_path, monkeypatch):
+    from scripts import launcher_spectate as spectate
+
+    monkeypatch.setitem(sys.modules, "launcher_data", launcher_data)
+    now = [10_000.]
+    monkeypatch.setattr(spectate.time, "time", lambda: now[0])
+    monkeypatch.setattr(spectate.time, "monotonic", lambda: now[0])
+    def later(seconds):
+        now[0] += seconds
+    monkeypatch.setattr(spectate.time, "sleep", later)
+    policy, metrics = tmp_path / "policy.pt", tmp_path / "metrics.jsonl"
+    policy.write_bytes(b"new")
+    metrics.write_text('{"iteration": 7}\n')
+    for path in (policy, metrics):
+        os.utime(path, (now[0] - 5,) * 2)
+    assert spectate.newest(tmp_path, tmp_path / "copy.pt") == 7 and (tmp_path / "copy.pt").read_bytes() == b"new"
+    os.utime(policy, (now[0] - 60,) * 2)  # the next replacement may be near
+    (tmp_path / "copy.pt").unlink()
+    with pytest.raises(SystemExit):
+        spectate.newest(tmp_path, tmp_path / "copy.pt")
+    assert not (tmp_path / "copy.pt").exists()
+
+
+def test_opening_again_shows_a_window_while_the_old_launcher_lingers(root, serve, monkeypatch):
+    app, server = serve()
+    opened = []
+    monkeypatch.setattr(ui, "show_window", lambda: False)
+    monkeypatch.setattr(ui, "browser_executable", lambda: "edge")
+    monkeypatch.setattr(ui.subprocess, "Popen", lambda command: opened.append(command))
+    assert not ui.reopen(root)
+    note = ui.window_file(root)
+    note.parent.mkdir(parents=True, exist_ok=True)
+    note.write_text(json.dumps(dict(port=server.server_port, token="old")))
+    assert not ui.reopen(root) and not opened
+    note.write_text(json.dumps(dict(port=server.server_port, token=app.token)))
+    with ui.launcher_lock(root):
+        assert ui.main(["--root", str(root)]) == 0
+    assert opened[0][1] == f"--app=http://127.0.0.1:{server.server_port}/?token={app.token}"
+    monkeypatch.setattr(ui, "show_window", lambda: True)
+    assert ui.reopen(root) and len(opened) == 1  # a window that is still there comes to the front instead
 
 
 def test_matches_include_automatic_battles_from_other_checkouts(root):

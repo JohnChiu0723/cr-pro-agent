@@ -35,7 +35,7 @@ from cr_agent.policy.firstlight_v4.tensors import (
     concatenate_tensor_records,
 )
 
-from .decks import ACCOUNT_DECK
+from .decks import FOCUS_DECKS
 from .duel import ROOT, engine_unavailable_reason
 from .inference_server import PolicyServer
 from .live_conditions import Conditions
@@ -151,6 +151,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--account-deck", action="store_true",
                         help="the learner always plays the account's deck (deck-mix then picks the opponent's: "
                              "mirror / TRAIN_DECKS / random), half the time at the account's levels")
+    parser.add_argument("--focus-deck", choices=tuple(FOCUS_DECKS), default="account",
+                        help="which deck --account-deck stands for")
     Conditions.add_arguments(parser)
     parser.add_argument("--vision-noise", action=argparse.BooleanOptionalAction,
                         default=DEFAULTS["vision_noise"])
@@ -158,6 +160,8 @@ def _parser() -> argparse.ArgumentParser:
                         help="use the recognition errors measured in live matches (see vision_noise.py)")
     parser.add_argument("--see-levels", action="store_true",
                         help="give each side the towers' health at their levels, relative to its own cards")
+    parser.add_argument("--full-view", action="store_true",
+                        help="show the learner spells in flight and on the ground, and units left out until 2026-12-26")
     parser.add_argument("--opponent-noise", action="store_true", default=DEFAULTS["opponent_noise"])
     parser.add_argument("--kl-initial", type=float, default=DEFAULTS["kl_initial"])
     parser.add_argument("--kl-min", type=float, default=DEFAULTS["kl_min"])
@@ -209,11 +213,13 @@ def _build_settings(args: argparse.Namespace) -> dict:
         "league": list(args.league),
         "deck_mix": list(args.deck_mix),
         "account_deck": args.account_deck,
+        "focus_deck": args.focus_deck,
         "live_delay": args.live_delay,
         "live_levels": args.live_levels,
         "delay_mix": args.delay_mix,
         "live_decks": args.live_decks,
         "see_levels": args.see_levels,
+        "full_view": args.full_view,
         "live_noise": args.live_noise,
         "vision_noise": args.vision_noise,
         "opponent_noise": args.opponent_noise,
@@ -327,7 +333,7 @@ def _policy_server(net, settings: dict, bundle, device: torch.device) -> PolicyS
     recorder = None
     if settings["pool"]:
         anchor, names = None, bundle["name_to_vocab"]
-        recorder = Recorder(settings["actors"] * settings["envs"], [int(names[card]) for card in ACCOUNT_DECK], device)
+        recorder = Recorder(settings["actors"] * settings["envs"], [int(names[card]) for card in FOCUS_DECKS[settings["focus_deck"]].cards], device)
     return PolicyServer(net, fixed(settings["base"]), settings, device, autocast, load_snapshot,
                         anchor=fixed(anchor) if anchor else None, recorder=recorder)
 
@@ -1085,6 +1091,10 @@ def main(argv: list[str] | None = None) -> int:
     if len(args.deck_mix) != 3 or any(value < 0 for value in args.deck_mix) or sum(args.deck_mix) <= 0:
         parser.error("--deck-mix must be three nonnegative weights with a positive sum")
     conditions = Conditions.from_args(parser, args)
+    if args.focus_deck != "account" and not args.account_deck:
+        parser.error("--focus-deck needs --account-deck")
+    if conditions.live_decks and not FOCUS_DECKS[args.focus_deck].low_arena:
+        parser.error("--live-decks needs a deck of the low arenas")
     if args.account_deck and not conditions.live_levels:
         parser.error("--account-deck needs --live-levels")
     if args.actor_device not in ("cpu", "server") and not torch.cuda.is_available():

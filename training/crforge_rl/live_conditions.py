@@ -6,6 +6,7 @@ account level too. Everything is off unless asked for.
 
 from __future__ import annotations
 
+from collections.abc import Mapping
 from copy import copy
 from dataclasses import dataclass
 import json
@@ -112,9 +113,10 @@ class LevelSampler:
         In 15 live matches up to 2026-12-24 its princess towers were level 2 and the
         opponents' level 4 (13 times) or 5, with cards at about their tower's level.
         """
+        steps, weights = zip(*gaps.items()) if isinstance(gaps, Mapping) else ((1, 2, 3, 4), gaps)
         ahead = rng.choices((0, 1, 2), (.5, .3, .2))[0]
         own = Levels(tower + ahead, tuple(min(level + ahead, MAX_LEVEL) for level in own_levels), king + ahead)
-        other = min(own.tower + rng.choices((1, 2, 3, 4), gaps)[0], MAX_LEVEL)
+        other = min(own.tower + rng.choices(steps, weights)[0], MAX_LEVEL)
         cards = tuple(_clamp(other + rng.choices((-1, 0, 1), (.3, .5, .2))[0], self.lowest[card], MAX_LEVEL)
                       for card in other_rows)
         return own, Levels(other, cards)

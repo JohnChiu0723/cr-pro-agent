@@ -399,3 +399,77 @@ def _exercise_card_pool_engine():
         for name in DEFAULT_POOL.names:
             row = cache.resolve(name)
             assert isinstance(row, str) and row
+
+
+def test_what_leaves_a_goblin_cage_is_seen_under_its_live_name():
+    names = NameMap({"vocabulary": {"names": ("GoblinBrawler", "Giant")}})
+    assert names.resolve(0) == "goblin_brawler" and names.resolve(1) == "giant"
+
+
+@pytest.fixture
+def busy_board(observation):
+    """Vocabulary ids 12.. are the rows a version without the full view is not told about."""
+    observation["entities"] += [
+        [20, 3, 1, 12, 9000, 20000, 0, 0, 1, -1],
+        [21, 4, 1, 13, 5000, 9000, 0, 0, 1, -1],
+        [22, 1, 1, 14, 6000, 21000, 90, 100, 1, 0],
+        *[[30 + i, 3, 1, 15, 8000 + 500 * i, 25000 + 3000 * (i // 5), 0, 0, 1, -1] for i in range(10)],
+    ]
+    names = NameMap({"vocabulary": {"names": [
+        "Archer", "Knight", "MiniPekka", "Musketeer", "Arrows", "Giant", "Minions", "Fireball",
+        "Cannon", "PrincessTower", "ProjectileFixture", "UnmappedFixtureCharacter",
+        "LogProjectileRolling", "Poison", "RascalBoy", "ArrowsSpell",
+    ]}})
+    return observation, names
+
+
+def test_spells_and_unnamed_units_stay_out_unless_asked_for(busy_board):
+    observation, names = busy_board
+    plain = convert_observation(observation, FixtureSchema(), names, SeatState())
+    assert {u.name for u in plain.units} == {"knight", "archers", "cannon"}
+    full = convert_observation(observation, FixtureSchema(), names, SeatState(), full_view=True)
+    assert full.units[:2] == plain.units[:2]
+    assert replace(full, units=plain.units) == plain
+
+
+def test_full_view_shows_a_rolling_log_with_its_direction(busy_board):
+    observation, names = busy_board
+    seat = SeatState()
+    first = {u.name: u for u in convert_observation(observation, FixtureSchema(), names, seat, full_view=True).units}
+    assert first["the_log"].category == "spell_projectile" and first["the_log"].velocity is None
+    assert first["poison"].category == "spell_area" and first["rascals"].category == "unit"
+    assert first["arrows"].y == 25  # one unit for the first wave, not ten
+    observation["entities"][6][5] -= 1000
+    observation["tick"] += 5
+    observation["time_ms"] += 250
+    second = {u.name: u for u in convert_observation(observation, FixtureSchema(), names, seat, full_view=True).units}
+    assert second["the_log"].velocity == pytest.approx((0, -4))
+
+
+def test_both_encoders_describe_spells_alike(busy_board):
+    import torch
+    from cr_agent.policy.firstlight_adapter import FirstLightAdapter
+    from training.crforge_rl import sim_policy
+
+    observation, names = busy_board
+    seat = SeatState()
+    convert_observation(observation, FixtureSchema(), names, seat, full_view=True)
+    observation["entities"][6][5] -= 1000
+    observation["time_ms"] += 250
+    game = convert_observation(observation, FixtureSchema(), names, seat, full_view=True)
+    weights = Path(__file__).resolve().parents[1] / "models" / "firstlight"
+    if not all((weights / name).is_file() for name in ("everlight.pt", "catalog_bundle.pt")):
+        pytest.skip("local Everlight model or catalog bundle is missing")
+    from cr_agent.state.tables import load_catalog
+    catalog = load_catalog(str(weights.parents[1] / "configs" / "cards.yaml"))
+    policy = BatchedFirstLight.load(weights / "everlight.pt", catalog, bundle_path=weights / "catalog_bundle.pt")
+    fast = policy._new_seat().adapter
+    groups, plain = fast._groups(game), FirstLightAdapter._groups(fast, game)
+    count = len(game.units)
+    assert type(fast)._groups is not FirstLightAdapter._groups
+    for name in vars(plain) if hasattr(plain, "__dict__") else plain.__slots__:
+        a, b = getattr(groups, name), getattr(plain, name)
+        assert torch.equal(a[:, :count], b[:, :count]), name
+    assert torch.equal(fast._planes(game), FirstLightAdapter._planes(fast, game))
+    kinds = dict(zip((u.name for u in game.units), plain.child_type[0].tolist()))
+    assert (kinds["the_log"], kinds["poison"], kinds["knight"]) == (3, 4, 0)

@@ -16,7 +16,7 @@ from torch import Tensor, nn
 from .config import MATCH_SCALAR_NAMES, TOWER_FEATURE_NAMES
 from .tensors import GATE_ACT, GATE_WAIT
 
-PROJECTILE = 3  # Child type of a spell in flight.
+SPELLS = (3, 4)  # Child types of a spell in flight and of one lying on the ground.
 LANES = (0., .5, 1.01)
 DEPTHS = (-1., .3, .47, .7, 1.01)  # Own back, own front, river and enemy front, enemy back.
 MIN_PLAY = MIN_CHOICE = 1e-3  # The fit has hardly seen what the policy all but rules out.
@@ -60,7 +60,7 @@ def facts(seen: Moment, deck: Tensor) -> Tensor:
     columns += list(seen.towers.unbind(1)) + [seen.towers[:, i] <= 0. for i in (1, 2, 4, 5)]
     columns += [(seen.hand == card).any(1) for card in deck]
     columns += [logit, logit ** 2 / 10., logit > -.8473]  # Odds of 30%.
-    body, here = seen.mask & (seen.kind != PROJECTILE), []
+    body, here = seen.mask & (seen.kind != SPELLS[0]) & (seen.kind != SPELLS[1]), []
     for left, right in zip(LANES, LANES[1:]):
         for near, far in zip(DEPTHS, DEPTHS[1:]):
             zone = body & (seen.x >= left) & (seen.x < right) & (seen.y >= near) & (seen.y < far)

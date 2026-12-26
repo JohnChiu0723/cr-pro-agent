@@ -4,6 +4,7 @@ from collections import Counter, defaultdict
 from contextlib import ExitStack, nullcontext
 import ctypes
 from dataclasses import dataclass, fields, replace
+from functools import lru_cache
 from itertools import count
 from pathlib import Path
 import random
@@ -22,11 +23,9 @@ from cr_agent.policy.firstlight_v4.tensors import (
 )
 from cr_agent.state.tables import load_catalog
 from .decks import (
-    ACCOUNT_DECK,
-    ACCOUNT_KING,
-    ACCOUNT_LEVELS,
-    ACCOUNT_TOWER,
     DEFAULT_DECK_MIX,
+    DEFAULT_POOL,
+    FOCUS_DECKS,
     LivePool,
     MIRROR_CHANCE,
     TRAIN_DECKS,
@@ -38,6 +37,7 @@ from .decks import (
 from .duel import DECISION_TICKS, INSTALL, ROOT, TABLES, DeckRowCache, _engine_module
 from .inference_server import ask
 from .live_conditions import GAPS, LIVE_GAPS, Conditions, LevelSampler, busy, give
+from .live_view import LiveView
 from .ppo_core import MAX_TOKENS, TOKEN_DIM, atomic_save, first_distribution, first_step, shaped_reward
 from .sim_policy import BatchedFirstLight, MaskStats, WAIT, encode_play, project_play
 from .styles import SELF, draw
@@ -49,7 +49,6 @@ EVERLIGHT = ROOT / "models/firstlight/everlight.pt"
 OPPONENTS = ("current", "everlight", "snapshot", "scripted")
 TRAIN_SEED_LIMIT = 2**30
 KING_HP_11 = 4824
-ACCOUNT_LEVEL_SHARE = .5
 
 
 def training_seed(seed, game_id):
@@ -224,6 +223,22 @@ def trim_padding(obs):
         for f in fields(groups)}))
 
 
+@lru_cache(maxsize=1)
+def _evolvable():
+    cards = load_catalog(str(ROOT / "configs/cards.yaml")).cards
+    return frozenset(name for name, card in cards.items() if card.evo_cycles)
+
+
+def deck_slots(deck, focus, schema, seed):
+    """Slot flags of a deck: the focus deck's own, else two of the cards that have an evolution."""
+    if tuple(deck) == focus.cards:
+        evolved, hero = focus.evolutions, focus.hero
+    else:
+        able = [card for card in deck if card in _evolvable()]
+        evolved, hero = random.Random(f"slots-{seed}").sample(able, min(2, len(able))), None
+    return [schema.slot_evolution * (card in evolved) + schema.slot_hero * (card == hero) for card in deck]
+
+
 class Match:
     def __init__(self, vector, bot, wrapper, deck_cache=None):
         self.vector = vector
@@ -237,14 +252,22 @@ class Match:
         self.other_deck = None
         self.done = True
 
-    def reset(self, kind, snapshot, seat, seed, own_deck, other_deck, settings, levels=None, reactions=None):
-        """``levels`` and ``reactions`` are per physical seat (see live_conditions); None for neither."""
+    def reset(self, kind, snapshot, seat, seed, own_deck, other_deck, settings, levels=None, reactions=None,
+              focus=None):
+        """``levels`` and ``reactions`` are per physical seat (see live_conditions); None for neither.
+
+        With a ``focus`` that has evolution or hero slots, both sides' evolutions and abilities work.
+        """
         self.kind, self.snapshot, self.seat = kind, snapshot, seat
         self.reactions = reactions
         self.levels = None if levels is None else [side.plain for side in levels]
         # What each seat sees of its own and the enemy's tower levels.
         self.tower_scales = [(1., 1.)] * 2 if levels is None or not settings.get("see_levels") else [
             (own.seen_from(own), enemy.seen_from(own)) for own, enemy in (levels, levels[::-1])]
+        # Who is told about spells in flight and the units that used to be left out. Versions that never learned
+        # with them (the base, an adopted one) keep the view they know.
+        self.full_view = [bool(settings.get("full_view")) and (i == seat or kind in ("current", "snapshot"))
+                          for i in range(2)]
         setups = {} if levels is None else {f"setup{i}": side.setup() for i, side in enumerate(levels)}
         self.game_seed = seed
         self.own_deck = tuple(own_deck)
@@ -253,6 +276,10 @@ class Match:
         config = NoiseConfig.live() if settings.get("live_noise") else NoiseConfig()
         self.noise = [VisionNoise(seed * 2 + i, config) if settings["vision_noise"] and
                       (i == seat or settings["opponent_noise"]) else None for i in range(2)]
+        self.buttons = focus is not None and focus.slotted  # Whether the policies may use abilities.
+        if self.buttons:
+            pair = [deck_slots(deck, focus, self.vector.schema, seed) for deck in (self.own_deck, self.other_deck)]
+            setups |= {f"slots{i}": slots for i, slots in enumerate(pair if seat == 0 else pair[::-1])}
         own_rows = self.deck_cache(self.own_deck)
         other_rows = self.deck_cache(self.other_deck)
         self.vector.reset([seed], own_rows if seat == 0 else other_rows,
@@ -270,7 +297,8 @@ class Match:
     def encode(self, side, names):
         v = self.vector
         state = convert_observation(v.observations[0, side], v.schema, names, self.seat_state[side],
-                                    self.tower_scales[side])
+                                    self.tower_scales[side], v.masks[0, side][v.schema.first_ability:] if self.buttons else (),
+                                    full_view=self.full_view[side])
         if self.noise[side] is not None:
             state = self.noise[side](state)
         adapter = self.memory[side].adapter
@@ -338,15 +366,23 @@ def _commands(rows, step, stats):
     valid, has_legal = [], []
     for (m, side, batch), (gate, c, cell, grid, legal) in zip(rows, packed, strict=True):
         v, adapter = m.vector, m.memory[side].adapter
-        proposed = WAIT
+        proposed, ability = WAIT, 0
         if gate:
             candidates = batch.candidates
             slot = int(candidates.native_hand_slot[0, c])
+            ability = int(candidates.ability_vocab_id[0, c])
             x, y = (cell % 18, cell // 18) if grid else (9, 12)
-            proposed = encode_play(slot, x, y)
-        action = project_play(proposed, v.masks[0, side], stats)
+            proposed = (v.schema.first_ability + int(candidates.native_source_entity[0, c]) if ability
+                        else encode_play(slot, x, y))
+        if ability:  # Offered only while its button works.
+            action = proposed if v.masks[0, side][proposed] else WAIT
+        else:
+            action = project_play(proposed, v.masks[0, side], stats)
         if action == WAIT:
             adapter.remember_wait()
+        elif ability:
+            adapter.remember_action(int(candidates.visible_card_vocab_id[0, c]),
+                                    int(candidates.effective_form[0, c]), -1, ability)
         else:
             actual_cell = (action - 1) % (18 * 32)
             adapter.remember_action(int(candidates.visible_card_vocab_id[0, c]),
@@ -361,19 +397,21 @@ def _commands(rows, step, stats):
 def _new_game(match, kind, snapshot, seed, rng, settings, deck_counts, extras):
     """Reset one match: decks, levels and reaction delays for a new battle."""
     levels, reactions = None, None
+    focus = FOCUS_DECKS[settings.get("focus_deck") or "account"] if settings.get("account_deck") else None
     deck_mix = settings.get("deck_mix", DEFAULT_DECK_MIX)
-    if not settings.get("account_deck"):
+    if focus is None:
         own, other = sample_matchup(rng, deck_mix, deck_counts, MIRROR_CHANCE)
         account = live = False
     else:
-        # Half the battles are at the account's own levels, where only cards that exist
+        # A share of the battles is at the deck's own levels, where only cards that exist
         # that low can appear; the rest cover every card and level.
-        account = rng.random() < ACCOUNT_LEVEL_SHARE
-        own, live = ACCOUNT_DECK, False
+        account = rng.random() < focus.share
+        own, live = focus.cards, False
         if account and rng.random() >= deck_mix[0] / sum(deck_mix):
             share = extras["conditions"].live_decks
             live = bool(share) and rng.random() < share
-            other = extras["live_pool" if live else "low_pool"].sample(rng, deck_counts)
+            other = (DEFAULT_POOL if not focus.low_arena else extras["live_pool" if live else "low_pool"]).sample(
+                rng, deck_counts)
         else:
             other = own if account else sample_opponent_deck(rng, own, deck_mix, deck_counts)
     deck_counts.update(own)
@@ -384,18 +422,19 @@ def _new_game(match, kind, snapshot, seed, rng, settings, deck_counts, extras):
         reactions = conditions.reactions(seed)
         rows = [match.deck_cache(deck) for deck in ((own, other) if seat == 0 else (other, own))]
         if account and conditions.live_levels:
-            pair = extras["levels"].sample_account(random.Random(f"levels-{seed}"), ACCOUNT_LEVELS, rows[1 - seat],
-                                                   tower=ACCOUNT_TOWER, king=ACCOUNT_KING,
-                                                   gaps=LIVE_GAPS if live else GAPS)
+            pair = extras["levels"].sample_account(random.Random(f"levels-{seed}"), focus.levels, rows[1 - seat],
+                                                   tower=focus.tower, king=focus.king,
+                                                   gaps=focus.gaps or (LIVE_GAPS if live else GAPS))
             levels = pair if seat == 0 else pair[::-1]
         else:
             levels = conditions.levels(extras["levels"], seed, *rows)
-    match.reset(kind, snapshot, seat, seed, own, other, settings, levels=levels, reactions=reactions)
+    match.reset(kind, snapshot, seat, seed, own, other, settings, levels=levels, reactions=reactions,
+                focus=focus)
     match.style = SELF if kind == "scripted" else draw(rng, settings.get("opponent_styles"))
 
 
 def collect(matches, names, pools, settings, models, paths, rng, actor, iteration, pipe, record_policy,
-            deck_counts=None, extras=None, served=False):
+            deck_counts=None, extras=None, served=False, view=None):
     """Collect each match's quota of learner decisions.
 
     With reaction delays a chosen card is played 1 to 3 ticks later and the seat neither
@@ -587,6 +626,8 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
             info = vector.info(0)
             broken = bool(info["fault"] or info["truncated"])
             m.done = broken or bool(vector.dones[0])
+            if view and i == 0:
+                view.send(m, iteration)
             terminal = None
             if broken:
                 # One refused battle must not end an overnight run. It has no result:
@@ -673,6 +714,7 @@ def actor_main(pipe, actor, settings, scratch):
                 ))
                 matches.append(Match(v, engine.ScriptedBot().bind(v), wrapper, DeckRowCache(v)))
             names = NameMap(v.metadata)
+            view = LiveView(v) if actor == 0 else None  # The launcher can watch one battle.
             pools = [USER_DECK, *TRAIN_DECKS]
             deck_counts = Counter()
             extras = None
@@ -702,7 +744,7 @@ def actor_main(pipe, actor, settings, scratch):
                         model.refresh_rollout_static_memory()
                 load_seconds = perf_counter() - started
                 result, snapshot = collect(matches, names, pools, settings, models, (snapshot, snapshots),
-                                           rng, actor, iteration, pipe, record_policy, deck_counts, extras, served)
+                                           rng, actor, iteration, pipe, record_policy, deck_counts, extras, served, view)
                 if result is None:
                     return
                 artifact = Path(scratch) / f"actor-{actor}.pt"

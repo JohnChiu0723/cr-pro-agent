@@ -57,16 +57,16 @@
         </section>
         <section class="block drops">
           <h2>落點<span id="drops-count"></span></h2>
-          <canvas id="drops" role="img" aria-label="示範對局雙方的出牌位置，藍方在左"></canvas>
+          <canvas id="drops" role="img" aria-label="這場對局雙方的出牌位置，藍方在左"></canvas>
         </section>
       </div>
 
       <div class="stage" id="stage">
-        <canvas id="scene" tabindex="0" aria-label="示範對局的立體線框戰場。拖曳旋轉，滾輪縮放，方向鍵旋轉。"></canvas>
-        <div class="stage-info"><span id="scene-label">尚無示範對局</span><span id="scene-score"></span></div>
+        <canvas id="scene" tabindex="0" aria-label="訓練當下正在打的對局，立體線框戰場。拖曳旋轉，滾輪縮放，方向鍵旋轉。"></canvas>
+        <div class="stage-info"><span id="scene-label">讀取中</span><span id="scene-score"></span></div>
         <div class="stage-tip" id="scene-tip" hidden></div>
         <div class="strip" id="strip">
-          <canvas id="strip-canvas" aria-label="雙方聖水與出牌時間，點選可跳到該時間"></canvas>
+          <canvas id="strip-canvas" aria-label="雙方聖水與出牌時間"></canvas>
         </div>
       </div>
 
@@ -103,8 +103,10 @@
     <section class="page training" id="training" aria-label="訓練" hidden>
       <div class="col left">
         <section class="block">
-          <h2>目前這一輪</h2>
+          <h2>訓練狀況<span id="train-updated"></span></h2>
           <p class="big">第 <b id="train-round">—</b> 輪</p>
+          <p id="train-now" class="now"></p>
+          <div id="train-deck" class="hand"></div>
           <p id="train-origin" class="dim"></p>
           <div class="phase" id="phase-collect"><span>收集對局</span><em>—</em><i><b></b></i></div>
           <div class="phase" id="phase-learn"><span>學習</span><em>—</em><i><b></b></i></div>
@@ -113,16 +115,17 @@
           <div class="row"><button class="mutates" id="train" disabled>開始訓練</button><button class="mutates" id="real" disabled>真實環境訓練</button><button class="stop mutates" id="train-stop" hidden>停止訓練</button></div>
         </section>
         <section class="block grow">
-          <h2>正式比較<span>同一批對局</span></h2>
+          <h2 id="versions-title">正式比較<span>同一批對局</span></h2>
           <div id="versions" class="versions"></div>
           <p class="dim legend">空心是舊版，實心是新版。每次的對手條件不同，只比同一列的兩點。</p>
         </section>
       </div>
       <div class="center">
         <div class="floor">
-          <canvas id="floor" tabindex="0" aria-label="訓練現場示意：左邊是同時進行的對局，右邊是模型。拖曳旋轉，滾輪縮放。"></canvas>
-          <div class="stage-info"><span id="floor-label">讀取中</span><span id="floor-result"></span></div>
-          <div class="stage-tip" id="floor-tip" hidden></div>
+          <canvas id="train-scene" tabindex="0" aria-label="訓練當下正在打的對局。拖曳旋轉，滾輪縮放。"></canvas>
+          <div class="stage-info"><span id="train-game">讀取中</span><span id="train-score"></span></div>
+          <p class="stage-foot" id="train-source"></p>
+          <div class="stage-tip" id="train-tip" hidden></div>
         </div>
         <section class="block rate">
           <h2><span id="rate-title" class="title">勝率</span><span id="rate-readout" class="readout"></span>
@@ -147,7 +150,7 @@
       <div class="col left">
         <section class="block">
           <h2>示範對局<button id="replay-start" class="mutates" disabled>開始示範</button></h2>
-          <p id="replay-label" class="dim">實戰使用的版本用你的牌組，對上起始模型</p><p id="replay-result" hidden></p>
+          <p id="replay-label" class="dim">訓練時用最新一輪的模型，對上訓練的起點</p><p id="replay-result" hidden></p>
         </section>
         <section class="block grow"><h2>出牌</h2><ol id="replay-events" class="events"><li>尚無出牌</li></ol></section>
       </div>

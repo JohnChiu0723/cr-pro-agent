@@ -3,12 +3,15 @@ from __future__ import annotations
 
 import argparse
 import hmac
+import http.client
+import importlib
 import json
 import math
 import os
 import re
 import secrets
 import shutil
+import socket
 import subprocess
 import sys
 import threading
@@ -45,6 +48,8 @@ REPLAY_ID = re.compile(r"\d{8}-\d{6}-[a-f0-9]{10}")
 CLIENT_ID = re.compile(r"[a-f0-9-]{36}")
 RUN_LIVE = re.compile(r'(?:^|[\s/\\"])run_live\.py(?=\s|"|$)', re.IGNORECASE)
 REAL_TRAIN = re.compile(r'(?:^|[\s/\\"])auto_rl_train\.py(?=\s|"|$)', re.IGNORECASE)
+
+
 
 
 class Failure(Exception):
@@ -168,6 +173,73 @@ def read_increment(path, offset, limit=65536):
     return data[:count], offset + count
 
 
+class LiveFeed:
+    """The training battle being played right now, sent here by the trainer (training/crforge_rl/live_view.py).
+
+    The trainer only sends while the request file is fresh, and that is only while a page is showing the battle.
+    """
+
+    wait = 8  # seconds one reading may wait for the next tick
+
+    def __init__(self, request):
+        self.request, self.key, self.asked = request, secrets.token_hex(8), 0
+        self.socket, self.count, self.frames, self.news = None, 0, [], threading.Condition()
+
+    def ask(self):
+        if self.request is None or time.monotonic() - self.asked < 2:
+            return
+        self.asked = time.monotonic()
+        if self.socket is None:
+            self.socket = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
+            self.socket.setsockopt(socket.SOL_SOCKET, socket.SO_RCVBUF, 1 << 20)
+            self.socket.bind(("127.0.0.1", 0))
+            threading.Thread(target=self.listen, daemon=True).start()
+            self.request.parent.mkdir(parents=True, exist_ok=True)
+            self.request.write_text(json.dumps(dict(port=self.socket.getsockname()[1], key=self.key)), encoding="utf-8")
+        try:
+            os.utime(self.request)
+        except OSError:
+            self.request.write_text(json.dumps(dict(port=self.socket.getsockname()[1], key=self.key)), encoding="utf-8")
+
+    def listen(self):
+        while True:
+            try:
+                frame = json.loads(self.socket.recv(65535))
+                if frame.pop("key") != self.key or not isinstance(frame["game"], str):
+                    continue
+            except (ValueError, KeyError, TypeError, AttributeError):
+                continue
+            except OSError:
+                return
+            self.add(frame)
+
+    def add(self, frame):
+        with self.news:
+            if self.frames and frame["game"] != self.frames[-1]["game"]:
+                last = self.frames[-1]["game"]  # its end may not have been read yet
+                self.frames = [f for f in self.frames if f["game"] == last][-20:]
+            self.count += 1
+            self.frames.append({**frame, "n": self.count, "at": time.time()})
+            self.news.notify_all()
+
+    def read(self, after):
+        """The frames after number ``after``; a page that has just opened gets the current battle so far."""
+        self.ask()
+        with self.news:
+            if after > self.count:  # the page was talking to an earlier launcher
+                after = 0
+            self.news.wait_for(lambda: self.count > after, self.wait)
+            frames = [f for f in self.frames if f["n"] > after]
+            if not after and frames:
+                frames = [f for f in frames if f["game"] == frames[-1]["game"]]
+            return {"frames": frames, "now": time.time()}
+
+    def close(self):
+        if self.socket:
+            self.request.unlink(missing_ok=True)
+            self.socket.close()
+
+
 class Launcher:
     def __init__(self, root, read_only=False, *, probe=True):
         from cr_agent.state.tables import load_catalog
@@ -179,6 +251,7 @@ class Launcher:
         self.base = self.root / start.TRAIN_OUT
         self.lock = threading.RLock()
         self.jobs = {}
+        self.live = LiveFeed(None if read_only else self.store / "live-view.json")
         self.window = WindowLease()
         self.processes = None if probe else []
         self.gpu = None
@@ -256,16 +329,30 @@ class Launcher:
 
     def remember_training(self):
         """Keep the options of the training that is running, so 開始訓練 can continue the same line later."""
-        if self.read_only or not (command := self.monitor.resume_command(self.processes)):
+        if self.read_only:
             return
-        text = json.dumps(command)
-        path = self.store / "train-command.json"
-        try:
-            if not path.is_file() or path.read_text(encoding="utf-8") != text:
-                self.store.mkdir(parents=True, exist_ok=True)
-                path.write_text(text, encoding="utf-8")
-        except OSError:
-            pass
+        for name, value in (("train-command.json", self.monitor.resume_command(self.processes)),
+                            ("training.json", self.monitor.setup)):
+            text, path = json.dumps(value), self.store / name
+            try:
+                if value and (not path.is_file() or path.read_text(encoding="utf-8") != text):
+                    self.store.mkdir(parents=True, exist_ok=True)
+                    path.write_text(text, encoding="utf-8")
+            except OSError:
+                pass
+
+    def deck_of(self, focus):
+        """The cards of the deck a training is about."""
+        if not focus:
+            return None
+        if str(CODE_ROOT) not in sys.path:
+            sys.path.append(str(CODE_ROOT))
+        from training.crforge_rl import decks
+
+        if focus not in decks.FOCUS_DECKS:  # 啟動器開著時才加的牌組
+            decks = importlib.reload(decks)
+        FOCUS_DECKS = decks.FOCUS_DECKS
+        return list(FOCUS_DECKS[focus].cards) if focus in FOCUS_DECKS else None
 
     def train_command(self, hours):
         try:
@@ -338,6 +425,7 @@ class Launcher:
             except (ValueError, OSError) as exc:
                 config, config_error = start.default_play_config(), str(exc)
             training = self.monitor.status(self.processes)
+            training["deck"] = self.deck_of(training.get("focus"))
             pid = self.trainer()
             own = self.active("train") or self.owned_train()
             training.update(running=bool(pid or own), owned=bool(own), job=self.job_view(own) if own else None)
@@ -382,12 +470,26 @@ class Launcher:
     def new_id(kind):
         return datetime.now().strftime("%Y%m%d-%H%M%S-") + secrets.token_hex(5) + "-" + kind
 
+    @staticmethod
+    def ended(path):
+        try:
+            with open_shared(path) as file:
+                file.seek(max(0, os.fstat(file.fileno()).st_size - 60))
+                return b'"result":' in file.read()
+        except OSError:
+            return False
+
     def replay(self, replay, offset):
         folder = self.store / "spectate"
         ids = sorted((p.name for p in folder.iterdir() if REPLAY_ID.fullmatch(p.name)), reverse=True)[:5] if folder.is_dir() else []
         if not ids:
             return {"id": None, "games": [], "frames": [], "offset": 0}
-        selected = replay if replay in ids else ids[0]
+        # A game cut short by closing the launcher has no end; only the one being recorded may lack it.
+        done = [name for name in ids if self.ended(folder / name / "frames.jsonl")]
+        ids = [name for name in ids if name in done or (name == ids[0] and self.active("spectate"))]
+        if not ids:
+            return {"id": None, "games": [], "frames": [], "offset": 0}
+        selected = replay if replay in ids else (done or ids)[0]
         target = folder / selected / "frames.jsonl"
         if not target.resolve().is_relative_to(folder.resolve()):
             raise Failure(404, "找不到示範對局。")
@@ -468,7 +570,8 @@ class Launcher:
             skip = body.get("next", False)
             if type(speed) is not int or speed not in (1, 2, 4) or type(skip) is not bool:
                 raise ValueError("示範速度只能選 1、2 或 4 倍。")
-            job = self.active(name)
+            job, line = self.active(name), self.monitor.contestants()
+            busy = self.trainer() or any(RUN_LIVE.search(cmd) for _, cmd in self.processes or [])
             if job:
                 if "speed" in body:
                     (self.store / "spectate/speed").write_text(str(speed), encoding="ascii")
@@ -481,16 +584,18 @@ class Launcher:
                 return {"job": self.job_view(job)}
             if skip:
                 raise Failure(409, "示範尚未啟動，請先按開始示範。")
-            if self.active("live", "dry-run") or any(RUN_LIVE.search(line) for _, line in self.processes or []):
+            if self.active("live", "dry-run"):
                 raise Failure(409, "對戰正在進行，錄示範會拖慢反應，請打完再開始。")
-            # Training needs the processor more: record a single game, only on time nothing else wants.
-            gentle = ["--games", "1", "--gentle"] if self.trainer() or self.active("train", "real-train") else []
+            # Training and ladder battles need the processor more: one game, only on time nothing else wants.
+            gentle = ["--games", "1", "--gentle"] if busy or self.active("train", "real-train") else []
+            if line:
+                gentle += ["--training", line["folder"], "--base", str(self.root / line["base"]), "--focus", line["focus"]]
             replay = self.store / "spectate"
             replay.mkdir(parents=True, exist_ok=True)
             (replay / "speed").write_text(str(speed), encoding="ascii")
             return {"job": self.launch(name, [sys.executable, str(CODE_ROOT / "scripts/launcher_spectate.py"),
                                               "--root", str(self.root), "--assets-root", str(self.root), *gentle]),
-                    "single": bool(gentle)}
+                    "single": "--gentle" in gentle}
         if self.processes is None and name in ("train", "real-train", "play"):
             raise Failure(503, "正在確認現有工作，等幾秒後再試。")
         sim = self.trainer() or self.active("train")
@@ -644,6 +749,8 @@ def make_server(app, port):
                 if url.path == "/api/matches":
                     with app.match_lock:
                         return self.json(app.matches.read())
+                if url.path == "/api/live":
+                    return self.json(app.live.read(int(query.get("after", ["0"])[0])))
                 if url.path == "/api/training":
                     return self.json(app.monitor.history())
                 if url.path in ("/api/log", "/api/replay"):
@@ -723,6 +830,59 @@ def browser_executable():
     return None
 
 
+def window_file(root):
+    return Path(root).resolve() / "runs/ui/window.json"
+
+
+def show_window():
+    """Bring the launcher's own window to the front; False when there is none."""
+    if os.name != "nt":
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    user = ctypes.WinDLL("user32", use_last_error=True)
+    user.FindWindowExW.argtypes = (wintypes.HWND, wintypes.HWND, wintypes.LPCWSTR, wintypes.LPCWSTR)
+    user.FindWindowExW.restype = wintypes.HWND
+    for call in (user.IsWindowVisible, user.IsIconic, user.SetForegroundWindow):
+        call.argtypes = (wintypes.HWND,)
+    user.ShowWindow.argtypes = (wintypes.HWND, ctypes.c_int)
+    window = None
+    while window := user.FindWindowExW(None, window, "Chrome_WidgetWin_1", "cr-pro-agent"):
+        if user.IsWindowVisible(window):
+            if user.IsIconic(window):
+                user.ShowWindow(window, 9)  # SW_RESTORE
+            user.SetForegroundWindow(window)
+            return True
+    return False
+
+
+def reopen(root):
+    """Another launcher is running: show its window, or open a new one on it. False when it does not answer.
+
+    A launcher outlives its window for a moment, or for minutes after a crash of the browser.
+    Opening again in that time used to end with a message and no window.
+    """
+    if show_window():
+        return True
+    try:
+        address = json.loads(window_file(root).read_text(encoding="utf-8"))
+        url = f"http://127.0.0.1:{int(address['port'])}/?token={address['token']}"
+        connection = http.client.HTTPConnection("127.0.0.1", int(address["port"]), timeout=2)
+        try:
+            connection.request("GET", url[url.index("/?"):])  # also keeps that launcher from retiring now
+            if connection.getresponse().status != 303:
+                return False
+        finally:
+            connection.close()
+    except (OSError, ValueError, KeyError, TypeError, http.client.HTTPException):
+        return False
+    if browser := browser_executable():
+        subprocess.Popen(browser_command(browser, url, Path(root).resolve() / "runs/ui/browser-profile"))
+        return True
+    return webbrowser.open(url)
+
+
 class AlreadyOpen(Exception):
     pass
 
@@ -784,16 +944,19 @@ def serve_window(app, server, *, no_window, desktop=False):
     return 0
 
 
+def browser_command(browser, url, profile):
+    return [browser, f"--app={url}", f"--user-data-dir={profile}", "--window-size=1280,820", "--no-first-run",
+            "--no-default-browser-check", "--disable-background-networking", "--disable-background-mode",
+            "--disable-sync", "--disable-gpu"]
+
+
 def monitor_window(app, url, browser):
     launched = time.monotonic()
     process = None
     if browser:
         profile = app.store / "browser-profile"
         profile.mkdir(parents=True, exist_ok=True)
-        process = subprocess.Popen([browser, f"--app={url}", f"--user-data-dir={profile}",
-                                    "--window-size=1280,820", "--no-first-run", "--no-default-browser-check",
-                                    "--disable-background-networking", "--disable-background-mode",
-                                    "--disable-sync", "--disable-gpu"])
+        process = subprocess.Popen(browser_command(browser, url, profile))
     elif not webbrowser.open(url):
         raise OSError("找不到可用的瀏覽器")
     while True:
@@ -805,6 +968,21 @@ def monitor_window(app, url, browser):
                 raise OSError("瀏覽器沒有連上啟動器")
             return 0
         time.sleep(.25)
+
+
+def run(args):
+    app = Launcher(args.root, args.read_only, probe=not args.no_probe)
+    note = None if args.read_only else window_file(app.root)
+    try:
+        with make_server(app, args.port) as server:
+            if note:
+                note.write_text(json.dumps(dict(port=server.server_port, token=app.token)), encoding="utf-8")
+            return serve_window(app, server, no_window=args.no_window, desktop=args.desktop)
+    finally:
+        app.stop_probing.set()
+        app.live.close()
+        if note:
+            note.unlink(missing_ok=True)
 
 
 def main(argv=None):
@@ -819,19 +997,19 @@ def main(argv=None):
     if not 0 <= args.port <= 65535 or (args.no_probe and not args.read_only):
         parser.error("連接埠必須介於 0 到 65535；--no-probe 僅供唯讀使用。")
     try:
-        app = Launcher(args.root, args.read_only, probe=not args.no_probe)
-        try:
-            with (nullcontext() if args.read_only else launcher_lock(app.root)):
-                with make_server(app, args.port) as server:
-                    return serve_window(app, server, no_window=args.no_window, desktop=args.desktop)
-        finally:
-            app.stop_probing.set()
-    except AlreadyOpen:
-        message = "啟動器已開啟，請切回原本的視窗。"
+        for attempt in range(30):
+            try:
+                with (nullcontext() if args.read_only else launcher_lock(args.root)):
+                    return run(args)
+            except AlreadyOpen:
+                if reopen(args.root):
+                    return 0
+                time.sleep(.5)  # it may be closing: then the lock is free in a moment
+        message = "啟動器已經在執行，但是沒有回應。請在工作管理員結束 pythonw.exe，再開一次。"
         if args.desktop:
             desktop_message(message)
         say(message, sys.stdout)
-        return 0
+        return 1
     except KeyboardInterrupt:
         return 0
     except Exception as exc:

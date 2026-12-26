@@ -1,6 +1,6 @@
 "use strict";
 
-/* 主控台的立體線框戰場。所有動作都來自示範對局的影格，沒有影格時只畫空場地。
+/* 主控台的立體線框戰場。所有動作都來自訓練對局或示範對局的影格，沒有影格時只畫空場地。
    世界座標：x 為 18 格寬、z 為 32 格長（藍方在 +z）、y 向上。 */
 const INK = "#ededed", GROUND = "#0a0a0a", SIDE = ["#6aa3e0", "#e05252"];
 const LEVELS = [.1, .2, .36, .62, 1];
@@ -35,6 +35,7 @@ class ArenaScene {
   constructor(view, id, tip, plan = false) {
     this.view = view;
     this.plan = plan;
+    this.named = plan;  // 標出卡圖、單位名稱與血量
     this.canvas = document.getElementById(id);
     this.ctx = this.canvas.getContext("2d");
     this.tip = document.getElementById(tip);
@@ -42,6 +43,8 @@ class ArenaScene {
     this.mode = plan ? "watch" : "idle";
     if (plan) Object.assign(this.cam, {yaw:0, pitch:1.5, zoom:.86});
     this.userZoom = 1;
+    this.movedAt = -1e9;
+    this.blurred = !document.hasFocus();
     this.userPitch = 0;
     this.taps = [];
     this.targets = [];
@@ -74,9 +77,10 @@ class ArenaScene {
   active(on) {
     this.on = on;
     if (on) { this.last = null; this.wake(); }
-    else { cancelAnimationFrame(this.raf); this.raf = 0; }
+    else { cancelAnimationFrame(this.raf); clearTimeout(this.later); this.raf = 0; }
   }
   wake() {
+    clearTimeout(this.later);
     if (this.on && !this.raf) this.raf = requestAnimationFrame(now => this.tick(now));
   }
   resize() {
@@ -110,6 +114,7 @@ class ArenaScene {
         Object.assign(this.drag, p);
       }
       this.pointer = p;
+      this.movedAt = performance.now();
       this.wake();
     };
     const release = e => {
@@ -137,10 +142,10 @@ class ArenaScene {
       this.idleAt = performance.now() + 2500;
       this.wake();
     };
-    // 視窗失焦一分鐘後停畫，把處理器留給訓練。
-    window.addEventListener("blur", () => { this.blurred = performance.now(); });
-    window.addEventListener("focus", () => { this.blurred = null; this.wake(); });
-    c.addEventListener("pointerenter", () => { this.blurred = null; this.wake(); });
+    // 視窗不在前面時放慢，把資源留給訓練。
+    window.addEventListener("blur", () => { this.blurred = true; });
+    window.addEventListener("focus", () => { this.blurred = false; this.wake(); });
+    c.addEventListener("pointerenter", () => this.wake());
   }
 
   /* ---------- 幾何 ---------- */
@@ -220,13 +225,16 @@ class ArenaScene {
   tick(now) {
     this.raf = 0;
     if (!this.on) return;
-    // 平常每秒 20 張，操作或視角移動時 30 張。
-    if (this.last != null && now - this.last < (this.pointer || this.settling ? 32 : 48)) { this.wake(); return; }
+    // 操作或視角移動時每秒 30 張，平常 20 張；視窗不在前面或有訓練在跑時 4 張，
+    // 而且只在對局有新場面時畫、不自動轉動視角：每畫一次都會打斷顯示卡上的訓練。
+    const pace = now - this.movedAt < 1000 || this.drag || this.settling ? 32 : this.blurred || this.busy ? 250 : 48;
+    const wait = this.last == null ? 0 : pace - (now - this.last);
+    if (wait > 4) { clearTimeout(this.later); this.later = setTimeout(() => this.wake(), wait); return; }
     const dt = this.last == null ? 0 : Math.min(.1, (now - this.last) / 1000);
     this.last = now;
     const goal = VIEWS[this.mode], cam = this.cam, ease = this.moving ? 1 - Math.exp(-dt * 4.5) : 1;
     let settling = false;  // 視角還在移動
-    if (this.mode === "idle" && this.moving && !this.drag && now > this.idleAt) {
+    if (this.mode === "idle" && this.moving && !this.busy && !this.drag && now > this.idleAt) {
       cam.yaw += dt * TAU / 90;
       this.userPitch *= Math.exp(-dt * .35);
     }
@@ -243,9 +251,9 @@ class ArenaScene {
     this.draw(now);
     this.cost += (performance.now() - start - this.cost) * .1;
     this.view.drawn();
-    const asleep = this.blurred && now - this.blurred > 60000;
     this.settling = settling;
-    if (((this.moving || this.view.player.playing) && !asleep) || settling || this.drag) this.wake();
+    if (settling || this.drag) this.wake();
+    else if (this.view.player.playing || this.taps.length || (this.moving && !this.busy)) this.later = setTimeout(() => this.wake(), Math.max(0, pace - (performance.now() - now) - 4));
   }
 
   draw(now) {
@@ -468,7 +476,7 @@ class ArenaScene {
     else {
       const at = (a,b,c) => this.project(unit.x + a*r, y + b*r, unit.z + c*r);
       const top = at(0,1.25,0), low = at(0,-1,0), ring = [at(1,0,0),at(0,0,1),at(-1,0,0),at(0,0,-1)];
-      const image = this.plan && this.view.art(unit.name);
+      const image = this.named && this.view.art(unit.name);
       if (image) {
         // 俯視棋盤用卡圖，外框是陣營色。
         const [x, z] = at(0,0,0), half = 11 + r * 4, size = Math.min(image.naturalWidth, image.naturalHeight) * .86;
@@ -516,7 +524,7 @@ class ArenaScene {
     if (this.cam.zoom > .7) for (const [top, tower] of callouts) {
       this.callout(top, String(tower.hp), SIDE[tower.side], boxes, tower.hp / tower.max);
     }
-    if (this.plan) this.drawNames(boxes);
+    if (this.named) this.drawNames(boxes);
     return boxes;
   }
   drawNames(boxes) {
@@ -659,7 +667,7 @@ class MatchStrip {
     const mid = Math.round((h - 14) / 2) + .5, amp = mid - 8;
     ctx.strokeStyle = "#6a6a6a"; ctx.beginPath(); ctx.moveTo(16, mid); ctx.lineTo(w - 16, mid); ctx.stroke();
     ctx.fillStyle = "#a0a0a0";
-    if (!player.frames.length) { ctx.fillText("尚無示範對局", 16, h - 4); return; }
+    if (!player.frames.length) { ctx.fillText("尚無對局", 16, h - 4); return; }
     ctx.beginPath();
     for (let s = 0; s <= this.span; s += 5) {
       const x = Math.round(this.toX(s)) + .5, big = s % 30 === 0;
