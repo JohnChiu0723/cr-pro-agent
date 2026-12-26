@@ -604,6 +604,7 @@ class Engine:
             towers=dict(obs.towers),
             screen=obs.screen,
             own_deck=self.own_deck,
+            full_view=self.full_view,
         )
 
     def _gesture(self, state: GameState, action: ActionCommand, obs: Observation) -> Gesture | None:

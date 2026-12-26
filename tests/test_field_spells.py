@@ -44,3 +44,20 @@ def test_the_engine_shows_spells_only_when_asked():
     engine.full_view = True
     assert fly(0.4, 22) == ()
     assert fly(0.6, 19)[0].name == "fireball"
+
+
+def test_the_engine_tells_the_model_whether_it_gets_the_full_view():
+    from cr_agent.loop.engine import Observation
+    from test_just_played import PlaysGiant, RecordingDriver, engine_with
+
+    engine = engine_with(PlaysGiant(), RecordingDriver())
+    look = Observation(elapsed_s=1.0, own_elixir=5.0, hand=engine_hand())
+    assert engine._state_from(look).full_view is False
+    engine.full_view = True
+    assert engine._state_from(look).full_view is True
+
+
+def engine_hand():
+    from cr_agent.state.schemas import CardSlot
+
+    return tuple(CardSlot(i, None, 0, False) for i in range(4))
