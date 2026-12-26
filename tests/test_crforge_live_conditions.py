@@ -352,7 +352,7 @@ def test_measured_errors_match_the_frames_they_come_from():
         noise = VisionNoise(seed, NoiseConfig.measured())
         units = tuple(UnitState("knight", "troop", "enemy", 3. + 5 * i, 20., 1., track_id=i) for i in range(3))
         for look in range(40):
-            view = noise(GameState(elapsed_s=look / 4, phase="single", own_elixir=5., units=units,
+            view = noise(GameState(elapsed_s=look / 4, phase=1, own_elixir=5., units=units,
                                    hand=tuple(CardSlot(i, "knight", 3, True) for i in range(4)),
                                    opponent_elixir=ElixirInterval(0, 10), opponent_cycle=CycleState((), (), None, (), 8, {}, (), ()))).units
             real = [unit for unit in view if unit.track_id is not None]
