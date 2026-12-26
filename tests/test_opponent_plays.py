@@ -113,18 +113,29 @@ def test_pekka_the_opponent_cannot_afford_is_a_mini_pekka():
     assert [name for name, _ in found] == ["mini_pekka"]
 
 
-def spell(name, y, side):
-    return UnitState(name=name, category="spell_projectile", side=side, x=9.0, y=y, hp_ratio=None, track_id=1)
+def spell(name, y, side, category="spell_projectile"):
+    return UnitState(name=name, category=category, side=side, x=9.0, y=y, hp_ratio=None, track_id=1)
 
 
 def test_only_spells_flying_down_from_the_opponent_count():
-    def fly(name, ys, side="ally"):
+    def fly(name, ys, side="ally", category="spell_projectile"):
         counter = OpponentPlays()
-        return [n for i, y in enumerate(ys) for n in counter.spells(i * TICK, [spell(name, y, side)])]
+        return [n for i, y in enumerate(ys) for n in counter.spells(i * TICK, [spell(name, y, side, category)])]
 
     assert fly("arrows", [25, 22, 18, 12, 9]) == ["arrows"]
     assert fly("arrows", [9, 14, 20, 24]) == []
     assert fly("rocket", [13, 13, 12.5, 13], side="enemy") == []  # 塔倒時飛出的皇冠
+    # 偵測器把這幾種標成 unit，而且多半標成我方。
+    for name in ("goblin_barrel", "giant_snowball", "the_log", "barbarian_barrel"):
+        assert fly(name, [25, 21, 17, 12], category="unit") == [name]
+        assert fly(name, [17, 17, 17.2, 17], category="unit") == []
+
+
+def test_barrel_and_its_goblins_do_not_name_the_card_played_beside_them():
+    counter = OpponentPlays()
+    for i, y in enumerate([25, 21, 17, 12]):
+        assert counter.spells(i * TICK, [spell("goblin_barrel", y, "ally", "unit")]) == (["goblin_barrel"] if i == 1 else [])
+    assert "goblins" in counter._released
 
 
 def test_hut_behind_the_clock_is_named_even_when_only_its_goblins_are_detected():

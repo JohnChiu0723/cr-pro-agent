@@ -25,12 +25,15 @@ FRESH_S = 0.7
 # 牌名至少要認到這麼多次，而且佔時鐘旁所有新單位的一半，否則寧可記成「不知道是哪張」。
 MIN_SIGHTINGS, MIN_SHARE = 2, 0.5
 # 沒有時鐘、但確實是一張牌的單位。
-# 建築和它生出來的兵。
-RELEASES = {"tombstone": "skeletons", "goblin_hut": "spear_goblins"}
+# 建築或飛桶，和它們放出來的兵。
+RELEASES = {"tombstone": "skeletons", "goblin_hut": "spear_goblins", "goblin_barrel": "goblins"}
 NO_CLOCK = frozenset({"miner"})
 # 從國王塔飛出來的法術。偵測常把塔倒時的皇冠當火箭、聖水殘影當箭雨，那些都不會動；
-# 敵我也常標反。真的由對手放的一定往我方飛，也就是 y 變小。
-FLYING_SPELLS = frozenset({"arrows", "fireball", "rocket", "giant_snowball", "goblin_barrel"})
+# 敵我也常標反。真的由對手放的一定往我方飛，也就是 y 變小。滾木和野蠻人滾筒在地上滾，方向一樣。
+# 只看名字：偵測器把飛桶、雪球和滾木的類別標成 unit。
+FLYING_SPELLS = frozenset(
+    {"arrows", "fireball", "rocket", "giant_snowball", "goblin_barrel", "the_log", "barbarian_barrel"}
+)
 MIN_FLIGHT_TILES, SAME_FLIGHT_S = 3.0, 1.5
 _SKIP = frozenset({"tower_troop", "spell_projectile"})
 
@@ -83,7 +86,8 @@ class OpponentPlays:
         most_elixir 是對手此刻最多可能有幾滴。
         """
         now = float(elapsed_s)
-        enemies = [u for u in units if u.side == "enemy" and u.bbox is not None and u.category not in _SKIP]
+        enemies = [u for u in units if u.side == "enemy" and u.bbox is not None and u.category not in _SKIP
+                   and u.name not in FLYING_SPELLS]
         for unit in enemies:
             self.has_cage = self.has_cage or unit.name in ("goblin_cage", BRAWLER)
             self._released.add(RELEASES.get(unit.name, ""))
@@ -122,10 +126,13 @@ class OpponentPlays:
         return plays
 
     def spells(self, elapsed_s: float, units: Iterable[UnitState]) -> list[str]:
-        """這一幀確認是對手放的飛行法術。"""
+        """這一幀確認是對手放的飛行法術。
+
+        units 要給偵測器這一幀的原始結果：飛桶多半被標成我方，牌組過濾之後就不見了。
+        """
         now, found = float(elapsed_s), []
         for unit in units:
-            if unit.category != "spell_projectile" or unit.name not in FLYING_SPELLS:
+            if unit.name not in FLYING_SPELLS:
                 continue
             flight = self._flights.get(unit.name)
             if flight is None or now - flight[0] > SAME_FLIGHT_S:
@@ -133,6 +140,7 @@ class OpponentPlays:
             flight[0], flight[1] = now, max(flight[1], unit.y)
             if not flight[2] and flight[1] - unit.y >= MIN_FLIGHT_TILES:
                 flight[2] = True
+                self._released.add(RELEASES.get(unit.name, ""))
                 found.append(unit.name)
         return found
 

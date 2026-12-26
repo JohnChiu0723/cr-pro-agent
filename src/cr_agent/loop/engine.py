@@ -319,6 +319,7 @@ class Engine:
         # 落兵時鐘、手牌聖水和我方瓦基麗，都和單位偵測同時讀，不多花時間。
         # 別種尺寸的畫面沒有時鐘可比，照舊用單位軌計數。
         clocks = valkyries = brawlers = badges = None
+        seen: list[UnitState] = []
         if screen == "battle" and _phone_size(image):
             clocks = self._side_pool.submit(find_enemy_clocks, image)
             badges = self._side_pool.submit(find_badges, image)
@@ -362,7 +363,7 @@ class Engine:
             if badges is not None and self.calibration is not None:
                 detections = with_own_buildings(detections, self.just_played.standing(elapsed_s, self.calibration))
             deck_known = allowed_names(self.own_deck) is not None
-            units = [self._unit_from_detection(frame, det) for det in detections]
+            units = seen = [self._unit_from_detection(frame, det) for det in detections]
             faint = []
             if badges is not None:
                 if deck_known:
@@ -395,7 +396,12 @@ class Engine:
             by_clock = self.opponent_plays.update(
                 elapsed_s, clocks.result(), self._not_gone(tracked), most_elixir=self.belief.elixir_interval().high
             )
-            flying = self.opponent_plays.spells(elapsed_s, tracked)
+            # 我方的硬漢哥布林會被認成火箭，追蹤器才分得出來。
+            own_cage = CAGE in self.own_deck
+            flying = self.opponent_plays.spells(elapsed_s, [
+                *(unit for unit in seen if not (own_cage and unit.name == BRAWLER_READ_AS)),
+                *(unit for unit in tracked if own_cage and unit.name == BRAWLER_READ_AS),
+            ])
         detect_ms = (time.perf_counter() - detected) * 1000.0
         enemy_plays: list[tuple[str | None, bool | None]] = []
         projectiles: list[str] = []
