@@ -50,6 +50,16 @@ class LiveCardTests(unittest.TestCase):
         reader = LiveCardClassifier(DECK[:7] + ("no_picture_card",), Wrong())
         self.assertEqual(reader.identify(np.full((118, 108, 3), 90, np.uint8)), "rage")
 
+    def test_a_card_half_covered_by_the_elixir_shade_is_still_read(self):
+        deck = ("hog_rider", "skeletons", "cannon", "zap", "electro_spirit", "valkyrie", "fireball", "musketeer")
+        reader = LiveCardClassifier(deck, Wrong())
+        for name in deck:
+            card = cv2.imread(str(ROOT / "assets" / "live_cards" / f"{name}.png"))
+            gray = cv2.cvtColor(card, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            gray[:, : gray.shape[1] // 2] = 150 + gray[:, : gray.shape[1] // 2] * 0.35
+            view = np.repeat(gray.clip(0, 255).astype(np.uint8)[..., None], 3, 2)
+            self.assertEqual(reader.identify(view), name)
+
     def test_deck_argument(self):
         catalog = load_catalog(ROOT / "configs" / "cards.yaml")
         self.assertEqual(parse_deck(",".join(DECK), catalog), DECK)

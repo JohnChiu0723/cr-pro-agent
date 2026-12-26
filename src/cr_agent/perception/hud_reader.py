@@ -461,6 +461,9 @@ def build_card_classifier(
 
 # 只用 probe_02 訂定：空槽與轉場最高 0.49，冷卻中的灰階卡多在 0.5 以上。
 LIVE_CARD_SCORE_MIN = 0.55
+# 聖水不夠的牌被遮罩切成一亮一暗，直接比亮度會讀不到。去掉大片明暗、只比紋路就不受影響。
+# 17 場、2,121 張灰色的牌：認對的最高分中位 0.8、領先第二名 0.6；兩張牌疊在一起的多在 0.3 以下。
+RELIEF_SCORE_MIN, RELIEF_LEAD_MIN = 0.45, 0.25
 
 
 class LiveCardClassifier(CardClassifier):
@@ -509,8 +512,33 @@ class LiveCardClassifier(CardClassifier):
             if scores[name] >= LIVE_CARD_SCORE_MIN:
                 return name
         if len(self.templates) == 8:
-            return None  # 整副牌都有模板仍對不上：空槽、轉場或倒數遮住，不猜牌組外的卡。
+            return self._by_relief(image)  # 整副牌都有模板仍對不上：空槽、轉場或倒數遮住，不猜牌組外的卡。
         return self.fallback.identify(image)
+
+    def _by_relief(self, image) -> str | None:
+        import cv2
+
+        rgb = as_rgb_array(image)
+        if rgb is None or rgb.shape[0] < 8 or rgb.shape[1] < 8:
+            return None
+        view = _relief(cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), self.SIZE, interpolation=cv2.INTER_AREA))
+        ranked = sorted(
+            ((float(cv2.matchTemplate(view, _relief(tmpl), cv2.TM_CCOEFF_NORMED).max()), name)
+             for name, tmpl in self.templates.items()), reverse=True,
+        )
+        if ranked[0][0] >= RELIEF_SCORE_MIN and ranked[0][0] - ranked[1][0] >= RELIEF_LEAD_MIN:
+            return ranked[0][1]
+        return None
+
+
+def _relief(gray):
+    """每一小塊都減掉平均、除以對比，只留下紋路。"""
+    import cv2
+    import numpy as np
+
+    values = np.asarray(gray, np.float32)
+    detail = values - cv2.GaussianBlur(values, (0, 0), 2.5)
+    return detail / (np.sqrt(cv2.GaussianBlur(detail * detail, (0, 0), 2.5)) + 4.0)
 
 
 class HudReader:
