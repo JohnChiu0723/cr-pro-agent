@@ -34,6 +34,8 @@ class NoiseConfig:
     unit_mistaken_prob: float = 0.
     confusion_groups: tuple[tuple[str, ...], ...] = _CONFUSIONS
     unit_hp_missing_prob: float = 0.12
+    # Per look, an enemy that is not there starts to be seen, for one look up to a second.
+    unit_invented_prob: float = 0.
     enemy_elixir_drift_std_per_sqrt_second: float = 0.11
     enemy_elixir_max_bias: float = 1.8
     # Live play charges an opponent's card only once it is recognized, up to this many seconds late, or never.
@@ -59,6 +61,18 @@ class NoiseConfig:
                    enemy_play_delay_s=2., enemy_play_lapse_prob=.02)
 
     @classmethod
+    def measured(cls) -> NoiseConfig:
+        """From 60 frames of 5 hog matches on 2026-12-26 (4 won), enemies counted by eye.
+
+        13 of 140 enemies were missed (4.6 to 14.3%), 3 of the 127 others had a wrong name, 8 of 135
+        readings were nobody. A recognized unit drops out of 2.0% of looks. The median position error
+        was .38 tiles, .32 per axis, which includes the error of reading the frames by eye. How long
+        an invented unit lasts was not measured. The opponent's elixir is as in ``live``.
+        """
+        return replace(cls.live(), unit_miss_prob=.02, burst_start_prob=0, unit_lost_prob=.075,
+                       unit_mistaken_prob=.03, position_std_tiles=.32, unit_invented_prob=.05)
+
+    @classmethod
     def disabled(cls) -> NoiseConfig:
         return cls(
             unit_miss_prob=0, burst_start_prob=0, position_std_tiles=0,
@@ -71,7 +85,7 @@ class NoiseConfig:
         probabilities = (
             self.unit_miss_prob, self.burst_start_prob, self.unit_label_error_prob,
             self.unit_hp_missing_prob, self.hand_slot_missing_prob, self.unit_lost_prob, self.unit_mistaken_prob,
-            self.enemy_play_lapse_prob,
+            self.unit_invented_prob, self.enemy_play_lapse_prob,
         )
         scales = (
             self.position_std_tiles, self.enemy_elixir_drift_std_per_sqrt_second,
@@ -107,6 +121,7 @@ class VisionNoise:
         self._rng = Random(seed)
         self._remaining: dict[tuple[str, int], int] = {}
         self._fate: dict[tuple[str, int], str | None] = {}  # a lasting error: "" unseen, or the wrong name
+        self._invented: list[list] = []  # units that are not there, and for how many more looks
         self._last_elapsed: float | None = None
         self._elixir_bias = 0.0
         self._enemy_elixir: float | None = None
@@ -158,7 +173,17 @@ class VisionNoise:
                 name = rng.choice(alternatives)
             hp = None if rng.random() < config.unit_hp_missing_prob else unit.hp_ratio
             visible.append(replace(unit, x=x, y=y, name=name, hp_ratio=hp))
-        return tuple(visible)
+        return tuple(visible) + (self._inventions(units) if config.unit_invented_prob else ())
+
+    def _inventions(self, units: tuple[UnitState, ...]) -> tuple[UnitState, ...]:
+        """Copies of enemies on the board, somewhere else: a detector mistakes effects and scenery for troops."""
+        rng = self._rng
+        self._invented = [[unit, left - 1] for unit, left in self._invented if left > 1]
+        enemies = [unit for unit in units if unit.side == "enemy" and not unit.evolved and unit.velocity is None]
+        if enemies and rng.random() < self.config.unit_invented_prob:
+            unit = replace(rng.choice(enemies), x=rng.uniform(1, 17), y=rng.uniform(2, 30), track_id=None, hp_ratio=None)
+            self._invented.append([unit, rng.randint(1, 4)])
+        return tuple(unit for unit, _ in self._invented)
 
     def _late_charges(self, elixir: float, elapsed: float) -> float:
         """How much the opponent still seems to have from plays that were not charged (yet)."""

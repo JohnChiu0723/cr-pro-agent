@@ -64,6 +64,19 @@ DECKS = (
 )
 # hog26.pt only knows hog cycle.
 HOG_DECKS = (DECKS[8], ("hog_rider", "musketeer", "cannon", "knight", "skeletons", "electro_spirit", "fireball", "zap"))
+# Paper 2, from 2026-12-26: the account as it was in its live matches, with the errors measured there. Its
+# scores are never compared with those of paper 1.
+#   hog: 11 live matches of that day, 5 won. Towers 7, opponents 1 (2 times) or 2 (9 times) levels higher.
+#   giant: 64 live matches of 2026-12-25, 37 won. Towers 5, opponents mostly 2 or 3 levels higher; the card
+#   levels are those of the evening before, so they may be a little low.
+PAPERS = {
+    "hog": (("hog_rider", "skeletons", "cannon", "zap", "fireball", "electro_spirit", "musketeer", "valkyrie"),
+            (7, 7, 8, 7, 6, 7, 6, 6), 7, 7),
+    "giant": (DECK, CARD_LEVELS, 5, 6),
+}
+# 5, 48 and 23 of the 76 live matches of those two days whose lead is known and at least 1.
+PAPER_LEADS = (1, 2, 3), (5, 48, 23)
+VIEWS = ("measured", "clean")
 EPICS, EPIC_LEVEL = frozenset(("goblin_barrel", "witch", "skeleton_army", "baby_dragon", "pekka")), 6
 
 # (network, style). With 6 workers each one meets a single kind and loads a single opponent.
@@ -131,12 +144,45 @@ def battles(weights: Path, count: int = BATTLES) -> list[Game]:
     return games
 
 
+def paper(name: str, weights: Path, view: str = "measured", count: int = BATTLES) -> list[Game]:
+    """Paper 2 for one version. Both views play the same battles."""
+    deck, own, tower, king = PAPERS[name]
+    games = []
+    for index, spec in enumerate(evaluation_schedule(2 * count, SEED + 1000)[::2]):
+        rng = random.Random(f"paper-2-{index}")
+        turn, kind = divmod(index, len(KINDS))
+        network, style = KINDS[kind]
+        other = HOG_DECKS[turn // 2 % 2] if network == "hog26" else DECKS[turn % len(DECKS)]
+        lead = rng.choices(*PAPER_LEADS)[0]
+        cards = tuple(max(tower + lead + rng.choices((-1, 0, 1), (.3, .5, .2))[0], EPIC_LEVEL if card in EPICS else 1)
+                      for card in other)
+        group = f"{network}{'' if style == SELF else ' ' + style}|lead {lead}"
+        if style == "one_lane":
+            style = rng.choice(tuple(LANES))
+        games.append(Game(index + 1, 0, (turn + turn // len(DECKS)) % 2, spec.seed, deck, other, weights,
+                          MODELS / f"{network}.pt", style, group,
+                          levels=(Levels(tower, own, king), Levels(tower + lead, cards)), noise=(view != "clean", False)))
+    return games
+
+
+def paper_fingerprint(name: str) -> str:
+    """The same for both views, whose battles are compared with each other."""
+    engine = (duel.TABLES / "build.properties").read_text(encoding="utf-8", errors="replace")
+    games = [(g.pair, g.seat, g.seed, g.deck, g.other, g.b.name, g.style, [asdict(side) for side in g.levels])
+             for g in paper(name, Path("version.pt"))]
+    parts = [2, games, asdict(CONDITIONS), asdict(NoiseConfig.measured()), duel.DECISION_TICKS, engine,
+             {network: _digest(MODELS / f"{network}.pt") for network, _ in KINDS}]
+    return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
+
+
 def fingerprint() -> str:
     """Identify everything about the exam except who sits it."""
     engine = (duel.TABLES / "build.properties").read_text(encoding="utf-8", errors="replace")
     games = [(g.pair, g.seat, g.seed, g.deck, g.other, g.b.name, g.style, [asdict(side) for side in g.levels], g.noise)
              for g in battles(Path("version.pt"))]
-    parts = [VERSION, games, asdict(CONDITIONS), asdict(NoiseConfig.live()), duel.DECISION_TICKS, engine,
+    live = asdict(NoiseConfig.live())
+    del live["unit_invented_prob"]  # Newer than this exam and zero in it.
+    parts = [VERSION, games, asdict(CONDITIONS), live, duel.DECISION_TICKS, engine,
              {name: _digest(MODELS / f"{name}.pt") for name, _ in KINDS}]
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
@@ -161,15 +207,16 @@ def compare(new, old) -> dict:
     return result
 
 
-def sit(weights: Path, args, exam: str) -> dict:
+def sit(weights: Path, args, exam: str, view: str | None = None) -> dict:
     """Play the battles that this version has not played yet and return its report."""
     sees = weights in args.see_levels
-    out = args.out_dir / f"{_digest(weights)[:12]}{'-sees-levels' if sees else ''}{'-full-view' if weights in args.full_view else ''}.json"
+    out = args.out_dir / f"{_digest(weights)[:12]}{'-sees-levels' if sees else ''}{'-full-view' if weights in args.full_view else ''}{f'-{view}' if view else ''}.json"
     report = json.loads(out.read_text(encoding="utf-8")) if out.is_file() else {"fingerprint": exam, "rows": []}
     if report["fingerprint"] != exam:
         raise ValueError(f"{out} belongs to another exam; choose a new --out-dir")
     done = {row["pair"] for row in report["rows"]}
-    todo = [game for game in battles(weights, args.pairs) if game.pair not in done]
+    sheet = paper(args.paper, weights, view, args.pairs) if view else battles(weights, args.pairs)
+    todo = [game for game in sheet if game.pair not in done]
     if todo:
         start = perf_counter()
         rows, _ = run({"exam": todo}, args)
@@ -188,6 +235,9 @@ def main(argv=None):
                    help="which versions learned to see tower levels, besides those next to a view.json")
     p.add_argument("--full-view", type=Path, nargs="+", default=[], metavar="CHECKPOINT",
                    help="which versions learned with train_ppo --full-view")
+    p.add_argument("--paper", choices=tuple(PAPERS), help="paper 2 with this deck instead of the first exam")
+    p.add_argument("--views", choices=VIEWS, nargs="+", default=["measured"],
+                   help="paper 2: with the errors measured in live matches, without any, or both to see their cost")
     p.add_argument("--minutes", type=float, help="stop each version after this long; run again to finish it")
     p.add_argument("--workers", type=int, default=6)
     p.add_argument("--envs", type=int, default=48, help="battles per worker")
@@ -211,17 +261,19 @@ def main(argv=None):
     args.first_look, args.look_every = args.pairs, args.pairs
     args.out_dir.mkdir(parents=True, exist_ok=True)
 
-    exam, summary, first = fingerprint(), [], None
-    for path in versions:
-        rows = sit(path, args, exam)["rows"]
+    if args.paper:
+        args.noise_kind = "measured"
+    exam, summary, first = paper_fingerprint(args.paper) if args.paper else fingerprint(), [], None
+    for path, view in ((path, view) for path in versions for view in (dict.fromkeys(args.views) if args.paper else (None,))):
+        rows = sit(path, args, exam, view)["rows"]
         first = first or rows
         found = {name: sum(map(score, valid)) / len(valid) for name, part in by_factor(rows).items()
                  if (valid := [row for row in part if score(row) is not None])}
         whole = summarize(rows, SEED)
-        summary.append({"weights": str(path), "complete": len(rows) == args.pairs, "score": found, "against_first": None
+        summary.append({"weights": str(path), "view": view, "complete": len(rows) == args.pairs, "score": found, "against_first": None
                         if rows is first else compare(rows, first),
                         **{key: whole[key] for key in ("valid_games", "faults", "stats_by_side")}})
-        print(f"[exam] {path.parent.name}/{path.stem}: {found.get('all', 0):.1%} of {whole['valid_games']} battles"
+        print(f"[exam] {path.parent.name}/{path.stem}{f' ({view})' if view else ''}: {found.get('all', 0):.1%} of {whole['valid_games']} battles"
               f"{'' if summary[-1]['complete'] else ' (not finished)'}", flush=True)
         for name, gain in (summary[-1]["against_first"] or {}).items():
             if gain["pairs"]:

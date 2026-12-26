@@ -148,3 +148,17 @@ def test_a_version_with_a_view_file_sees_tower_levels(tmp_path):
     plain, seeing = (tmp_path / name / "policy.pt" for name in ("plain", "seeing"))
     assert arena.sees_levels((plain, seeing)) == {seeing}
     assert arena.sees_levels((plain, seeing), {plain}) == {plain, seeing}
+
+
+@pytest.mark.parametrize("name", exam.PAPERS)
+def test_second_paper_is_the_live_account_in_both_views(name):
+    games, clean = exam.paper(name, ME), exam.paper(name, ME, "clean")
+    assert exam.paper(name, ME, count=100) == games[:100]
+    assert len({game.seed for game in games}) == len(games) == exam.BATTLES
+    assert not {game.seed for game in games} & {game.seed for game in exam.battles(ME)}
+    assert all(game.noise == (True, False) for game in games) and not any(any(game.noise) for game in clean)
+    assert [(g.seed, g.seat, g.other, g.style, g.levels) for g in games] == [
+        (g.seed, g.seat, g.other, g.style, g.levels) for g in clean]
+    leads = Counter(game.levels[1].tower - game.levels[0].tower for game in games)
+    assert set(leads) == {1, 2, 3} and 1.9 < sum(lead * n for lead, n in leads.items()) / len(games) < 2.6
+    assert Counter(game.seat for game in games) == {0: exam.BATTLES // 2, 1: exam.BATTLES // 2}

@@ -273,7 +273,8 @@ class Match:
         self.own_deck = tuple(own_deck)
         self.other_deck = tuple(other_deck)
         self.rng = np.random.default_rng(seed)
-        config = NoiseConfig.live() if settings.get("live_noise") else NoiseConfig()
+        kind = settings.get("live_noise")
+        config = NoiseConfig.measured() if kind == "measured" else NoiseConfig.live() if kind else NoiseConfig()
         self.noise = [VisionNoise(seed * 2 + i, config) if settings["vision_noise"] and
                       (i == seat or settings["opponent_noise"]) else None for i in range(2)]
         self.buttons = focus is not None and focus.slotted  # Whether the policies may use abilities.

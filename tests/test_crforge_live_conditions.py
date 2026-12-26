@@ -341,3 +341,23 @@ def test_an_opponents_play_is_charged_late_or_never():
     never = errors(enemy_play_lapse_prob=1.)
     assert never[60] == pytest.approx(min(4, 10 - (8 + 20 * .25 / 2.8 - 4 + 40 * .25 / 2.8)), abs=.2)
     assert never[-1] == 0  # both stand at ten elixir
+
+
+def test_measured_errors_match_the_frames_they_come_from():
+    from cr_agent.state.schemas import CardSlot, CycleState, ElixirInterval, GameState, UnitState
+    from training.crforge_rl.vision_noise import NoiseConfig, VisionNoise
+
+    missed = wrong = invented = seen = 0
+    for seed in range(400):
+        noise = VisionNoise(seed, NoiseConfig.measured())
+        units = tuple(UnitState("knight", "troop", "enemy", 3. + 5 * i, 20., 1., track_id=i) for i in range(3))
+        for look in range(40):
+            view = noise(GameState(elapsed_s=look / 4, phase="single", own_elixir=5., units=units,
+                                   hand=tuple(CardSlot(i, "knight", 3, True) for i in range(4)),
+                                   opponent_elixir=ElixirInterval(0, 10), opponent_cycle=CycleState((), (), None, (), 8, {}, (), ()))).units
+            real = [unit for unit in view if unit.track_id is not None]
+            missed, wrong = missed + 3 - len(real), wrong + sum(unit.name != "knight" for unit in real)
+            invented, seen = invented + len(view) - len(real), seen + len(view)
+    assert .07 < missed / 48000 < .12  # 9.3% live
+    assert .015 < wrong / (48000 - missed) < .05  # 2.4%
+    assert .03 < invented / seen < .09  # 5.9%

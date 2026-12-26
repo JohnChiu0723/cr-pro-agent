@@ -299,7 +299,7 @@ def _play(args, name, games, results, stop, stack):
             levels = order(*sampler.sample_account(random.Random(f"levels-{game.seed}"), focus.levels, cache(other),
                                                    tower=focus.tower, king=focus.king,
                                                    gaps=focus.gaps or (LIVE_GAPS if game.live else GAPS)))
-        view = {"vision_noise": any(game.noise), "opponent_noise": game.noise[1], "live_noise": True, "see_levels": True}
+        view = {"vision_noise": any(game.noise), "opponent_noise": game.noise[1], "live_noise": getattr(args, "noise_kind", True), "see_levels": True}
         match.reset("arena", None, game.seat, game.seed, game.deck, other, view,
                     levels=levels, reactions=args.conditions.reactions(game.seed), focus=focus)
         for side, path in enumerate(order(game.a, game.b)):
