@@ -1,3 +1,5 @@
+import pytest
+
 from cr_agent.perception.field_spells import FieldSpells
 from cr_agent.state.schemas import UnitState
 
@@ -16,7 +18,91 @@ def test_flying_spells_are_shown_once_they_move_with_the_side_they_come_from():
     assert again.track_id == barrel.track_id < 0
     spells.reset()
     spells.update(0.0, [seen("the_log", 4, 14, "enemy")])
-    assert spells.update(0.2, [seen("the_log", 4, 14.7, "enemy")])[0].side == "ally"
+    assert spells.update(0.2, [seen("the_log", 4, 14.7, "enemy")]) == ()  # 往上滾的是自己的，另外算
+
+
+def arena():
+    from cr_agent.state.tables import load_arena
+
+    return load_arena("configs/arena_calibration.yaml")
+
+
+def on_screen(name, target, since):
+    """對手的法術起飛 since 秒後，看起來在哪一格。"""
+    from math import hypot
+
+    from cr_agent.perception.spell_flight import ARC, SPEED
+
+    (rise, fall), far = ARC[name], hypot(target[0] - 9, target[1] - 29)
+    lasts = far / SPEED[name]
+    part = since / lasts
+    ground = 9 + (target[0] - 9) * part, 29 + (target[1] - 29) * part
+    px, py = arena().arena_to_screen(*ground)
+    return ground, arena().screen_to_arena(px, py - rise * (1 - part) - fall / 2 * since * (lasts - since))
+
+
+@pytest.mark.parametrize("name", ["goblin_barrel", "fireball"])
+@pytest.mark.parametrize("target", [(3.5, 6.5), (14.5, 5.5), (11.5, 11.5)])
+def test_a_flight_is_shown_on_the_ground_below_it(name, target):
+    spells, at = FieldSpells(), 0.15
+    ground, seen_at = on_screen(name, target, at)
+    assert abs(seen_at[1] - ground[1]) > 2
+    assert spells.update(at, [seen(name, *seen_at)], calibration=arena()) == ()
+    for at in (0.4, 0.65, 0.9, 1.15):
+        ground, seen_at = on_screen(name, target, at)
+        (spell,) = spells.update(at, [seen(name, *seen_at)], calibration=arena())
+        assert spell.side == "enemy" and spell.velocity[1] < 0
+    assert abs(spell.x - ground[0]) < 0.6 and abs(spell.y - ground[1]) < (1.2 if target[1] < 9 else 1.8)
+
+
+def test_an_explosion_is_not_a_flight_and_our_own_is_left_to_the_play():
+    spells = FieldSpells()
+    for i in range(4):
+        assert spells.update(i * 0.25, [seen("fireball", 4, 8)], calibration=arena()) == ()
+    spells.reset()
+    for i in range(4):
+        assert spells.update(i * 0.25, [seen("fireball", 5, 12 + 2 * i)], lambda name: True, arena()) == ()
+
+
+def test_our_own_flight_follows_the_simulator():
+    from cr_agent.perception.spell_flight import own_flight
+
+    # 放下幾秒後的位置，12/27 從模擬器抄下來。
+    for name, target, looks in (
+        ("fireball", (3.5, 22.5), {1.5: (7.38, 8.77), 2.5: (4.12, 20.31)}),
+        ("rocket", (3.5, 25.5), {1.5: (8.17, 6.39), 4.25: (3.6, 25.08)}),
+        ("giant_snowball", (9.5, 12.5), {1.5: (9.42, 10.98)}),
+        ("goblin_barrel", (14.5, 22.5), {2.5: (12.24, 14.52)}),
+        ("the_log", (3.5, 13.5), {1.75: (3.5, 14.7), 3.75: (3.5, 22.7)}),
+        ("barbarian_barrel", (3.5, 13.5), {2.5: (3.5, 17.7)}),
+        ("arrows", (3.5, 22.5), {1.5: (6.25, 15.62)}),
+    ):
+        for age, (x, y) in looks.items():
+            spell = own_flight(name, *target, age)
+            assert (spell.side, spell.category) == ("ally", "spell_projectile")
+            slack = 0.8 if name == "arrows" else 0.35  # 箭雨是散開的一片，只求差不多
+            assert abs(spell.x - x) < slack and abs(spell.y - y) < slack, (name, age, spell.x, spell.y)
+        assert own_flight(name, *target, 1.3) is None and own_flight(name, *target, 6.0) is None
+    assert own_flight("fireball", 3.5, 22.5, 2.75) is None  # 模擬裡這時已經落地
+    assert own_flight("zap", 3.5, 22.5, 1.5) is None
+
+
+def test_the_engine_shows_our_fireball_once_and_only_if_the_game_took_it():
+    from cr_agent.state.schemas import CardSlot
+    from test_just_played import HAND, REGEN, PlaysGiant, RecordingDriver, engine_with
+
+    for taken in (True, False):
+        engine = engine_with(PlaysGiant(), RecordingDriver())
+        engine.full_view = True
+        card = CardSlot(0, "fireball", 4, True)
+        engine.claims.remember(10.0, "ally", "fireball", 3.5, 22.5, counted=True)
+        engine.just_played.note(10.0, card, 7.0)
+        engine.just_played.cast(10.0, card, 3.5, 22.5)
+        hand = (CardSlot(0, "zap", 2, True) if taken else card, *HAND[1:])
+        engine.just_played.correct(10.3, 3.1 if taken else 7.0, hand, REGEN)
+        engine.just_played.correct(11.4, 3.3 if taken else 7.5, hand, REGEN)
+        shown = [engine._spells_on_field(11.4 + i / 4, [seen("fireball", 7 - i, 12 + 3 * i)]) for i in range(5)]
+        assert [len(look) for look in shown] == ([0, 1, 1, 1, 1] if taken else [0] * 5)
 
 
 def test_a_walking_or_still_look_alike_is_not_a_spell():

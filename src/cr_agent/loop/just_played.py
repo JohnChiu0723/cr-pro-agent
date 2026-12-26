@@ -11,6 +11,7 @@ from dataclasses import dataclass, replace
 from math import floor, hypot
 
 from cr_agent.perception.detector import Detection
+from cr_agent.perception.spell_flight import own_flight
 from cr_agent.state.schemas import CardSlot, UnitState
 
 # 牌放下後 0.3 秒內，畫面都已經扣好。超過這麼久還對不上，代表遊戲沒收這張牌，改信畫面。
@@ -58,6 +59,20 @@ class _Placed:
     badges: int = 0
 
 
+@dataclass
+class _Cast:
+    at: float
+    card: CardSlot
+    x: float
+    y: float
+    track_id: int
+    taken: bool = False
+
+
+# 最慢的火箭飛到最遠要 4.7 秒。
+FLIGHT_OVER_S = 6.0
+
+
 class JustPlayed:
     def __init__(self) -> None:
         self._left: float | None = None  # 推算的聖水；None 代表畫面已經可信
@@ -65,12 +80,15 @@ class JustPlayed:
         self._slots: dict[int, tuple[str, float]] = {}
         self._placed: list[_Placed] = []
         self._buildings: list[_Placed] = []
+        self._casts: list[_Cast] = []
+        self._next_cast = -1_000_000  # 不會和偵測到的法術撞號
 
     def clear(self) -> None:
         self._left = None
         self._slots.clear()
         self._placed.clear()
         self._buildings.clear()
+        self._casts.clear()
 
     def note(self, now: float, card: CardSlot, elixir: float, units: tuple[UnitState, ...] = ()) -> None:
         """牌在 now 放下。elixir 是放下那一刻、還沒扣的聖水，units 是落地時會站在場上的單位。"""
@@ -81,6 +99,16 @@ class JustPlayed:
             self._placed.append(_Placed(now, card, units))
             if units[0].category == "building":
                 self._buildings = [play for play in self._buildings if now - play.at < 60.0] + [self._placed[-1]]
+
+    def cast(self, now: float, card: CardSlot, x: float, y: float) -> None:
+        """這張法術在 now 放下，打向 (x, y)。"""
+        self._casts.append(_Cast(now, card, x, y, self._next_cast))
+        self._next_cast -= 1
+
+    def flying(self, now: float) -> tuple[UnitState, ...]:
+        """自己還在飛、還在滾的法術。位置照遊戲規則算，不靠偵測器。"""
+        found = (own_flight(c.card.name, c.x, c.y, now - c.at, c.track_id) for c in self._casts if c.taken)
+        return tuple(unit for unit in found if unit is not None)
 
     def correct(
         self, now: float, elixir: float, hand: tuple[CardSlot, ...], regen_per_s: float
@@ -108,13 +136,18 @@ class JustPlayed:
 
     def _settle(self, now: float, hand: tuple[CardSlot, ...], caught_up: bool) -> None:
         """聖水扣了，或那一格換成別張牌，才算遊戲收下。沒收的牌不會有兵。"""
+        self._placed = self._accepted(self._placed, now, hand, caught_up)
+        self._casts = [c for c in self._accepted(self._casts, now, hand, caught_up) if now - c.at <= FLIGHT_OVER_S]
+
+    @staticmethod
+    def _accepted(plays: list, now: float, hand: tuple[CardSlot, ...], caught_up: bool) -> list:
         kept = []
-        for play in self._placed:
+        for play in plays:
             there = next((card.name for card in hand if card.index == play.card.index), None)
             play.taken = play.taken or caught_up or there not in (None, play.card.name)
             if play.taken or now <= play.at + SHOWS_BY_S:
                 kept.append(play)
-        self._placed = kept
+        return kept
 
     def landed(self, now: float) -> list[UnitState]:
         """已經落地、還站在落點上的單位。"""

@@ -63,6 +63,8 @@ REJECT_CONFIRM_S = 1.2
 REJECT_BAN_S = 8.0
 # 自己放的法術這麼久以內看到同名投射物，算自己的。
 OWN_SPELL_S = 4.0
+# 自己的法術從按下到飛完、炸完，偵測器讀到的都不算對手的。
+OWN_FLIGHT_S = 5.5
 # 範圍法術最久的（毒藥、墓園）約十秒。
 OWN_AREA_S = 11.0
 # 建築占 3x3 格，偵測框的下緣是占地的前緣，中心還要再往後這麼多格。
@@ -277,6 +279,9 @@ class Engine:
                         min(10.0, state.own_elixir + regen * waited),
                         self._landing(card.name, float(action.target_x), float(action.target_y)),
                     )
+                    if card.name and self._is_spell(card.name):
+                        self.just_played.cast(
+                            obs.elapsed_s + waited, card, float(action.target_x), float(action.target_y))
             except Exception as error:
                 if self.on_execution_failure is not None:
                     try:
@@ -498,8 +503,11 @@ class Engine:
                 x, y = self.calibration.screen_to_arena((left + width / 2) * 720, (top + height / 2) * 1280)
                 unit = replace(unit, x=x, y=y)
             centred.append(unit)
-        return self.field_spells.update(
-            elapsed_s, centred, lambda name: self.claims.played_recently("ally", name, elapsed_s, OWN_AREA_S)
+        return self.just_played.flying(elapsed_s) + self.field_spells.update(
+            elapsed_s, centred,
+            lambda name: self.claims.played_recently(
+                "ally", name, elapsed_s, OWN_FLIGHT_S if name in FLYING_SPELLS else OWN_AREA_S),
+            self.calibration,
         )
 
     def _moved(self, unit: UnitState, dx: float, dy: float) -> UnitState:
