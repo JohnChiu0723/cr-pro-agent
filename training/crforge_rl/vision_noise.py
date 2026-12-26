@@ -6,6 +6,7 @@ from dataclasses import dataclass, replace
 from math import isfinite, sqrt
 from random import Random
 
+from cr_agent.policy import spell_view
 from cr_agent.state.schemas import CardSlot, GameState, TowerState, UnitState
 
 
@@ -19,6 +20,15 @@ _CONFUSIONS = (
     ("baby_dragon", "inferno_dragon", "electro_dragon", "skeleton_dragons"),
     ("cannon", "tesla", "inferno_tower", "bomb_tower"),
 )
+
+# What live play makes of card spells, from the 92 matches up to 2026-12-27. The detector has no class for the first
+# three. The next three were almost never seen before they landed: an enemy fireball once in 22 looks that show
+# one in the air. The share of casts seen at all was not counted; one in five also keeps the policy used to them.
+_NEVER_READ = frozenset({"void", "vines", "goblin_curse"})
+_HARD_TO_READ = frozenset({"fireball", "rocket", "arrows"})
+_HARD_LOST, _FLYING_LOST = .8, .2
+# Left after correcting for the height of a flight; an estimate.
+_FLIGHT_OFFSET_STD_TILES = 1.
 
 
 @dataclass(frozen=True)
@@ -38,6 +48,8 @@ class NoiseConfig:
     unit_hp_missing_prob: float = 0.12
     # Per look, an enemy that is not there starts to be seen, for one look up to a second.
     unit_invented_prob: float = 0.
+    # Card spells, for versions with the full view, are missed as often as in live play. Our own are known from the play.
+    spells_as_live: bool = False
     enemy_elixir_drift_std_per_sqrt_second: float = 0.11
     enemy_elixir_max_bias: float = 1.8
     # Live play charges an opponent's card only once it is recognized, up to this many seconds late, or never.
@@ -74,7 +86,8 @@ class NoiseConfig:
         How long an invented unit lasts was not measured. The opponent's elixir is as in ``live``.
         """
         return replace(cls.live(), unit_miss_prob=.013, burst_start_prob=.017, burst_max_frames=5, unit_lost_prob=.025,
-                       unit_mistaken_prob=.03, position_std_tiles=.03, position_offset_std_tiles=.32, unit_invented_prob=.05)
+                       unit_mistaken_prob=.03, position_std_tiles=.03, position_offset_std_tiles=.32, unit_invented_prob=.05,
+                       spells_as_live=True)
 
     @classmethod
     def disabled(cls) -> NoiseConfig:
@@ -126,6 +139,7 @@ class VisionNoise:
         self._remaining: dict[tuple[str, int], int] = {}
         self._fate: dict[tuple[str, int], str | None] = {}  # a lasting error: "" unseen, or the wrong name
         self._offset: dict[tuple[str, int], tuple[float, float]] = {}
+        self._flights: dict[tuple[str, object], tuple[float, float] | None] = {}  # enemy spells: None unseen, or the offset
         self._invented: list[list] = []  # units that are not there, and for how many more looks
         self._last_elapsed: float | None = None
         self._elixir_bias = 0.0
@@ -145,8 +159,30 @@ class VisionNoise:
             return self._rng.choice(others)
         return None
 
+    def _spells(self, units: tuple[UnitState, ...]) -> tuple[UnitState, ...]:
+        """The units without the spells that live play would not see, enemy flights a little off."""
+        rng, old, self._flights = self._rng, self._flights, {}
+        visible = []
+        for unit in units:
+            if unit.category == spell_view.FLYING and unit.side == "enemy":
+                key = (unit.name, unit.track_id)
+                if key not in old:
+                    lost = rng.random() < (_HARD_LOST if unit.name in _HARD_TO_READ else _FLYING_LOST)
+                    old[key] = None if lost else (rng.gauss(0, _FLIGHT_OFFSET_STD_TILES), rng.gauss(0, _FLIGHT_OFFSET_STD_TILES))
+                self._flights[key] = offset = old[key]
+                if offset is None:
+                    continue
+                unit = replace(unit, x=_clamp(unit.x + offset[0], 0, 17.999999), y=_clamp(unit.y + offset[1], 0, 31.999999))
+            # Live play tells a flight from an effect by its movement, which takes a second look.
+            if unit.name in _NEVER_READ and spell_view.is_spell(unit) or unit.category == spell_view.FLYING and unit.velocity is None:
+                continue
+            visible.append(unit)
+        return tuple(visible)
+
     def _units(self, units: tuple[UnitState, ...]) -> tuple[UnitState, ...]:
         config, rng = self.config, self._rng
+        if config.spells_as_live:
+            units = self._spells(units)
         old, self._remaining = self._remaining, {}
         visible = []
         for unit in units:
@@ -188,7 +224,7 @@ class VisionNoise:
         """Copies of enemies on the board, somewhere else: a detector mistakes effects and scenery for troops."""
         rng = self._rng
         self._invented = [[unit, left - 1] for unit, left in self._invented if left > 1]
-        enemies = [unit for unit in units if unit.side == "enemy" and not unit.evolved and unit.velocity is None]
+        enemies = [unit for unit in units if unit.side == "enemy" and not unit.evolved and not spell_view.is_spell(unit)]
         if enemies and rng.random() < self.config.unit_invented_prob:
             unit = replace(rng.choice(enemies), x=rng.uniform(1, 17), y=rng.uniform(2, 30), track_id=None, hp_ratio=None)
             self._invented.append([unit, rng.randint(1, 4)])

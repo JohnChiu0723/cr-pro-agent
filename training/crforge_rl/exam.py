@@ -170,7 +170,9 @@ def paper_fingerprint(name: str) -> str:
     engine = (duel.TABLES / "build.properties").read_text(encoding="utf-8", errors="replace")
     games = [(g.pair, g.seat, g.seed, g.deck, g.other, g.b.name, g.style, [asdict(side) for side in g.levels])
              for g in paper(name, Path("version.pt"))]
-    parts = [2, games, asdict(CONDITIONS), asdict(NoiseConfig.measured()), duel.DECISION_TICKS, engine,
+    errors = asdict(NoiseConfig.measured())
+    del errors["spells_as_live"]  # Newer than this paper; it touches only versions with the full view, and none had sat it.
+    parts = [2, games, asdict(CONDITIONS), errors, duel.DECISION_TICKS, engine,
              {network: _digest(MODELS / f"{network}.pt") for network, _ in KINDS}]
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()
 
@@ -181,7 +183,7 @@ def fingerprint() -> str:
     games = [(g.pair, g.seat, g.seed, g.deck, g.other, g.b.name, g.style, [asdict(side) for side in g.levels], g.noise)
              for g in battles(Path("version.pt"))]
     live = asdict(NoiseConfig.live())
-    for name in ("unit_invented_prob", "position_offset_std_tiles"):
+    for name in ("unit_invented_prob", "position_offset_std_tiles", "spells_as_live"):
         del live[name]  # Newer than this exam and zero in it.
     parts = [VERSION, games, asdict(CONDITIONS), live, duel.DECISION_TICKS, engine,
              {name: _digest(MODELS / f"{name}.pt") for name, _ in KINDS}]

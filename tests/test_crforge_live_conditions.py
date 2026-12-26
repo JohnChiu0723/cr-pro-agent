@@ -367,3 +367,34 @@ def test_measured_errors_match_the_frames_they_come_from():
     # A unit keeps its error instead of trembling around its true place.
     assert all(max(xs) - min(xs) < .4 for xs in shift.values())
     assert .28 < (sum(xs[0] ** 2 for xs in shift.values()) / len(shift)) ** .5 < .36
+
+
+def test_spells_are_missed_as_often_as_in_live_play():
+    from cr_agent.policy import spell_view
+    from cr_agent.state.schemas import CardSlot, CycleState, ElixirInterval, GameState, UnitState
+    from training.crforge_rl.vision_noise import NoiseConfig, VisionNoise
+
+    def casts(name, side="enemy", category=spell_view.FLYING, config=NoiseConfig.measured()):
+        """How many of 400 casts show at the third look, their mean error, and how many show at the first."""
+        first, errors = 0, []
+        for seed in range(400):
+            noise = VisionNoise(seed, config)
+            for look in range(3):
+                moving = (0., -4.) if look and category == spell_view.FLYING else None
+                spell = UnitState(name, category, side, 9., 20. - look, None, track_id=7, velocity=moving)
+                view = noise(GameState(elapsed_s=look / 4, phase=1, own_elixir=5., units=(spell,),
+                                       hand=tuple(CardSlot(i, "knight", 3, True) for i in range(4)),
+                                       opponent_elixir=ElixirInterval(0, 10),
+                                       opponent_cycle=CycleState((), (), None, (), 8, {}, (), ()))).units
+                assert len(view) <= 1  # nothing is made up from a spell
+                first += bool(view) and not look
+            errors += [abs(unit.x - 9.) for unit in view]
+        return len(errors), sum(errors) / max(1, len(errors)), first
+
+    for name in ("fireball", "rocket", "arrows"):
+        seen, error, first = casts(name)
+        assert 50 < seen < 105 and .5 < error < 1.2 and not first
+    assert 270 < casts("goblin_barrel")[0] < 340
+    assert casts("fireball", "ally")[0] > 350 and casts("fireball", "ally")[1] < .5
+    assert casts("void", category=spell_view.AREA)[0] == 0 and casts("poison", category=spell_view.AREA)[0] > 350
+    assert casts("fireball", config=NoiseConfig.live())[0] > 350
