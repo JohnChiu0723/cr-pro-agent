@@ -264,6 +264,10 @@ class Match:
         # What each seat sees of its own and the enemy's tower levels.
         self.tower_scales = [(1., 1.)] * 2 if levels is None or not settings.get("see_levels") else [
             (own.seen_from(own), enemy.seen_from(own)) for own, enemy in (levels, levels[::-1])]
+        # Who is told about spells in flight and the units that used to be left out. Versions that never learned
+        # with them (the base, an adopted one) keep the view they know.
+        self.full_view = [bool(settings.get("full_view")) and (i == seat or kind in ("current", "snapshot"))
+                          for i in range(2)]
         setups = {} if levels is None else {f"setup{i}": side.setup() for i, side in enumerate(levels)}
         self.game_seed = seed
         self.own_deck = tuple(own_deck)
@@ -293,7 +297,8 @@ class Match:
     def encode(self, side, names):
         v = self.vector
         state = convert_observation(v.observations[0, side], v.schema, names, self.seat_state[side],
-                                    self.tower_scales[side], v.masks[0, side][v.schema.first_ability:] if self.buttons else ())
+                                    self.tower_scales[side], v.masks[0, side][v.schema.first_ability:] if self.buttons else (),
+                                    full_view=self.full_view[side])
         if self.noise[side] is not None:
             state = self.noise[side](state)
         adapter = self.memory[side].adapter

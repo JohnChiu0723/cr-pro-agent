@@ -164,7 +164,7 @@ def compare(new, old) -> dict:
 def sit(weights: Path, args, exam: str) -> dict:
     """Play the battles that this version has not played yet and return its report."""
     sees = weights in args.see_levels
-    out = args.out_dir / f"{_digest(weights)[:12]}{'-sees-levels' if sees else ''}.json"
+    out = args.out_dir / f"{_digest(weights)[:12]}{'-sees-levels' if sees else ''}{'-full-view' if weights in args.full_view else ''}.json"
     report = json.loads(out.read_text(encoding="utf-8")) if out.is_file() else {"fingerprint": exam, "rows": []}
     if report["fingerprint"] != exam:
         raise ValueError(f"{out} belongs to another exam; choose a new --out-dir")
@@ -174,7 +174,7 @@ def sit(weights: Path, args, exam: str) -> dict:
         start = perf_counter()
         rows, _ = run({"exam": todo}, args)
         report["rows"] = sorted(report["rows"] + rows["exam"], key=lambda row: row["pair"])
-        report |= {"weights": str(weights), "sees_levels": sees, "seconds": report.get("seconds", 0) + perf_counter() - start}
+        report |= {"weights": str(weights), "sees_levels": sees, "full_view": weights in args.full_view, "seconds": report.get("seconds", 0) + perf_counter() - start}
         out.write_text(json.dumps(report, allow_nan=False) + "\n", encoding="utf-8")
     return report | {"rows": [row for row in report["rows"] if row["pair"] <= args.pairs]}
 
@@ -186,6 +186,8 @@ def main(argv=None):
     p.add_argument("--out-dir", type=Path, required=True, help="keeps one report per version; finished battles are not replayed")
     p.add_argument("--see-levels", type=Path, nargs="+", default=[], metavar="CHECKPOINT",
                    help="which versions learned to see tower levels, besides those next to a view.json")
+    p.add_argument("--full-view", type=Path, nargs="+", default=[], metavar="CHECKPOINT",
+                   help="which versions learned with train_ppo --full-view")
     p.add_argument("--minutes", type=float, help="stop each version after this long; run again to finish it")
     p.add_argument("--workers", type=int, default=6)
     p.add_argument("--envs", type=int, default=48, help="battles per worker")
@@ -197,6 +199,9 @@ def main(argv=None):
     named = {path.resolve() for path in args.see_levels}
     if not named <= set(versions):
         p.error("--see-levels names a checkpoint that is not examined")
+    args.full_view = frozenset(path.resolve() for path in args.full_view)
+    if not args.full_view <= set(versions):
+        p.error("--full-view names a checkpoint that is not examined")
     for path in versions:
         if not path.is_file():
             p.error(f"weights not found: {path}")

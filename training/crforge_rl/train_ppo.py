@@ -160,6 +160,8 @@ def _parser() -> argparse.ArgumentParser:
                         help="use the recognition errors measured in live matches (see vision_noise.py)")
     parser.add_argument("--see-levels", action="store_true",
                         help="give each side the towers' health at their levels, relative to its own cards")
+    parser.add_argument("--full-view", action="store_true",
+                        help="show the learner spells in flight and on the ground, and units left out until 2026-12-26")
     parser.add_argument("--opponent-noise", action="store_true", default=DEFAULTS["opponent_noise"])
     parser.add_argument("--kl-initial", type=float, default=DEFAULTS["kl_initial"])
     parser.add_argument("--kl-min", type=float, default=DEFAULTS["kl_min"])
@@ -217,6 +219,7 @@ def _build_settings(args: argparse.Namespace) -> dict:
         "delay_mix": args.delay_mix,
         "live_decks": args.live_decks,
         "see_levels": args.see_levels,
+        "full_view": args.full_view,
         "live_noise": args.live_noise,
         "vision_noise": args.vision_noise,
         "opponent_noise": args.opponent_noise,

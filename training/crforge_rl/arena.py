@@ -305,6 +305,7 @@ def _play(args, name, games, results, stop, stack):
         for side, path in enumerate(order(game.a, game.b)):
             if path not in args.see_levels:
                 match.tower_scales[side] = (1., 1.)  # This version learned with every tower at level 11.
+            match.full_view[side] = path in getattr(args, "full_view", ())
         match.game = game
         match.tally = [{"plays": 0, "elixir_at_play": 0.} for _ in range(2)]
         match.players = order(_Player(*loaded[game.a], SELF),
@@ -604,6 +605,8 @@ def main(argv=None):
                    help="our versions see the board with the recognition errors measured in live matches")
     p.add_argument("--see-levels", type=Path, nargs="+", default=[], metavar="CHECKPOINT",
                    help="which of the checkpoints learned to see tower levels, besides those next to a view.json")
+    p.add_argument("--full-view", type=Path, nargs="+", default=[], metavar="CHECKPOINT",
+                   help="which of the checkpoints learned with train_ppo --full-view")
     Conditions.add_arguments(p)
     args = p.parse_args(argv)
     args.conditions = Conditions.from_args(p, args)
@@ -634,6 +637,9 @@ def main(argv=None):
     if not named <= {args.weights, *args.also, *needed}:
         p.error("--see-levels names a checkpoint that does not play")
     args.see_levels = sees_levels((args.weights, *args.also, *needed), named)
+    args.full_view = frozenset(path.resolve() for path in args.full_view)
+    if not args.full_view <= {args.weights, *args.also, *needed}:
+        p.error("--full-view names a checkpoint that does not play")
     if not args.out.parent.is_dir() or args.out.suffix != ".json":
         p.error("--out must be a .json file in an existing directory")
     if reason := duel.engine_unavailable_reason():
@@ -676,7 +682,8 @@ def main(argv=None):
         "weights": str(args.weights), "weights_sha256": _digest(args.weights), "pairs_per_cell": args.pairs,
         "seed_offset": args.seed, "workers": args.workers, "envs_per_worker": args.envs, "level": LEVEL,
         "tower_level": TOWER_LEVEL, "conditions": asdict(args.conditions) | {"live_noise": args.live_noise},
-        "sees_levels": sorted(map(str, args.see_levels)), "decision_ticks": duel.DECISION_TICKS,
+        "sees_levels": sorted(map(str, args.see_levels)), "full_view": sorted(map(str, args.full_view)),
+        "decision_ticks": duel.DECISION_TICKS,
         "focus_deck": args.focus_deck if args.account else None,
         "seconds": perf_counter() - start,
         "results": results,
