@@ -181,7 +181,6 @@ def test_buildings_are_read_at_the_middle_of_their_tiles():
     cannon = engine._unit_from_detection(frame, box("cannon", "enemy", 342, 408, 75, 80))
     assert (cannon.x, cannon.y) == (pytest.approx(8.5, abs=0.05), pytest.approx(20.5, abs=0.3))
     # 部隊照舊用腳的位置。
-    engine.full_view = True
     ours, his = (engine._unit_from_detection(frame, box("hog_rider", side, 342, 408, 40, 80)) for side in ("ally", "enemy"))
     assert round(ours.y - his.y, 2) == 0.77  # 背對鏡頭的野豬，框底比所在的格子低
     knight = engine._unit_from_detection(frame, box("knight", "enemy", 342, 408, 40, 80))

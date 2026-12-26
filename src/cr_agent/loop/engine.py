@@ -72,7 +72,7 @@ BUILDING_FRONT = 1.16
 # 蝙蝠的位置取自框的中心，不是下緣，所以多修一點。
 FLYING_LIFT = {"minions": 0.7, "minion_horde": 0.7, "mega_minion": 0.0, "skeleton_dragons": 1.2, "bats": 1.4}
 # 我方野豬背對鏡頭，框底是豬的後腳，比所在的格子低。30 次落地等待時都低 0.7 到 0.8 格；敵方面向鏡頭，量起來沒有偏。
-# 和法術一起在 full_view 才修，現在的版本看到的不變。
+# 模擬裡模型看到的是真正的位置，所以每個版本都要修。
 OWN_FOOT_LOW = {"hog_rider": 0.77}
 # 一次出幾隻的牌，落地時各站在離落點多遠（格）。和模擬相同。
 LANDING_SPOTS = {1: ((0.0, 0.0),), 3: ((0.0, 0.58), (-0.5, -0.29), (0.5, -0.29))}
@@ -737,7 +737,7 @@ class Engine:
             y += BUILDING_FRONT
         elif air and category == "unit":
             y -= FLYING_LIFT.get(name, 1.0)
-        if self.full_view and det.side == "ally":
+        if det.side == "ally":
             y += OWN_FOOT_LOW.get(name, 0.0)
         hp = None
         image = getattr(frame, "image", None)
