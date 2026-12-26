@@ -348,6 +348,7 @@ def test_measured_errors_match_the_frames_they_come_from():
     from training.crforge_rl.vision_noise import NoiseConfig, VisionNoise
 
     missed = wrong = invented = seen = 0
+    shift = {}
     for seed in range(400):
         noise = VisionNoise(seed, NoiseConfig.measured())
         units = tuple(UnitState("knight", "troop", "enemy", 3. + 5 * i, 20., 1., track_id=i) for i in range(3))
@@ -356,8 +357,13 @@ def test_measured_errors_match_the_frames_they_come_from():
                                    hand=tuple(CardSlot(i, "knight", 3, True) for i in range(4)),
                                    opponent_elixir=ElixirInterval(0, 10), opponent_cycle=CycleState((), (), None, (), 8, {}, (), ()))).units
             real = [unit for unit in view if unit.track_id is not None]
+            for unit in real:
+                shift.setdefault((seed, unit.track_id), []).append(unit.x - 3 - 5 * unit.track_id)
             missed, wrong = missed + 3 - len(real), wrong + sum(unit.name != "knight" for unit in real)
             invented, seen = invented + len(view) - len(real), seen + len(view)
     assert .07 < missed / 48000 < .12  # 9.3% live
     assert .015 < wrong / (48000 - missed) < .05  # 2.4%
     assert .03 < invented / seen < .09  # 5.9%
+    # A unit keeps its error instead of trembling around its true place.
+    assert all(max(xs) - min(xs) < .4 for xs in shift.values())
+    assert .28 < (sum(xs[0] ** 2 for xs in shift.values()) / len(shift)) ** .5 < .36

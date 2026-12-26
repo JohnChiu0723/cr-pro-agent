@@ -181,7 +181,8 @@ def fingerprint() -> str:
     games = [(g.pair, g.seat, g.seed, g.deck, g.other, g.b.name, g.style, [asdict(side) for side in g.levels], g.noise)
              for g in battles(Path("version.pt"))]
     live = asdict(NoiseConfig.live())
-    del live["unit_invented_prob"]  # Newer than this exam and zero in it.
+    for name in ("unit_invented_prob", "position_offset_std_tiles"):
+        del live[name]  # Newer than this exam and zero in it.
     parts = [VERSION, games, asdict(CONDITIONS), live, duel.DECISION_TICKS, engine,
              {name: _digest(MODELS / f"{name}.pt") for name, _ in KINDS}]
     return hashlib.sha256(json.dumps(parts, sort_keys=True).encode()).hexdigest()

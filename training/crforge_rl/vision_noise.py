@@ -28,6 +28,8 @@ class NoiseConfig:
     burst_min_frames: int = 2
     burst_max_frames: int = 4
     position_std_tiles: float = 0.22
+    # An error that stays the same for as long as the unit is there, on each axis.
+    position_offset_std_tiles: float = 0.
     unit_label_error_prob: float = 0.018
     # Errors that last as long as the unit does: never seen, or always taken for another one.
     unit_lost_prob: float = 0.
@@ -65,12 +67,14 @@ class NoiseConfig:
         """From 60 frames of 5 hog matches on 2026-12-26 (4 won), enemies counted by eye.
 
         13 of 140 enemies were missed (4.6 to 14.3%), 3 of the 127 others had a wrong name, 8 of 135
-        readings were nobody. A recognized unit drops out of 2.0% of looks. The median position error
-        was .38 tiles, .32 per axis, which includes the error of reading the frames by eye. How long
-        an invented unit lasts was not measured. The opponent's elixir is as in ``live``.
+        readings were nobody. The median position error was .38 tiles, .32 per
+        axis, which includes the error of reading the frames by eye; it belongs to the unit, for one
+        that stands still moves only .01 (median) to .08 (90%) between looks. Followed units dropped
+        out about 3 times in 100 looks, 44% of them for one look, 21% for two and 35% for longer.
+        How long an invented unit lasts was not measured. The opponent's elixir is as in ``live``.
         """
-        return replace(cls.live(), unit_miss_prob=.02, burst_start_prob=0, unit_lost_prob=.075,
-                       unit_mistaken_prob=.03, position_std_tiles=.32, unit_invented_prob=.05)
+        return replace(cls.live(), unit_miss_prob=.013, burst_start_prob=.017, burst_max_frames=5, unit_lost_prob=.025,
+                       unit_mistaken_prob=.03, position_std_tiles=.03, position_offset_std_tiles=.32, unit_invented_prob=.05)
 
     @classmethod
     def disabled(cls) -> NoiseConfig:
@@ -88,7 +92,7 @@ class NoiseConfig:
             self.unit_invented_prob, self.enemy_play_lapse_prob,
         )
         scales = (
-            self.position_std_tiles, self.enemy_elixir_drift_std_per_sqrt_second,
+            self.position_std_tiles, self.position_offset_std_tiles, self.enemy_elixir_drift_std_per_sqrt_second,
             self.enemy_elixir_max_bias, self.tower_hp_std_ratio, self.enemy_play_delay_s,
         )
         if not all(0 <= value <= 1 for value in probabilities):
@@ -121,6 +125,7 @@ class VisionNoise:
         self._rng = Random(seed)
         self._remaining: dict[tuple[str, int], int] = {}
         self._fate: dict[tuple[str, int], str | None] = {}  # a lasting error: "" unseen, or the wrong name
+        self._offset: dict[tuple[str, int], tuple[float, float]] = {}
         self._invented: list[list] = []  # units that are not there, and for how many more looks
         self._last_elapsed: float | None = None
         self._elixir_bias = 0.0
@@ -167,6 +172,10 @@ class VisionNoise:
             if config.position_std_tiles:
                 x = _clamp(x + rng.gauss(0, config.position_std_tiles), 0, 17.999999)
                 y = _clamp(y + rng.gauss(0, config.position_std_tiles), 0, 31.999999)
+            if key is not None and config.position_offset_std_tiles:
+                if key not in self._offset:
+                    self._offset[key] = tuple(rng.gauss(0, config.position_offset_std_tiles) for _ in range(2))
+                x, y = _clamp(x + self._offset[key][0], 0, 17.999999), _clamp(y + self._offset[key][1], 0, 31.999999)
             name = fate or unit.name
             alternatives = self._confusions.get(name)
             if alternatives and not unit.evolved and rng.random() < config.unit_label_error_prob:
