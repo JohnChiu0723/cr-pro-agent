@@ -16,6 +16,7 @@ from pathlib import Path
 
 from cr_agent.estimator.clock import is_overtime, multiplier
 from cr_agent.perception.hp_reader import estimate_tower_abs_hp
+from cr_agent.policy import spell_view
 from cr_agent.policy.firstlight_names import CRFORGE_ALIASES
 from cr_agent.state.schemas import (
     AbilityState,
@@ -42,6 +43,46 @@ _MADE_UNITS = {
 }
 
 
+# Units that stand on the board under a name no card has. Versions before 2026-12-27 learned without them,
+# so they are shown only on request. Each takes the name of the card it comes from or looks like, as in live
+# play. Bombs, dummies and tunnel marks stay out: they are nothing to aim at.
+_LATER_UNITS = {
+    "MiniZapMachine": "zappies", "RascalBoy": "rascals", "RascalGirl": "rascals", "Golemite": "golem",
+    "LavaPups": "lava_hound", "SpearGoblinGiant": "spear_goblins", "SpearGoblinGiant_EV1": "spear_goblins",
+    "goblinstein_doctor": "goblinstein", "Furnace_rework": "furnace", "BrokenCannon": "cannon_cart",
+    "DeliveryRecruit": "royal_recruits", "PhoenixEgg": "phoenix", "PhoenixNoRespawn": "phoenix",
+    "Ram": "ram_rider", "SkeletonContainerNew": "skeleton_barrel", "VoodooHog": "royal_hogs",
+    "BarrelGoblin": "goblins", "ChampionGuard": "little_prince", "ArcherQueen_EV1_Ranger": "archer_queen",
+    "AngryBarbarian_EV1_2": "elite_barbarians", "GoblinCage_EV1_TEMPNAME": "goblin_cage",
+    "GoblinCage_EV1_GoblinBrawler": "goblin_brawler", "RoyalHog_EV1_Grounded": "royal_hogs",
+    "Ghost_EV1_Summon_Left": "royal_ghost", "Ghost_EV1_Summon_Right": "royal_ghost",
+    "SkeletonTrooper": "skeletons", "TombstoneHeroSkeleton": "skeletons", "BarbLogBarbarianHero": "barbarians",
+    "MusketeerTurret": "musketeer", "WizardHero_air": "wizard", "BerserkerHero_BearForm": "berserker",
+    "DarkPrinceHero_Mount": "dark_prince", "DarkPrinceHero_Walking": "dark_prince",
+    **{f"ThreeMusketeer_Rework_Character_{i}": "musketeer" for i in (1, 2, 3)},
+}
+
+
+# The rows that a card's spell shows while it flies, rolls or lies on the ground. Shots of troops and towers are
+# left out: live play cannot tell them apart. Zap is over before the next look.
+_SPELL_ROWS = {
+    **{raw: (card, spell_view.FLYING) for raw, card in {
+        "ArrowsSpell": "arrows", "FireballSpell": "fireball", "RocketSpell": "rocket",
+        "SnowballSpell": "giant_snowball", "SnowballSpell_EV1": "giant_snowball",
+        "SnowballSpell_EV1_Rolling": "giant_snowball", "SnowballSpell_EV1_Rolling_after_first_capture": "giant_snowball",
+        "GoblinBarrelSpell": "goblin_barrel", "GoblinBarrelSpell_EV1": "goblin_barrel",
+        "GoblinBarrelSpell_EV1_Decoy": "goblin_barrel",  # A person cannot tell the decoy either.
+        "LogProjectile": "the_log", "LogProjectileRolling": "the_log",
+        "BarbLogProjectile": "barbarian_barrel", "BarbLogProjectileRolling": "barbarian_barrel",
+    }.items()},
+    **{raw: (card, spell_view.AREA) for raw, card in {
+        "Clone": "clone", "Earthquake": "earthquake", "Freeze": "freeze", "GoblinCurse": "goblin_curse",
+        "Graveyard_rework": "graveyard", "Lightning": "lightning", "Poison": "poison", "Rage": "rage",
+        "RoyalDeliveryArea": "royal_delivery", "Tornado": "tornado", "Vines_AeO": "vines", "DarkMagicAOE": "void",
+    }.items()},
+}
+
+
 def _snake(raw: str) -> str:
     raw = re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1_\2", raw)
     raw = re.sub(r"([a-z0-9])([A-Z])", r"\1_\2", raw)
@@ -64,6 +105,8 @@ class NameMap:
         self.aliases = catalog.get("aliases", {})
         self.unknown_counts: Counter[str] = Counter()
         self._resolved = tuple(self._normalize(raw) for raw in self.raw_names)
+        self.spells = {i: _SPELL_ROWS[raw] for i, raw in enumerate(self.raw_names) if raw in _SPELL_ROWS}
+        self.later = {i: _LATER_UNITS[raw] for i, raw in enumerate(self.raw_names) if raw in _LATER_UNITS}
         self._evolved = tuple(bool(_EVOLUTION.search(_snake(raw))) for raw in self.raw_names)
 
     def _normalize(self, raw: str) -> str | None:
@@ -110,11 +153,13 @@ class SeatState:
     _plays: dict[int, str | None] = field(default_factory=dict, init=False, repr=False)
     _last_play_count: int | None = field(default=None, init=False, repr=False)
     _last_tick: int | None = field(default=None, init=False, repr=False)
+    _flights: dict = field(default_factory=dict, init=False, repr=False)  # (seconds, x, y), velocity
 
     def reset(self) -> None:
         self._plays.clear()
         self._last_play_count = None
         self._last_tick = None
+        self._flights.clear()
 
 
 class _Observation:
@@ -148,7 +193,7 @@ def _item(values, index, default):
     return values[index] if 0 <= index < len(values) else default
 
 
-def _unit_states(obs: _Observation, names: NameMap) -> tuple[UnitState, ...]:
+def _unit_states(obs: _Observation, names: NameMap, full_view=False) -> tuple[UnitState, ...]:
     flags = obs.schema.flags
     units = []
     for row in obs.rows():
@@ -166,7 +211,7 @@ def _unit_states(obs: _Observation, names: NameMap) -> tuple[UnitState, ...]:
         if get("state", -1) == 11 or (side == 1 and bits & flags.get("underground", 1 << 3)):
             continue
         vocab_id = int(get("row", -1))
-        name = names.resolve(vocab_id)
+        name = names.resolve(vocab_id) or (names.later.get(vocab_id) if full_view else None)
         if name is None:
             continue
         hp, max_hp = int(get("hp", -1)), int(get("max_hp", -1))
@@ -183,6 +228,48 @@ def _unit_states(obs: _Observation, names: NameMap) -> tuple[UnitState, ...]:
             air=bool(bits & flags.get("air", 1 << 4)),
             track_id=int(get("id", -1)),
         ))
+    return tuple(units)
+
+
+def _spell_units(obs: _Observation, names: NameMap, memory: SeatState, elapsed: float) -> tuple[UnitState, ...]:
+    """Card spells in flight, rolling or lying on the ground, one unit each, after the seat's own fairness rules.
+
+    An enemy spell launched from its king has no landing point before it lands, so none is
+    given for either side. The velocity comes from two looks, as it must in live play.
+    """
+    wanted, found = obs.schema.kinds, []
+    kinds = {wanted.get("projectile", 3), wanted.get("area", 4)}
+    for row in obs.rows():
+        side = obs.entity(row, "side")
+        if side not in (0, 1) or obs.entity(row, "kind") not in kinds:
+            continue
+        spell = names.spells.get(int(obs.entity(row, "row", -1)))
+        if spell is not None:
+            found.append((*spell, side, float(obs.entity(row, "x")) / 1000, float(obs.entity(row, "y")) / 1000,
+                          int(obs.entity(row, "id", -1))))
+    units, flights = [], {}
+    volleys: dict[int, list] = {}
+    for spell in found:
+        if spell[0] == "arrows":
+            volleys.setdefault(spell[2], []).append(spell)
+    singles = [spell for spell in found if spell[0] != "arrows"]
+    for side, arrows in volleys.items():
+        # Three waves of ten arrows. On screen the first wave is what one sees coming.
+        front = (min if side == 1 else max)(arrow[4] for arrow in arrows)
+        wave = [arrow for arrow in arrows if abs(arrow[4] - front) <= 2.5]
+        singles.append(("arrows", spell_view.FLYING, side, sum(a[3] for a in wave) / len(wave),
+                        sum(a[4] for a in wave) / len(wave), -2 - side))
+    for name, category, side, x, y, entity in singles:
+        moving = None
+        if category == spell_view.FLYING:
+            now, before = (elapsed, x, y), memory._flights.get(entity)
+            moving = None if before is None else spell_view.velocity(before[0], now) or before[1]
+            if before is not None and elapsed - before[0][0] > 1.5:
+                moving = None
+            flights[entity] = (now, moving)
+        units.append(UnitState(name=name, category=category, side="enemy" if side == 1 else "ally", x=x, y=y,
+                               air=category == spell_view.FLYING, track_id=None if entity < 0 else entity, velocity=moving))
+    memory._flights = flights
     return tuple(units)
 
 
@@ -338,13 +425,14 @@ def _abilities(obs: _Observation, names: NameMap, open_buttons) -> tuple[Ability
 
 
 def convert_observation(observation, schema, names: NameMap, state: SeatState, tower_scales=(1., 1.),
-                        open_buttons=()) -> GameState:
+                        open_buttons=(), full_view=False) -> GameState:
     """Read a flat single-seat v4 row with ``schema`` (or a decoded field mapping).
 
     Only ``state`` and ``names.unknown_counts`` are changed. A ``SeatState``
     must not be shared between seats. Elixir is crforge's seat-visible count,
     not the opposing seat's real gauge; the estimate forms a point interval.
-    ``open_buttons`` is the ability part of the action mask.
+    ``open_buttons`` is the ability part of the action mask. ``full_view`` adds the
+    spells in flight and on the ground and the units of ``_LATER_UNITS``, for versions that learned with them.
     """
     if getattr(schema, "version", 4) != 4:
         raise ValueError("sim_state requires crforge schema v4")
@@ -364,18 +452,19 @@ def convert_observation(observation, schema, names: NameMap, state: SeatState, t
     own_count = obs.get("elixir", 0) - obs.get("elixir_reserved", 0)
     spendable_elixir = _elixir(own_count, scale)
     hand, next_card = _hand(obs, names, deck_ids, spendable_elixir)
+    cycle = _cycle(obs, names, state, tick)  # Resets the memory of an earlier battle first.
     return GameState(
         elapsed_s=elapsed,
         phase=multiplier(elapsed),
         own_elixir=spendable_elixir,
         hand=hand,
         opponent_elixir=interval,
-        opponent_cycle=_cycle(obs, names, state, tick),
+        opponent_cycle=cycle,
         # crforge's section clock is not FirstLight's whole-match clock.
         time_left_s=None,
         overtime=overtime,
         next_card=next_card,
-        units=_unit_states(obs, names),
+        units=_unit_states(obs, names, full_view) + (_spell_units(obs, names, state, elapsed) if full_view else ()),
         towers=_towers(obs, tower_scales),
         screen="battle" if obs.get("result", 0) == 0 else "non_battle",
         own_deck=tuple(name for vocab_id in deck_ids if (name := names.resolve(vocab_id)) is not None),

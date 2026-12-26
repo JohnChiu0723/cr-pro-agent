@@ -14,6 +14,7 @@ from functools import lru_cache
 import numpy as np
 
 from cr_agent.estimator.clock import GAMEPLAY_END_S
+from cr_agent.policy import spell_view
 from cr_agent.policy.firstlight_names import _adapter_names
 from cr_agent.policy.firstlight_v4.catalogs import UNKNOWN_CARD_VOCAB_ID
 from cr_agent.policy.firstlight_v4.config import (
@@ -714,17 +715,20 @@ class FirstLightAdapter:
             fx, fy = cr_tile_to_firstlight(unit.x, unit.y)
             side = 0 if unit.side == "ally" else 1 if unit.side == "enemy" else 2
             building = unit.category == "building"
-            half = 0.6 if building else 0.0
+            half = 0.6 if building else spell_view.radius(unit)
+            spell = spell_view.is_spell(unit)
             feature = [0.0] * group_width
             self._put(feature, GROUP_FEATURE_NAMES, "member_count_over_16", 1.0 / 16.0)
-            hp = 1.0 if unit.hp_ratio is None else float(unit.hp_ratio)
+            hp = 0.0 if spell else 1.0 if unit.hp_ratio is None else float(unit.hp_ratio)
             self._put(feature, GROUP_FEATURE_NAMES, "mean_hitpoints_ratio", hp)
             child = [0.0] * child_width
             self._put(child, CHILD_FEATURE_NAMES, hp_name, hp)
             self._put(child, CHILD_FEATURE_NAMES, x_name, fx / BOARD_WIDTH)
             self._put(child, CHILD_FEATURE_NAMES, y_name, fy / BOARD_HEIGHT)
+            if spell:
+                spell_view.describe(unit, feature, child)
             source.append(vocab if vocab >= 2 else UNKNOWN_VOCAB)
-            group_type.append(0)
+            group_type.append(spell_view.AREA_GROUP if unit.category == spell_view.AREA else 0)
             owner.append(side)
             form.append(1 if unit.evolved or unit.category == "evolution" else 0)
             gfeat.append(feature)
@@ -733,11 +737,11 @@ class FirstLightAdapter:
             gmask.append(True)
             archetype.append(UNKNOWN_VOCAB)
             child_group.append(index)
-            child_type.append(1 if building else 3 if unit.category == "spell_projectile" else 0)
+            child_type.append(1 if building else spell_view.CHILD_TYPE.get(unit.category, 0))
             cfeat.append(child)
             cpos.append((fx, fy))
             cext.append((fx - half, fy - half, fx + half, fy + half))
-            radius.append(0.0)
+            radius.append(spell_view.radius(unit))
             cmask.append(True)
         while len(source) < group_count:
             source.append(0)
@@ -782,7 +786,7 @@ class FirstLightAdapter:
         config = self.config
         planes = torch.zeros(1, int(config.explicit_spatial_channels), int(config.board_height), int(config.board_width))
         for unit in state.units:
-            if unit.side not in {"ally", "enemy"}:
+            if unit.side not in {"ally", "enemy"} or unit.category == spell_view.AREA:
                 continue
             fx, fy = cr_tile_to_firstlight(unit.x, unit.y)
             cell_x = min(int(config.board_width) - 1, max(0, int(fx)))
@@ -819,7 +823,7 @@ class FirstLightAdapter:
             "elixir_multiplier_over_3": float(state.phase) / 3.0,
             "overtime_or_sudden_death": 1.0 if state.overtime else 0.0,
             "own_elixir_over_10": min(10.0, max(0.0, float(state.own_elixir))) / 10.0,
-            "visible_entity_count_over_capacity": min(len(state.units), 24) / float(self.config.max_children_total),
+            "visible_entity_count_over_capacity": min(sum(not spell_view.is_spell(unit) for unit in state.units), 24) / float(self.config.max_children_total),
             "candidate_count_over_capacity": legal / float(self.config.max_action_candidates),
             # 公平觀測的追蹤器會把對手下界收成 0，不確定度就等於上界。
             "enemy_elixir_upper_over_10": high / 10.0,

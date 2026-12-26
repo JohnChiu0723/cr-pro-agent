@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import numpy as np
 import torch
 
+from cr_agent.policy import spell_view
 from cr_agent.policy.firstlight_adapter import (
     BOARD_HEIGHT,
     BOARD_WIDTH,
@@ -189,7 +190,7 @@ class CachedFirstLightAdapter(FirstLightAdapter):
         height, width = int(config.board_height), int(config.board_width)
         planes = np.zeros((1, int(config.explicit_spatial_channels), height, width), dtype=np.float32)
         for unit in state.units:
-            if unit.side not in {"ally", "enemy"}:
+            if unit.side not in {"ally", "enemy"} or unit.category == spell_view.AREA:
                 continue
             fx, fy = cr_tile_to_firstlight(unit.x, unit.y)
             cell_x = min(width - 1, max(0, int(fx)))
@@ -244,17 +245,18 @@ class CachedFirstLightAdapter(FirstLightAdapter):
             source, gtype, owner, form = [], [], [], []
             gfeat, gpos, gext, gmask = [], [], [], []
             archetype, child_group, child_type = [], [], []
-            cfeat, cpos, cext, cmask = [], [], [], []
+            cfeat, cpos, cext, cmask, cradius = [], [], [], [], []
             for index, unit in enumerate(units):
                 vocab = self.vocab_of(unit.name)
                 fx, fy = cr_tile_to_firstlight(unit.x, unit.y)
                 side = 0 if unit.side == "ally" else 1 if unit.side == "enemy" else 2
                 building = unit.category == "building"
-                half = 0.6 if building else 0.0
+                half = 0.6 if building else spell_view.radius(unit)
+                spell = spell_view.is_spell(unit)
                 feature = [0.0] * group_width
                 if member_idx < group_width:
                     feature[member_idx] = 1.0 / 16.0
-                hp = 1.0 if unit.hp_ratio is None else float(unit.hp_ratio)
+                hp = 0.0 if spell else 1.0 if unit.hp_ratio is None else float(unit.hp_ratio)
                 if group_hp_idx < group_width:
                     feature[group_hp_idx] = hp
                 child = [0.0] * child_width
@@ -265,7 +267,9 @@ class CachedFirstLightAdapter(FirstLightAdapter):
                 if child_y_idx < child_width:
                     child[child_y_idx] = fy / BOARD_HEIGHT
                 source.append(vocab if vocab >= 2 else UNKNOWN_CARD_VOCAB_ID)
-                gtype.append(0)
+                if spell:
+                    spell_view.describe(unit, feature, child)
+                gtype.append(spell_view.AREA_GROUP if unit.category == spell_view.AREA else 0)
                 owner.append(side)
                 form.append(1 if unit.evolved or unit.category == "evolution" else 0)
                 gfeat.append(feature)
@@ -274,11 +278,12 @@ class CachedFirstLightAdapter(FirstLightAdapter):
                 gmask.append(True)
                 archetype.append(UNKNOWN_CARD_VOCAB_ID)
                 child_group.append(index)
-                child_type.append(1 if building else 3 if unit.category == "spell_projectile" else 0)
+                child_type.append(1 if building else spell_view.CHILD_TYPE.get(unit.category, 0))
                 cfeat.append(child)
                 cpos.append((fx, fy))
                 cext.append((fx - half, fy - half, fx + half, fy + half))
                 cmask.append(True)
+                cradius.append(spell_view.radius(unit))
             out["source_card_vocab_id"].numpy()[0, :count] = source
             out["group_type"].numpy()[0, :count] = gtype
             out["owner_type"].numpy()[0, :count] = owner
@@ -294,6 +299,7 @@ class CachedFirstLightAdapter(FirstLightAdapter):
             out["child_position"].numpy()[0, :count] = cpos
             out["child_extent"].numpy()[0, :count] = cext
             out["child_mask"].numpy()[0, :count] = cmask
+            out["child_radius"].numpy()[0, :count] = cradius
         return BattleGroupSetV4(**out)
 
 

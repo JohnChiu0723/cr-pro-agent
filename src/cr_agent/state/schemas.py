@@ -27,6 +27,7 @@ class UnitState:
     air: bool = False
     track_id: int | None = None
     bbox: tuple[float, float, float, float] | None = None
+    velocity: tuple[float, float] | None = None  # 格／秒，只有飛行、滾動中的法術有。
 
 
 @dataclass(frozen=True)
