@@ -3,11 +3,16 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass, field
+from concurrent.futures import ThreadPoolExecutor
+from collections.abc import Callable
+from dataclasses import dataclass, field, replace
+
+import numpy as np
 
 from cr_agent.estimator.belief_engine import BeliefEngine
 from cr_agent.estimator.clock import multiplier
 from cr_agent.exec.humanizer import Gesture, Humanizer
+from cr_agent.perception.badge import badge_side
 from cr_agent.perception.detector import ColorBlobUnitDetector, Detection, Detector, select_detector
 from cr_agent.perception.hp_reader import (
     DigitTemplateReader,
@@ -18,7 +23,13 @@ from cr_agent.perception.hp_reader import (
 )
 from cr_agent.perception.hud_reader import HudReader, crop, detect_screen_state, is_settlement_screen
 from cr_agent.perception.side import PlayClaims
+from cr_agent.perception.tower_bar import TowerBarTracker
+from cr_agent.perception.tower_level import TowerLevels
 from cr_agent.perception.tracks import DeploymentTracker
+from cr_agent.perception.deploy_clock import find_enemy_clocks
+from cr_agent.perception.opponent_plays import FLYING_SPELLS, NO_CLOCK, OpponentPlays
+from cr_agent.perception.own_units import BRAWLER_READ_AS, allowed_names, keep_possible
+from cr_agent.perception.own_valkyrie import add_own_valkyries
 from cr_agent.perception.unit_tracker import UnitTracker
 from cr_agent.policy.base import Policy
 from cr_agent.policy.rule_policy import MIN_DEPLOY_Y
@@ -43,6 +54,10 @@ BATTLE_EXIT_FRAMES = 20
 REJECT_CONFIRM_S = 1.2
 # 沒收的 (卡, 落點) 在這段時間內不再送一次。
 REJECT_BAN_S = 8.0
+# 自己放的法術這麼久以內看到同名投射物，算自己的。
+OWN_SPELL_S = 4.0
+# 同一張法術要再輪回手上才能再放，這段時間內重複看到算同一發。
+SAME_SPELL_S = 6.0
 
 
 @dataclass
@@ -57,7 +72,8 @@ class Observation:
     towers: dict = field(default_factory=dict)
     screen: str = "battle"
     projectiles: tuple[str, ...] = ()
-    enemy_plays: tuple[tuple[str, bool | None], ...] = ()
+    # 牌名 None：看到落兵時鐘，但認不出是哪張牌。
+    enemy_plays: tuple[tuple[str | None, bool | None], ...] = ()
     damages: tuple[DamageEvent, ...] = ()
     own_plays: tuple[tuple[str, bool | None], ...] = ()
     complexity: float = 0.0
@@ -69,6 +85,11 @@ class TickResult:
     action: ActionCommand
     gesture: Gesture | None
     timings_ms: dict[str, float]
+
+
+def _on_own_king(action: ActionCommand) -> bool:
+    """落點壓在己方國王塔上：中心 (9, 3)、4x4 格。"""
+    return abs(float(action.target_x or 0.0) - 9.0) < 2.0 and 1.0 <= float(action.target_y) < MIN_DEPLOY_Y
 
 
 class Engine:
@@ -91,7 +112,9 @@ class Engine:
         bc_weights: str | None = "models/bc_policy.pt",
         pure_model: bool = False,
         unit_tracker: UnitTracker | None = None,
+        own_deck: tuple[str, ...] = (),
     ) -> None:
+        self.own_deck = tuple(own_deck)
         self.belief = belief
         self.pure_model = bool(pure_model)
         self.policy = adopt_bc_policy(policy, bc_weights, pure_model=self.pure_model)
@@ -106,9 +129,16 @@ class Engine:
         self.driver = driver
         self.execute = execute
         self.pace = pace
+        self.on_execution_failure: Callable[[GameState, ActionCommand, Gesture | None, bool, Exception], None] | None = None
         self.tracker = tracker or DeploymentTracker()
+        self.tower_bar_tracker = TowerBarTracker()
+        # 自己 8 張牌的平均等級。有值代表目前的模型訓練時看得到塔的等級；None 時一律當 11 級。
+        self.card_level: float | None = None
+        self.tower_levels = TowerLevels()
         self.unit_tracker = unit_tracker if unit_tracker is not None else UnitTracker()
         self.claims = PlayClaims()
+        self.opponent_plays = OpponentPlays()
+        self._clock_pool = ThreadPoolExecutor(1, thread_name_prefix="deploy-clock")
         self._deploy_attempts: list[dict] = []
         self._reject_until: dict[tuple, float] = {}
         self.outcome: str | None = None
@@ -116,10 +146,39 @@ class Engine:
         self._screen = "non_battle"
         self._non_battle_frames = 0
 
+    @property
+    def in_battle(self) -> bool:
+        return self._screen == "battle"
+
+    def reset_match(self) -> None:
+        """新的一局。清掉所有逐局狀態，不動權重、卡表與校準。"""
+        self.belief.reset()
+        self.tracker = DeploymentTracker()
+        self.tower_bar_tracker.reset()
+        self.tower_levels = TowerLevels()
+        self.unit_tracker.reset()
+        self.claims.clear()
+        self.opponent_plays.reset()
+        self._deploy_attempts.clear()
+        self._reject_until.clear()
+        self._spell_at.clear()
+        self.outcome = None
+        self._screen = "non_battle"
+        self._non_battle_frames = 0
+        evolution = getattr(self.hud, "evolution", None)
+        if evolution is not None:
+            evolution.charges.clear()
+        reset = getattr(self.policy, "reset_match", None)
+        if reset is not None:
+            reset()
+
     def tick_observation(self, obs: Observation) -> TickResult:
         started = time.perf_counter()
         if obs.screen != "battle":
             # 結算、寶箱、大廳沒有可出的牌。不記單位，也不把策略的出牌送出去。
+            reset = getattr(self.policy, "reset_match", None)
+            if reset is not None:
+                reset()
             self._deploy_attempts.clear()
             self._reject_until.clear()
             quiet = Observation(
@@ -168,9 +227,19 @@ class Engine:
             and state.screen == "battle"
         ):
             began = time.perf_counter()
-            gesture = self._gesture(state, action, obs)
-            if gesture is not None and self.execute and self.driver is not None:
-                self.driver.send(gesture, pace=self.pace)
+            driver_called = False
+            try:
+                gesture = self._gesture(state, action, obs)
+                if gesture is not None and self.execute and self.driver is not None:
+                    driver_called = True
+                    self.driver.send(gesture, pace=self.pace)
+            except Exception as error:
+                if self.on_execution_failure is not None:
+                    try:
+                        self.on_execution_failure(state, action, gesture, driver_called, error)
+                    except Exception as trace_error:
+                        error.add_note(f"Decision trace failed: {trace_error}")
+                raise
             exec_ms = (time.perf_counter() - began) * 1000.0
         return TickResult(
             state,
@@ -215,50 +284,82 @@ class Engine:
         detected_screen = detect_screen_state(image) if image is not None else "non_battle"
         screen = self._hold_battle(detected_screen, settlement=settlement)
         detected = time.perf_counter()
+        # 落兵時鐘和單位偵測同時找，不多花時間。別種尺寸的畫面沒有時鐘可比，照舊用單位軌計數。
+        clocks = None
+        if screen == "battle" and image is not None and getattr(image, "shape", ())[:2] == (1280, 720):
+            clocks = self._clock_pool.submit(find_enemy_clocks, image)
         if screen != "battle":
             tracked = []
             fresh: list[UnitState] = []
             self.unit_tracker.reset()
             self.claims.clear()
+            self.opponent_plays.reset()
             self._deploy_attempts.clear()
             self._reject_until.clear()
         elif isinstance(self.detector, ColorBlobUnitDetector):
             units = self.unit_tracker.update(
                 self.detector.detect_units(frame),
-                side_of_new=lambda unit: self._resolve_new(unit, elapsed_s),
+                side_of_new=lambda unit: self._resolve_new(unit, elapsed_s, image),
             )
+            units = self._with_side_flips(units, image)
             self.claims.observe(units, self.unit_tracker.held, elapsed_s)
             tracked, fresh = self.tracker.update(units)
         else:
-            detections = self.detector.detect(frame)
+            detections = add_own_valkyries(self.detector.detect(frame), image, self.own_deck)
             units = self.unit_tracker.update(
-                [self._unit_from_detection(frame, det) for det in detections],
-                side_of_new=lambda unit: self._resolve_new(unit, elapsed_s),
+                keep_possible(
+                    [self._unit_from_detection(frame, det) for det in detections],
+                    self.own_deck,
+                    self.unit_tracker.units,
+                ),
+                side_of_new=lambda unit: self._resolve_new(unit, elapsed_s, image),
+                trust_ally=allowed_names(self.own_deck) is not None,
             )
+            units = self._with_side_flips(units, image)
             self.claims.observe(units, self.unit_tracker.held, elapsed_s)
             tracked, fresh = self.tracker.update(units)
+        by_clock, flying = None, []
+        if clocks is not None:
+            by_clock = self.opponent_plays.update(
+                elapsed_s, clocks.result(), tracked, most_elixir=self.belief.elixir_interval().high
+            )
+            flying = self.opponent_plays.spells(elapsed_s, tracked)
         detect_ms = (time.perf_counter() - detected) * 1000.0
-        enemy_plays: list[tuple[str, bool | None]] = []
+        enemy_plays: list[tuple[str | None, bool | None]] = []
         projectiles: list[str] = []
         own_plays: list[tuple[str, bool | None]] = []
         for unit in fresh:
             if unit.category != "spell_projectile" or unit.side != "enemy":
                 continue
+            if by_clock is not None and unit.name in FLYING_SPELLS:
+                continue
             projectiles.append(unit.name)
+        projectiles += flying
+        # 牢籠打破後跑出來的硬漢哥布林會被認成火箭；我方剛放的法術也不是對手的。
+        projectiles = [
+            name for name in projectiles
+            if not (name == BRAWLER_READ_AS and self.opponent_plays.has_cage)
+            and not self.claims.played_recently("ally", name, elapsed_s, OWN_SPELL_S)
+        ]
         for play in self.claims.ready():
             if play.category in ("tower_troop", "spell_projectile") or not self._counts(play.name):
                 continue
             # 已經在牌序裡的出牌（自己按下的、或更早記到的）不再加一筆。
             # 偵測軌要活過最短幀數才會出現在 ready()，斷軌重連不會再進這裡。
             if play.side == "enemy" and play.from_detection:
+                if by_clock is not None and play.name not in NO_CLOCK:
+                    continue
                 enemy_plays.append((play.name, play.evolved))
             elif play.side == "ally":
                 own_plays.append((play.name, play.evolved))
         spawn_counts = self._spawn_counts()
         enemy_plays = collapse_swarm_plays(enemy_plays, spawn_counts)
         own_plays = collapse_swarm_plays(own_plays, spawn_counts)
+        for name, evolved in by_clock or ():
+            enemy_plays.append((name if name is not None and self._counts(name) else None, evolved))
         hand, nxt, elixir = self._read_hud(frame)
-        towers = self._read_towers(frame)
+        hand = only_deck_cards(hand, self.own_deck)
+        towers = self._read_towers(frame, elapsed_s)
         obs = Observation(
             elapsed_s=elapsed_s,
             own_elixir=elixir,
@@ -286,6 +387,9 @@ class Engine:
 
     def _ingest(self, obs: Observation) -> None:
         for name, evolved in obs.enemy_plays:
+            if name is None:
+                self.belief.observe_unnamed(obs.elapsed_s)
+                continue
             self.belief.observe_card(obs.elapsed_s, name, evolved)
         for spell in obs.projectiles:
             self._note_spell(obs.elapsed_s, spell)
@@ -304,7 +408,7 @@ class Engine:
 
     def _note_spell(self, elapsed_s: float, spell: str) -> None:
         last = self._spell_at.get(spell, -999.0)
-        if elapsed_s - last < 0.5:
+        if elapsed_s - last < SAME_SPELL_S:
             return
         self._spell_at[spell] = elapsed_s
         self.belief.observe_card(elapsed_s, spell)
@@ -323,6 +427,7 @@ class Engine:
             units=obs.units,
             towers=dict(obs.towers),
             screen=obs.screen,
+            own_deck=self.own_deck,
         )
 
     def _gesture(self, state: GameState, action: ActionCommand, obs: Observation) -> Gesture | None:
@@ -342,8 +447,28 @@ class Engine:
             mode=mode,
         )
 
-    def _resolve_new(self, unit: UnitState, elapsed_s: float) -> tuple[str, int | None]:
-        return self.claims.resolve_new(unit, elapsed_s)
+    def _resolve_new(self, unit: UnitState, elapsed_s: float, image=None) -> tuple[str, int | None]:
+        return self.claims.resolve_new(unit, elapsed_s, self._seen_side(unit, unit.side, image))
+
+    def _seen_side(self, unit: UnitState, detected: str | None, image) -> str | None:
+        """偵測器前綴在留出畫面上比等級牌準，只有它沒給敵我時才讀等級牌。"""
+        if detected in ("ally", "enemy"):
+            return detected
+        if image is None or unit.bbox is None:
+            return None
+        return badge_side(image, unit.bbox)
+
+    def _with_side_flips(self, units: list[UnitState], image) -> list[UnitState]:
+        tracker = self.unit_tracker
+        seen = [
+            None if held else self._seen_side(unit, side, image)
+            for unit, side, held in zip(units, tracker.seen_sides, tracker.held)
+        ]
+        flips = self.claims.side_flips(units, seen)
+        if not flips:
+            return units
+        tracker.force_sides(flips)
+        return [replace(unit, side=flips[unit.track_id]) if unit.track_id in flips else unit for unit in units]
 
     def _is_spell(self, name: str | None) -> bool:
         if not name or self.catalog is None:
@@ -352,10 +477,10 @@ class Engine:
         return stats is not None and stats.kind == "spell"
 
     def _floor_deploy(self, state: GameState, action: ActionCommand) -> ActionCommand:
-        """國王塔碰撞箱會吃掉 y < 4.5 的兵。純模型也拉到塔前，法術仍可指塔。"""
+        """國王塔碰撞箱會吃掉壓在塔上的兵，拉到塔前。塔後和兩旁照放，法術仍可指塔。"""
         if action.kind != "play" or action.target_y is None or action.card_slot is None:
             return action
-        if float(action.target_y) >= MIN_DEPLOY_Y:
+        if not _on_own_king(action):
             return action
         name = state.hand[int(action.card_slot)].name
         if self._is_spell(name):
@@ -393,7 +518,7 @@ class Engine:
         self._review_deploys(state)
         if action.kind != "play" or action.card_slot is None or action.target_y is None:
             return action
-        sunk = float(action.target_y) < MIN_DEPLOY_Y
+        sunk = _on_own_king(action)
         action = self._floor_deploy(state, action)
         name = state.hand[int(action.card_slot)].name
         if not name or self._is_spell(name):
@@ -468,7 +593,16 @@ class Engine:
             return {}
         return {name: card.spawn_count for name, card in self.catalog.cards.items()}
 
-    def _read_towers(self, frame) -> dict[str, TowerState]:
+    def _tower_scales(self, image) -> dict[str, float]:
+        """塔血的等級倍率，以自己卡牌的平均等級當 11 級，和訓練時的算法相同。讀不到等級就不調。"""
+        scales = {"ally": 1.0, "enemy": 1.0}
+        if self.card_level is not None and isinstance(image, np.ndarray) and image.dtype == np.uint8:
+            for side, level in zip(scales, self.tower_levels.update(image), strict=True):
+                if level is not None:
+                    scales[side] = 1.1 ** (level - self.card_level)
+        return scales
+
+    def _read_towers(self, frame, elapsed_s: float) -> dict[str, TowerState]:
         if self.calibration is None:
             return {}
         image = getattr(frame, "image", None)
@@ -476,18 +610,37 @@ class Engine:
             return {}
         level = self.calibration.tower_level
         towers: dict[str, TowerState] = {}
+        tracked_ratios = None
+        if isinstance(image, np.ndarray) and image.shape == (1280, 720, 3) and image.dtype == np.uint8:
+            tracked_ratios = self.tower_bar_tracker.update(float(elapsed_s), image)
+        scales = self._tower_scales(image)
         for name, roi in self.calibration.tower_rois.items():
-            patch = crop(image, roi)
-            ratio = hp_ratio(patch)
-            digits = None
-            if self.digit_reader is not None:
-                digits = self.digit_reader.read(crop(image, digit_band_roi(roi)))
-            hp = digits
-            if hp is None and ratio is not None:
-                hp = estimate_tower_abs_hp(ratio, name, level)
+            if tracked_ratios is not None:
+                ratio = tracked_ratios.get(name)
+                # hp uses calibration.tower_level intentionally: model and TacticalGuard damage are calculated at that level.
+                hp = None if ratio is None else scales[name.split("_")[0]] * estimate_tower_abs_hp(ratio, name, level)
+            else:
+                patch = crop(image, roi)
+                ratio = hp_ratio(patch)
+                digits = None
+                if self.digit_reader is not None:
+                    digits = self.digit_reader.read(crop(image, digit_band_roi(roi)))
+                hp = digits
+                if hp is None and ratio is not None:
+                    hp = estimate_tower_abs_hp(ratio, name, level)
             troop = "king" if "king" in name else "princess"
             towers[name] = TowerState(hp=None if hp is None else float(hp), hp_ratio=ratio, troop=troop)
         return towers
+
+
+def only_deck_cards(hand: tuple[CardSlot, ...], deck: tuple[str, ...]) -> tuple[CardSlot, ...]:
+    """已知牌組時，讀不出是哪張牌的亮格還不能出：不是補牌動畫，就是對戰已經結束的畫面。"""
+    if len(set(deck)) != 8:
+        return hand
+    return tuple(
+        slot if slot.name in deck or not (slot.name or slot.ready) else CardSlot(slot.index, None, 0, False)
+        for slot in hand
+    )
 
 
 def _bc_weights_path(weights_path: str | None):

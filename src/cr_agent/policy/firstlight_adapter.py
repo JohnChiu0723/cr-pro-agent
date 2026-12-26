@@ -9,6 +9,13 @@ cr-pro-agent 的連續座標本來就是己方左下為原點、y 朝向對手�
 
 from __future__ import annotations
 
+from functools import lru_cache
+
+import numpy as np
+
+from cr_agent.estimator.clock import GAMEPLAY_END_S
+from cr_agent.policy import spell_view
+from cr_agent.policy.firstlight_names import _adapter_names
 from cr_agent.policy.firstlight_v4.catalogs import UNKNOWN_CARD_VOCAB_ID
 from cr_agent.policy.firstlight_v4.config import (
     CARD_RUNTIME_FEATURE_NAMES,
@@ -19,6 +26,7 @@ from cr_agent.policy.firstlight_v4.config import (
 )
 from cr_agent.policy.firstlight_v4.names import ACTIVE_EFFECT_RUNTIME_FEATURE_NAMES
 from cr_agent.policy.firstlight_v4.tensors import (
+    CANDIDATE_ABILITY,
     TARGET_GRID,
     TARGET_NONE,
     ActionCandidatesV4,
@@ -119,7 +127,7 @@ _TOWER_FOOTPRINTS = {
 
 # 血條比例。滿血開局常常沒有血條，讀到 None 不是破塔。
 _TOWER_HURT_MAX = 0.95
-_TOWER_DEAD_MAX = 0.05
+_TOWER_DEAD_MAX = 0.01
 
 
 def _bar_reading(tower) -> float | None:
@@ -149,6 +157,10 @@ def _blocked_tower_cells(destroyed_enemy_lanes: frozenset[str]) -> frozenset[tup
 
 def _base_own_territory(y: int) -> bool:
     return y <= _OWN_TERRITORY_MAX_ROW
+
+
+# Champion abilities the policy can use: its ability number and the elixir cost.
+CHAMPION_ABILITIES = {"skeleton_king": (20, 2)}
 
 
 def _own_pocket(x: int, y: int, destroyed_enemy_lanes: frozenset[str]) -> bool:
@@ -235,6 +247,7 @@ def opponent_elixir_point(state: GameState) -> float:
     return (float(elixir.low) + float(elixir.high)) / 2.0
 
 
+@lru_cache(maxsize=4096)
 def _candidate_uid(visible: int, effective: int, slot: int) -> int:
     """跟上游 candidate_uid_v4 同一組欄位與 blake2b，部署列的身份才對得上。"""
 
@@ -280,6 +293,14 @@ def prototype_for(name: str, catalog: Catalog | None) -> str:
     return "knight"
 
 
+def _tensor(values, *, dtype):
+    """torch.tensor for nested Python lists, several times faster on tiny ones."""
+    import torch
+
+    kind = {torch.long: np.int64, torch.float32: np.float32, torch.bool: np.bool_}[dtype]
+    return torch.from_numpy(np.array(values, dtype=kind))
+
+
 class FirstLightAdapter:
     def __init__(
         self,
@@ -287,9 +308,13 @@ class FirstLightAdapter:
         name_to_vocab: dict[str, int],
         raw_card_ids: tuple[int, ...],
         catalog: Catalog | None = None,
+        *,
+        legacy_names: bool = False,
     ) -> None:
         self.config = config
-        self.names = {str(key): int(value) for key, value in name_to_vocab.items()}
+        raw_names = {str(key): int(value) for key, value in name_to_vocab.items()}
+        # Evaluation-only baseline: keep the old live lookup and prototype fallback.
+        self.names = raw_names if legacy_names else _adapter_names(raw_names, catalog)
         self.raw_card_ids = tuple(int(value) for value in raw_card_ids)
         self.catalog = catalog
         self.previous: dict | None = None
@@ -314,9 +339,16 @@ class FirstLightAdapter:
         self._tower_ratios = ratios
 
     def _advance_tower(self, key: str, tower) -> float:
-        """滿血無血條填 1.0。受過傷後血條消失，或直接讀到 <= 0.05，才填 0.0。"""
+        """滿血無血條填 1.0。受過傷後血條消失，或直接讀到近 0，才填 0.0。"""
 
         if key in self._tower_down:
+            reading = _bar_reading(tower)
+            if reading is not None and reading > _TOWER_DEAD_MAX:
+                # TowerBarTracker only reports a recovered bar after five confirming reads.
+                self._tower_down.discard(key)
+                if reading <= _TOWER_HURT_MAX:
+                    self._tower_hurt.add(key)
+                return float(reading)
             return 0.0
         reading = _bar_reading(tower)
         if reading is not None and reading <= _TOWER_DEAD_MAX:
@@ -367,7 +399,8 @@ class FirstLightAdapter:
         if not name:
             return UNKNOWN_VOCAB
         resolved = resolve_card_name(name)
-        found = self.names.get(resolved)
+        # The pieces of an elixir golem are read as the golem, as in training.
+        found = self.names.get("elixir_golem" if resolved == "elixir_golemite" else resolved)
         if found is not None:
             return int(found)
         found = self.names.get(prototype_for(resolved, self.catalog))
@@ -409,8 +442,8 @@ class FirstLightAdapter:
         )
         return batch, plan
 
-    def remember_action(self, vocab: int, form: int, cell: int) -> None:
-        self.previous = {"vocab": int(vocab), "form": int(form), "cell": int(cell)}
+    def remember_action(self, vocab: int, form: int, cell: int, ability: int = 0) -> None:
+        self.previous = {"vocab": int(vocab), "form": int(form), "cell": int(cell), "ability": int(ability)}
 
     def remember_wait(self) -> None:
         self.previous = None
@@ -484,10 +517,10 @@ class FirstLightAdapter:
             features.append(row)
             self._own_row[vocab] = row_index
         return CardSetV4(
-            card_vocab_id=torch.tensor([ids], dtype=torch.long),
-            runtime_form=torch.tensor([forms], dtype=torch.long),
-            role_bits=torch.tensor([roles], dtype=torch.bool),
-            runtime_features=torch.tensor([features], dtype=torch.float32),
+            card_vocab_id=_tensor([ids], dtype=torch.long),
+            runtime_form=_tensor([forms], dtype=torch.long),
+            role_bits=_tensor([roles], dtype=torch.bool),
+            runtime_features=_tensor([features], dtype=torch.float32),
             mask=torch.ones(1, 8, dtype=torch.bool),
         )
 
@@ -536,11 +569,11 @@ class FirstLightAdapter:
             )
             self._own_row[vocab] = row_index
         return CardSetV4(
-            card_vocab_id=torch.tensor([ids], dtype=torch.long),
-            runtime_form=torch.tensor([forms], dtype=torch.long),
-            role_bits=torch.tensor([roles], dtype=torch.bool),
-            runtime_features=torch.tensor([features], dtype=torch.float32),
-            mask=torch.tensor([mask], dtype=torch.bool),
+            card_vocab_id=_tensor([ids], dtype=torch.long),
+            runtime_form=_tensor([forms], dtype=torch.long),
+            role_bits=_tensor([roles], dtype=torch.bool),
+            runtime_features=_tensor([features], dtype=torch.float32),
+            mask=_tensor([mask], dtype=torch.bool),
         )
 
     def _write_runtime(self, row: list[float], *, in_hand: bool, is_next: bool, evo: bool, revealed: bool) -> None:
@@ -589,16 +622,24 @@ class FirstLightAdapter:
         features = [[0.0] * width for _ in range(9)]
         for row_index in range(len(visible)):
             self._write_runtime(features[row_index], in_hand=False, is_next=False, evo=False, revealed=True)
+        if state.full_view:
+            # How many other cards the opponent must play before this one can be back in hand.
+            distance = CARD_RUNTIME_FEATURE_NAMES.index("public_cycle_distance_over_4")
+            for later, name in enumerate(reversed(cycle.play_log[-4:])):
+                vocab = self.vocab_of(str(name))
+                if vocab in visible:
+                    row = features[visible.index(vocab)]
+                    row[distance] = max(row[distance], (4 - later) / 4)
         if unknown_count and "unknown_opponent_card_fraction" in CARD_RUNTIME_FEATURE_NAMES:
             index = CARD_RUNTIME_FEATURE_NAMES.index("unknown_opponent_card_fraction")
             if index < width:
                 features[8][index] = unknown_count / 8.0
         return CardSetV4(
-            card_vocab_id=torch.tensor([ids], dtype=torch.long),
+            card_vocab_id=_tensor([ids], dtype=torch.long),
             runtime_form=torch.zeros(1, 9, dtype=torch.long),
             role_bits=torch.zeros(1, 9, 2, dtype=torch.bool),
-            runtime_features=torch.tensor([features], dtype=torch.float32),
-            mask=torch.tensor([mask], dtype=torch.bool),
+            runtime_features=_tensor([features], dtype=torch.float32),
+            mask=_tensor([mask], dtype=torch.bool),
         )
 
     def _towers(self, state: GameState):
@@ -623,6 +664,10 @@ class FirstLightAdapter:
                 feature[current_index] = current / 5000.0
             if maximum is not None and maximum_index < width:
                 feature[maximum_index] = maximum / 5000.0
+            if kind == "king" and state.full_view:
+                # A king wakes when it is hit or loses a princess tower; both can be seen in play.
+                lost = any(self._tower_ratios.get(other, 1.0) <= 0 for _, side, other, _ in _TOWERS if side == owner)
+                feature[TOWER_FEATURE_NAMES.index("king_activated")] = float(ratio < 1 or lost)
             fx, fy = cr_tile_to_firstlight(*default)
             half = 2.0 if kind == "king" else 1.5
             types.append(_TOWER_TYPE[kind])
@@ -633,13 +678,13 @@ class FirstLightAdapter:
             extents.append((fx - half, fy - half, fx + half, fy + half))
             mask.append(True)
         return TowerSetV4(
-            tower_type=torch.tensor([types], dtype=torch.long),
-            tower_troop_type=torch.tensor([troops], dtype=torch.long),
-            owner_type=torch.tensor([owners], dtype=torch.long),
-            features=torch.tensor([features], dtype=torch.float32),
-            position=torch.tensor([positions], dtype=torch.float32),
-            extent=torch.tensor([extents], dtype=torch.float32),
-            mask=torch.tensor([mask], dtype=torch.bool),
+            tower_type=_tensor([types], dtype=torch.long),
+            tower_troop_type=_tensor([troops], dtype=torch.long),
+            owner_type=_tensor([owners], dtype=torch.long),
+            features=_tensor([features], dtype=torch.float32),
+            position=_tensor([positions], dtype=torch.float32),
+            extent=_tensor([extents], dtype=torch.float32),
+            mask=_tensor([mask], dtype=torch.bool),
         )
 
     def _groups(self, state: GameState):
@@ -682,17 +727,20 @@ class FirstLightAdapter:
             fx, fy = cr_tile_to_firstlight(unit.x, unit.y)
             side = 0 if unit.side == "ally" else 1 if unit.side == "enemy" else 2
             building = unit.category == "building"
-            half = 0.6 if building else 0.0
+            half = 0.6 if building else spell_view.radius(unit)
+            spell = spell_view.is_spell(unit)
             feature = [0.0] * group_width
             self._put(feature, GROUP_FEATURE_NAMES, "member_count_over_16", 1.0 / 16.0)
-            hp = 1.0 if unit.hp_ratio is None else float(unit.hp_ratio)
+            hp = 0.0 if spell else 1.0 if unit.hp_ratio is None else float(unit.hp_ratio)
             self._put(feature, GROUP_FEATURE_NAMES, "mean_hitpoints_ratio", hp)
             child = [0.0] * child_width
             self._put(child, CHILD_FEATURE_NAMES, hp_name, hp)
             self._put(child, CHILD_FEATURE_NAMES, x_name, fx / BOARD_WIDTH)
             self._put(child, CHILD_FEATURE_NAMES, y_name, fy / BOARD_HEIGHT)
+            if spell:
+                spell_view.describe(unit, feature, child)
             source.append(vocab if vocab >= 2 else UNKNOWN_VOCAB)
-            group_type.append(0)
+            group_type.append(spell_view.AREA_GROUP if unit.category == spell_view.AREA else 0)
             owner.append(side)
             form.append(1 if unit.evolved or unit.category == "evolution" else 0)
             gfeat.append(feature)
@@ -701,11 +749,11 @@ class FirstLightAdapter:
             gmask.append(True)
             archetype.append(UNKNOWN_VOCAB)
             child_group.append(index)
-            child_type.append(1 if building else 3 if unit.category == "spell_projectile" else 0)
+            child_type.append(1 if building else spell_view.CHILD_TYPE.get(unit.category, 0))
             cfeat.append(child)
             cpos.append((fx, fy))
             cext.append((fx - half, fy - half, fx + half, fy + half))
-            radius.append(0.0)
+            radius.append(spell_view.radius(unit))
             cmask.append(True)
         while len(source) < group_count:
             source.append(0)
@@ -726,22 +774,22 @@ class FirstLightAdapter:
             radius.append(0.0)
             cmask.append(False)
         return BattleGroupSetV4(
-            source_card_vocab_id=torch.tensor([source], dtype=torch.long),
-            group_type=torch.tensor([group_type], dtype=torch.long),
-            owner_type=torch.tensor([owner], dtype=torch.long),
-            runtime_form=torch.tensor([form], dtype=torch.long),
-            features=torch.tensor([gfeat], dtype=torch.float32),
-            position=torch.tensor([gpos], dtype=torch.float32),
-            extent=torch.tensor([gext], dtype=torch.float32),
-            mask=torch.tensor([gmask], dtype=torch.bool),
-            child_archetype_id=torch.tensor([archetype], dtype=torch.long),
-            child_group_index=torch.tensor([child_group], dtype=torch.long),
-            child_type=torch.tensor([child_type], dtype=torch.long),
-            child_features=torch.tensor([cfeat], dtype=torch.float32),
-            child_position=torch.tensor([cpos], dtype=torch.float32),
-            child_extent=torch.tensor([cext], dtype=torch.float32),
-            child_radius=torch.tensor([radius], dtype=torch.float32),
-            child_mask=torch.tensor([cmask], dtype=torch.bool),
+            source_card_vocab_id=_tensor([source], dtype=torch.long),
+            group_type=_tensor([group_type], dtype=torch.long),
+            owner_type=_tensor([owner], dtype=torch.long),
+            runtime_form=_tensor([form], dtype=torch.long),
+            features=_tensor([gfeat], dtype=torch.float32),
+            position=_tensor([gpos], dtype=torch.float32),
+            extent=_tensor([gext], dtype=torch.float32),
+            mask=_tensor([gmask], dtype=torch.bool),
+            child_archetype_id=_tensor([archetype], dtype=torch.long),
+            child_group_index=_tensor([child_group], dtype=torch.long),
+            child_type=_tensor([child_type], dtype=torch.long),
+            child_features=_tensor([cfeat], dtype=torch.float32),
+            child_position=_tensor([cpos], dtype=torch.float32),
+            child_extent=_tensor([cext], dtype=torch.float32),
+            child_radius=_tensor([radius], dtype=torch.float32),
+            child_mask=_tensor([cmask], dtype=torch.bool),
         )
 
     def _planes(self, state: GameState):
@@ -750,7 +798,7 @@ class FirstLightAdapter:
         config = self.config
         planes = torch.zeros(1, int(config.explicit_spatial_channels), int(config.board_height), int(config.board_width))
         for unit in state.units:
-            if unit.side not in {"ally", "enemy"}:
+            if unit.side not in {"ally", "enemy"} or unit.category == spell_view.AREA:
                 continue
             fx, fy = cr_tile_to_firstlight(unit.x, unit.y)
             cell_x = min(int(config.board_width) - 1, max(0, int(fx)))
@@ -778,7 +826,8 @@ class FirstLightAdapter:
         row = [0.0] * width
         remaining = state.time_left_s
         if remaining is None:
-            remaining = max(0.0, 180.0 - float(state.elapsed_s))
+            # 上游 remaining_ms 算到五分鐘時間軸終點，不是正規賽的 180 秒。
+            remaining = max(0.0, GAMEPLAY_END_S - float(state.elapsed_s))
         legal = sum(1 for item in plan if item["legal"])
         high = min(10.0, max(0.0, float(state.opponent_elixir.high)))
         values = {
@@ -786,7 +835,7 @@ class FirstLightAdapter:
             "elixir_multiplier_over_3": float(state.phase) / 3.0,
             "overtime_or_sudden_death": 1.0 if state.overtime else 0.0,
             "own_elixir_over_10": min(10.0, max(0.0, float(state.own_elixir))) / 10.0,
-            "visible_entity_count_over_capacity": min(len(state.units), 24) / float(self.config.max_children_total),
+            "visible_entity_count_over_capacity": min(sum(not spell_view.is_spell(unit) for unit in state.units), 24) / float(self.config.max_children_total),
             "candidate_count_over_capacity": legal / float(self.config.max_action_candidates),
             # 公平觀測的追蹤器會把對手下界收成 0，不確定度就等於上界。
             "enemy_elixir_upper_over_10": high / 10.0,
@@ -799,7 +848,7 @@ class FirstLightAdapter:
             index = MATCH_SCALAR_NAMES.index(name)
             if index < width:
                 row[index] = value
-        return torch.tensor([row], dtype=torch.float32)
+        return _tensor([row], dtype=torch.float32)
 
     def _candidate_vocab(self, slot) -> int:
         vocab = self.vocab_of(slot.name) if slot.name else 0
@@ -848,10 +897,16 @@ class FirstLightAdapter:
             )
         return plan
 
+    def _placement(self, rows):
+        """落點遮罩的張量，以及可放格子的比例。"""
+        import torch
+
+        tensor = _tensor(rows, dtype=torch.bool)
+        return tensor, float(tensor.float().mean().item())
+
     def _candidate_tensors(self, state: GameState, plan: list[dict]):
         import torch
 
-        del state
         config = self.config
         height = int(config.board_height)
         width = int(config.board_width)
@@ -915,39 +970,69 @@ class FirstLightAdapter:
             hand_slot.append(item["slot"])
             source_entity.append(-1)
             native_id.append(self.raw_of(item["vocab"]))
+            fraction = 0.0
             if item["placement_rows"] is not None:
-                placement[0, index] = torch.tensor(item["placement_rows"], dtype=torch.bool)
-            fraction = float(placement[0, index].float().mean().item())
+                rows, fraction = self._placement(item["placement_rows"])
+                placement[0, index] = rows
             runtime.append([item["cost"] / 10.0, fraction][:runtime_width] + [0.0] * max(0, runtime_width - 2))
+        for button in state.abilities:
+            known = CHAMPION_ABILITIES.get(button.name)
+            if known is None or not button.ready or len(mask) >= capacity:
+                continue
+            ability_id, price = known
+            vocab = self.vocab_of(button.name)
+            unit = self._group_row(state, button.track_id)
+            pad()
+            last = len(mask) - 1
+            mask[last] = True
+            uid[last] = _candidate_uid(vocab, vocab, -1 - button.slot)
+            variant[last] = CANDIDATE_ABILITY
+            visible[last] = effective[last] = vocab
+            own_row[last] = self._own_row.get(vocab, -1)
+            group_row[last] = child_row[last] = unit
+            ability[last] = ability_id
+            cost[last] = float(price)
+            exclusion[last] = 2000 + button.slot
+            source_entity[last] = button.slot
+            native_id[last] = self.raw_of(vocab)
+            runtime[last] = [price / 10.0] + [0.0] * (runtime_width - 1)
         while len(mask) < capacity:
             pad()
         elixir = plan[0]["elixir"] if plan else 0.0
         return ActionCandidatesV4(
-            mask=torch.tensor([mask], dtype=torch.bool),
-            elixir=torch.tensor([elixir], dtype=torch.float32),
-            uid=torch.tensor([uid], dtype=torch.long),
-            variant=torch.tensor([variant], dtype=torch.long),
-            visible_card_vocab_id=torch.tensor([visible], dtype=torch.long),
-            effective_card_vocab_id=torch.tensor([effective], dtype=torch.long),
-            effective_form=torch.tensor([forms], dtype=torch.long),
-            own_card_row=torch.tensor([own_row], dtype=torch.long),
-            source_group_index=torch.tensor([group_row], dtype=torch.long),
-            source_child_index=torch.tensor([child_row], dtype=torch.long),
-            ability_vocab_id=torch.tensor([ability], dtype=torch.long),
-            cost=torch.tensor([cost], dtype=torch.float32),
-            runtime_features=torch.tensor([runtime], dtype=torch.float32),
-            target_mode=torch.tensor([target_mode], dtype=torch.long),
+            mask=_tensor([mask], dtype=torch.bool),
+            elixir=_tensor([elixir], dtype=torch.float32),
+            uid=_tensor([uid], dtype=torch.long),
+            variant=_tensor([variant], dtype=torch.long),
+            visible_card_vocab_id=_tensor([visible], dtype=torch.long),
+            effective_card_vocab_id=_tensor([effective], dtype=torch.long),
+            effective_form=_tensor([forms], dtype=torch.long),
+            own_card_row=_tensor([own_row], dtype=torch.long),
+            source_group_index=_tensor([group_row], dtype=torch.long),
+            source_child_index=_tensor([child_row], dtype=torch.long),
+            ability_vocab_id=_tensor([ability], dtype=torch.long),
+            cost=_tensor([cost], dtype=torch.float32),
+            runtime_features=_tensor([runtime], dtype=torch.float32),
+            target_mode=_tensor([target_mode], dtype=torch.long),
             placement=placement,
-            is_building=torch.tensor([building], dtype=torch.bool),
-            building_half_width=torch.tensor([half_w], dtype=torch.float32),
-            building_half_height=torch.tensor([half_h], dtype=torch.float32),
-            building_offset_x=torch.tensor([off_x], dtype=torch.float32),
-            building_offset_y=torch.tensor([off_y], dtype=torch.float32),
-            exclusion_group_id=torch.tensor([exclusion], dtype=torch.long),
-            native_hand_slot=torch.tensor([hand_slot], dtype=torch.long),
-            native_source_entity=torch.tensor([source_entity], dtype=torch.long),
-            native_visible_card_id=torch.tensor([native_id], dtype=torch.long),
+            is_building=_tensor([building], dtype=torch.bool),
+            building_half_width=_tensor([half_w], dtype=torch.float32),
+            building_half_height=_tensor([half_h], dtype=torch.float32),
+            building_offset_x=_tensor([off_x], dtype=torch.float32),
+            building_offset_y=_tensor([off_y], dtype=torch.float32),
+            exclusion_group_id=_tensor([exclusion], dtype=torch.long),
+            native_hand_slot=_tensor([hand_slot], dtype=torch.long),
+            native_source_entity=_tensor([source_entity], dtype=torch.long),
+            native_visible_card_id=_tensor([native_id], dtype=torch.long),
         )
+
+    def _group_row(self, state: GameState, track_id) -> int:
+        """Row of one unit among the encoded groups, -1 if it has none."""
+        shown = [unit for unit in state.units if unit.side in {"ally", "enemy", "unknown"}]
+        for row, unit in enumerate(shown[:int(self.config.max_battle_groups)]):
+            if track_id is not None and unit.side == "ally" and unit.track_id == track_id:
+                return row
+        return -1
 
     def _previous_action(self):
         import torch
@@ -962,26 +1047,29 @@ class FirstLightAdapter:
         cell = [-1] * steps
         delay = [-1] * steps
         action_mask = [False] * steps
+        ability = [0] * steps
+        variant = [0] * steps
         if active:
+            ability[0] = int(previous.get("ability", 0))
+            variant[0] = CANDIDATE_ABILITY if ability[0] else 0
             vocab[0] = int(previous["vocab"])
             form[0] = int(previous["form"])
             cell[0] = int(previous["cell"])
             delay[0] = 0
             action_mask[0] = True
-        zeros = [0] * steps
         return PreviousActionV4(
-            gate=torch.tensor([gate], dtype=torch.long),
-            micro_action_count=torch.tensor([count], dtype=torch.long),
-            variant=torch.tensor([zeros], dtype=torch.long),
-            visible_card_vocab_id=torch.tensor([vocab], dtype=torch.long),
-            effective_card_vocab_id=torch.tensor([vocab], dtype=torch.long),
-            effective_form=torch.tensor([form], dtype=torch.long),
-            ability_vocab_id=torch.tensor([zeros], dtype=torch.long),
-            target_cell=torch.tensor([cell], dtype=torch.long),
-            delay_offset_bin=torch.tensor([delay], dtype=torch.long),
+            gate=_tensor([gate], dtype=torch.long),
+            micro_action_count=_tensor([count], dtype=torch.long),
+            variant=_tensor([variant], dtype=torch.long),
+            visible_card_vocab_id=_tensor([vocab], dtype=torch.long),
+            effective_card_vocab_id=_tensor([vocab], dtype=torch.long),
+            effective_form=_tensor([form], dtype=torch.long),
+            ability_vocab_id=_tensor([ability], dtype=torch.long),
+            target_cell=_tensor([cell], dtype=torch.long),
+            delay_offset_bin=_tensor([delay], dtype=torch.long),
             source_position=torch.zeros(1, steps, 2, dtype=torch.float32),
             source_mask=torch.zeros(1, steps, dtype=torch.bool),
-            action_mask=torch.tensor([action_mask], dtype=torch.bool),
+            action_mask=_tensor([action_mask], dtype=torch.bool),
         )
 
     def _empty_effects(self):

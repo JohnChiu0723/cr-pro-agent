@@ -9,7 +9,9 @@ import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
+from contextlib import suppress
 from ctypes import wintypes
 from pathlib import Path
 
@@ -735,6 +737,46 @@ class MaatouchDriver:
             self.last_backend = "adb_tap"
 
 
+class MumuDriver:
+    """用和擷取共用的 MuMu IPC session 送出原本的手勢。"""
+
+    def __init__(self, connection, to_device) -> None:
+        self.connection = connection
+        self.to_device = to_device
+        self._pressed = False
+
+    def send(self, gesture: Gesture, pace: bool = True) -> None:
+        def emit(sample: TouchSample, down: bool) -> None:
+            if sample.pressed:
+                x, y = self.to_device(sample.x, sample.y)
+                self._pressed = True
+                # 直式顯示的觸控以左上為原點，和 Android 遊戲像素同方向。
+                w, h = LOGICAL_TOUCH_SIZE
+                self.connection.touch_down(min(max(x, 0), w - 1), min(max(y, 0), h - 1))
+            elif down:
+                self.connection.touch_up()
+                self._pressed = False
+
+        try:
+            _pace(gesture, pace, emit)
+        except BaseException:
+            with suppress(RuntimeError, OSError):
+                self.release()
+            raise
+        self.release()
+
+    def release(self) -> None:
+        if self._pressed:
+            self.connection.touch_up()
+            self._pressed = False
+
+    def close(self) -> None:
+        self.release()
+
+    def backend_name(self) -> str:
+        return "mumu"
+
+
 class SendInputDriver:
     """把 720×1280 校正像素送進模擬器客戶區。只在 Windows 上使用。"""
 
@@ -820,16 +862,106 @@ def _release_pressed_inputs() -> None:
         user32.keybd_event(vk, 0, 0x0002, 0)
 
 
-def emergency_stop_requested() -> bool:
-    """F12，或游標在主螢幕左上角 (0, 0)。"""
-    if sys.platform != "win32":
-        return False
-    user32 = ctypes.windll.user32
-    if user32.GetAsyncKeyState(0x7B) & 0x8000:
+STOP_HOLD_S = 0.8
+
+
+class EmergencyStop:
+    """F12 或游標停在主螢幕左上角，要持續 STOP_HOLD_S 才算。
+
+    只看一瞬間會誤判：滑鼠滑進左邊的螢幕、別的程式用 F12，都曾可能中斷對戰。
+    """
+
+    def __init__(self, signal, clock=time.monotonic) -> None:
+        self._signal, self._clock = signal, clock
+        self._since: float | None = None
+
+    def __call__(self) -> bool:
+        reason = self._signal()
+        if reason is None:
+            self._since = None
+            return False
+        now = self._clock()
+        if self._since is None:
+            self._since = now
+        if now - self._since < STOP_HOLD_S:
+            return False
+        print(f"緊急停止原因：{reason}", flush=True)
         return True
+
+
+CORNER = (0, 0)
+CORNER_POLL_S = 0.005
+# 真的把滑鼠移到角落，路上會經過別的位置；遠端桌面連線時是一下子跳過去。
+PATH_WINDOW_S = 1.0
+MIN_PATH_POINTS = 2
+
+
+class CornerWatch:
+    """游標是不是被移到左上角。直接跳到角落的不算，會印出來。"""
+
+    def __init__(self, log=lambda text: print(text, flush=True)) -> None:
+        self._log = log
+        self._path: list[tuple[float, tuple[int, int]]] = []
+        self._last: tuple[int, int] | None = None
+        self.held = False
+
+    def feed(self, point: tuple[int, int], now: float) -> None:
+        if point == self._last:
+            return
+        previous, self._last = self._last, point
+        if point != CORNER:
+            self.held = False
+            if previous is not None:
+                self._path = [item for item in self._path if now - item[0] <= PATH_WINDOW_S]
+                self._path.append((now, point))
+            return
+        moved = {item[1] for item in self._path if now - item[0] <= PATH_WINDOW_S}
+        self.held = len(moved) >= MIN_PATH_POINTS
+        stamp = time.strftime("%H:%M:%S")
+        verdict = "算緊急停止" if self.held else "是直接跳過去的，不算緊急停止"
+        self._log(f"{stamp} 游標從 {previous} 到主螢幕左上角，前 1 秒經過 {len(moved)} 個位置，{verdict}")
+
+
+_corner_watch = CornerWatch()
+_corner_thread: threading.Thread | None = None
+
+
+def _cursor() -> tuple[int, int] | None:
     point = wintypes.POINT()
-    user32.GetCursorPos(ctypes.byref(point))
-    return point.x <= 0 and point.y <= 0
+    # 桌面鎖定或切換時會失敗，座標留在 (0, 0)，不能當成使用者移到角落。
+    if ctypes.windll.user32.GetCursorPos(ctypes.byref(point)):
+        return point.x, point.y
+    return None
+
+
+def _watch_corner() -> None:
+    while True:
+        point = _cursor()
+        if point is not None:
+            _corner_watch.feed(point, time.monotonic())
+        time.sleep(CORNER_POLL_S)
+
+
+def _stop_signal() -> str | None:
+    global _corner_thread
+    if sys.platform != "win32":
+        return None
+    if _corner_thread is None:
+        _corner_thread = threading.Thread(target=_watch_corner, name="corner-watch", daemon=True)
+        _corner_thread.start()
+    if ctypes.windll.user32.GetAsyncKeyState(0x7B) & 0x8000:
+        return "F12"
+    if _corner_watch.held and _cursor() == CORNER:
+        return "游標停在主螢幕左上角"
+    return None
+
+
+_emergency_stop = EmergencyStop(_stop_signal)
+
+
+def emergency_stop_requested() -> bool:
+    """使用者按住 F12，或把滑鼠移到主螢幕左上角 (0, 0) 停約 1 秒。"""
+    return _emergency_stop()
 
 
 def _send_mouse(user32, dx: int, dy: int, flags: int) -> None:

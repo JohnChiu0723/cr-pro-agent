@@ -98,7 +98,7 @@ class EndingTests(unittest.TestCase):
         meter.observe(_state("battle"), wait_action())
         meter.observe(_state("non_battle"), wait_action())
         self.assertEqual([e["kind"] for e in meter.take_events()], ["non_battle"])
-        clock.t = 5.1
+        clock.t = self.module.SETTLE_TIMEOUT_S + 0.1
         meter.observe(_state("non_battle"), wait_action())
         events = meter.take_events()
         self.assertEqual([e["kind"] for e in events], ["timeout"])
@@ -112,10 +112,10 @@ class EndingTests(unittest.TestCase):
         meter.observe(_state("battle", elapsed_s=42.66), wait_action())
         meter.observe(_state("non_battle", elapsed_s=42.66), wait_action())
         # state.elapsed_s 凍結不動，單調時鐘往前走才觸發逾時。
-        clock.t = 4.9
+        clock.t = self.module.SETTLE_TIMEOUT_S - 0.1
         meter.observe(_state("non_battle", elapsed_s=42.66), wait_action())
         self.assertEqual(meter.matches_done, 0)
-        clock.t = 5.0
+        clock.t = self.module.SETTLE_TIMEOUT_S
         meter.observe(_state("non_battle", elapsed_s=42.66), wait_action())
         self.assertEqual(meter.matches_done, 1)
         self.assertTrue(meter.summary()["terminal_timeout"])

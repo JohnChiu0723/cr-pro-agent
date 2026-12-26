@@ -282,7 +282,7 @@ class YOLODetector(Detector):
         threshold: float = DEFAULT_CONFIDENCE,
         device: int | str = 0,
         half: bool = True,
-        imgsz: int = 640,
+        imgsz: int | None = None,
     ) -> None:
         self.weights_path = weights_path
         self.engine_path = weights_path
@@ -290,7 +290,9 @@ class YOLODetector(Detector):
         self.threshold = threshold
         self.device = device
         self.half = half
-        self.imgsz = imgsz
+        # 沒指定就用權重訓練時的尺寸，讀不到才用 LIVE_IMGSZ。
+        self.imgsz = LIVE_IMGSZ if imgsz is None else int(imgsz)
+        self._imgsz_fixed = imgsz is not None
         self._model = None
         self._graphs_enabled = False
         self._graph = None
@@ -323,11 +325,15 @@ class YOLODetector(Detector):
                 model.fuse()
             except Exception:
                 pass
+        if not self._imgsz_fixed:
+            trained = (getattr(model, "overrides", None) or {}).get("imgsz")
+            if isinstance(trained, int) and trained > 0:
+                self.imgsz = trained
         self._model = model
         self._warm_predictor()
 
     def _warm_predictor(self) -> None:
-        """第一次 predict 會建 predictor，順便把 LIVE_IMGSZ 的 cuDNN kernel 暖好。"""
+        """第一次 predict 會建 predictor，順便把 self.imgsz 的 cuDNN kernel 暖好。"""
         import numpy as np
 
         try:
@@ -437,8 +443,8 @@ class YOLODetector(Detector):
         )
 
     def _reuse_predict(self, predictor, bgr):
-        predictor.args.imgsz = LIVE_IMGSZ
-        predictor.imgsz = [LIVE_IMGSZ, LIVE_IMGSZ]
+        predictor.args.imgsz = self.imgsz
+        predictor.imgsz = [self.imgsz, self.imgsz]
         predictor.args.conf = self.threshold
         predictor.args.agnostic_nms = True
         predictor.batch = (["frame"], [bgr], [""])
@@ -558,6 +564,58 @@ class YOLODetector(Detector):
 
 class TensorRTDetector(YOLODetector):
     """舊名稱。engine、onnx、pt 都走 ultralytics，不再自己綁 TensorRT。"""
+
+
+class SupplementedDetector(Detector):
+    """原模型照舊認它學過的卡，補充模型只負責原模型沒學過的卡。
+
+    兩者框到同一個東西時留信心高的：原模型遇到沒學過的單位會硬認成長得像的卡，
+    補充模型偶爾也會把騎士這類舊單位看成新卡。
+    """
+
+    def __init__(self, base: YOLODetector, extra: YOLODetector) -> None:
+        self.base, self.extra = base, extra
+        self.new_names: frozenset[str] = frozenset()
+        self._pool = None
+
+    @property
+    def imgsz(self) -> int:
+        return self.base.imgsz
+
+    def load(self) -> None:
+        self.base.load()
+        self.extra.load()
+        known, wider = ({_split_name(raw, False)[0] for raw in _ordered_names(d._model.names)}
+                        for d in (self.base, self.extra))
+        self.new_names = frozenset(wider - known)
+        if not self.new_names:
+            raise ValueError(f"補充權重沒有新的卡：{self.extra.weights_path}")
+        if self.base.inference_settings()[0] == "cpu":
+            # 用處理器時兩個模型各約 120 ms，同時跑才不會把反應拖慢一倍。
+            from concurrent.futures import ThreadPoolExecutor
+
+            self._pool = ThreadPoolExecutor(1, thread_name_prefix="extra-detector")
+
+    def detect(self, frame) -> list[Detection]:
+        if not self.new_names:
+            self.load()
+        if self._pool is None:
+            extra, found = self.extra.detect(frame), self.base.detect(frame)
+        else:
+            pending = self._pool.submit(self.extra.detect, frame)
+            found = self.base.detect(frame)
+            extra = pending.result()
+        added = [d for d in extra if d.name in self.new_names]
+        added = [new for new in added
+                 if all(d.confidence < new.confidence for d in found if _covered(d.bbox, new.bbox))]
+        return added + [d for d in found if not any(_covered(d.bbox, new.bbox) for new in added)]
+
+
+def _covered(a, b) -> bool:
+    """較小的框有六成以上落在另一個框裡。大小差很多的重複框，IoU 看不出來。"""
+    width = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+    height = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+    return width > 0 and height > 0 and width * height >= 0.6 * min(a[2] * a[3], b[2] * b[3])
 
 
 BAR_FOOT_OFFSET_PX = 16.0

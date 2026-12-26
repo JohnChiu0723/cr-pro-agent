@@ -1008,6 +1008,7 @@ class PolicyOutputV4(TensorRecordV4):
     next_state: RecurrentPolicyStateV4
     action_components: ActionEvaluationComponentsV4 | None = None
     argmax: ActionArgmaxV4 | None = None
+    gate_play_prob: Tensor | None = None  # Opt-in eager diagnostics, not part of the action record.
 
 
 _PADDING_VALUES = {

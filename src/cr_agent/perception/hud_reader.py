@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from functools import lru_cache
 from pathlib import Path
 
 from cr_agent.estimator.card_cycle import EvolutionCounter
@@ -51,13 +52,15 @@ def is_ready(image, *, threshold: float = 0.25) -> bool:
     hue, saturation, value = hsv_channels(rgb)
     gray_limit = max(0.05, float(threshold))
     gray = (saturation < gray_limit) & (value > 0.12) & (value < 0.82)
-    if float(gray.mean()) >= 0.55:
+    # 灰掉的牌整張褪成灰階（實機 96% 以上像素無彩度）。骷髏兵這種本來就灰白的卡面，亮著時只有兩成。
+    faded = float((saturation < 0.08).mean()) >= 0.5
+    if faded and float(gray.mean()) >= 0.55:
         return False
     height, width = int(rgb.shape[0]), int(rgb.shape[1])
     y1, y2 = int(height * 0.20), max(int(height * 0.20) + 1, int(height * 0.82))
     x1, x2 = int(width * 0.16), max(int(width * 0.16) + 1, int(width * 0.84))
     clock = (saturation < gray_limit) & (value > 0.68)
-    if float(gray.mean()) >= 0.40 and float(clock[y1:y2, x1:x2].mean()) >= 0.12:
+    if faded and float(gray.mean()) >= 0.40 and float(clock[y1:y2, x1:x2].mean()) >= 0.12:
         return False
     green = (hue >= 75.0) & (hue <= 165.0) & (saturation >= 0.25) & (value >= 0.20)
     if float(green.mean()) >= 0.40:
@@ -105,10 +108,8 @@ BAND_OTHER_MAX = 0.10
 CROWN_SCORE_MIN = 0.80
 # 皇冠列左錨定三槽（皇冠模板左上 x≈148/313/478，間距 165，槽界取相鄰中點）。
 SLOT_X = ((60, 230), (230, 395), (395, 680))
-# 遮擋判定：槽內「平坦（近均勻）」像素比例（右、下灰階差皆 < FLAT_TOL）超過
-# OCCLUSION_FLAT_MIN 即為被遮擋，無法確認。顏色無關：黑 0／灰 128／棕 (120,70,20) 皆判。
-FLAT_TOL = 3
-OCCLUSION_FLAT_MIN = 0.70
+# 指定開發圖的真空墊最低 0.895，遮擋最高 0.525（TM_CCOEFF_NORMED）。
+EMPTY_PAD_SCORE_MIN = 0.75
 
 
 def is_elixir_track(red: int, green: int, blue: int) -> bool:
@@ -189,21 +190,40 @@ def _crown_pink(hue, saturation, value):
     return ((hue <= 20.0) | (hue >= 330.0)) & (saturation >= 0.31) & (value >= 0.31)
 
 
-_CROWN_TEMPLATE = None
-_CROWN_TEMPLATE_LOADED = False
+def _load_settlement_template_gray(filename: str):
+    """從資產目錄讀取灰階模板，找不到或無法解碼就回 None。"""
+    import cv2
+
+    path = Path(__file__).resolve().parents[3] / "assets" / filename
+    try:
+        if not path.is_file():
+            return None
+        bgr = cv2.imread(str(path))
+        if bgr is None:
+            return None
+        gray = cv2.cvtColor(bgr, cv2.COLOR_BGR2GRAY)
+    except (OSError, cv2.error):
+        return None
+    return gray
 
 
+@lru_cache(maxsize=1)
 def _crown_template_gray():
-    """皇冠模板（灰階，遊戲固定金皇冠精靈）。找不到資產回 None（不當空墊）。"""
-    global _CROWN_TEMPLATE, _CROWN_TEMPLATE_LOADED
-    if not _CROWN_TEMPLATE_LOADED:
-        _CROWN_TEMPLATE_LOADED = True
-        import cv2
+    gray = _load_settlement_template_gray("crown_template.png")
+    return gray if gray is not None and gray.min() != gray.max() else None
 
-        path = Path(__file__).resolve().parents[3] / "assets" / "crown_template.png"
-        if path.is_file():
-            _CROWN_TEMPLATE = cv2.cvtColor(cv2.imread(str(path)), cv2.COLOR_BGR2GRAY)
-    return _CROWN_TEMPLATE
+
+@lru_cache(maxsize=1)
+def _empty_pad_templates_gray():
+    import numpy as np
+
+    # 開發圖 after_fail.png 的空墊中央交叉縫：左 (148,638)、中 (314,628)、
+    # 右 (481,638) 各取 69×32，原尺寸橫排。
+    atlas = _load_settlement_template_gray("empty_pad_template.png")
+    if atlas is None or atlas.shape != (32, 69 * len(SLOT_X)):
+        return None
+    pads = np.hsplit(atlas, len(SLOT_X))
+    return pads if all(pad.min() != pad.max() for pad in pads) else None
 
 
 def _band_fractions(image):
@@ -245,56 +265,42 @@ def is_full_settlement(frame_720x1280) -> bool:
     return settlement_orientation(frame_720x1280) is not None
 
 
-def _slot_flat_fraction(image, roi) -> float:
-    """槽內「平坦（近均勻）」像素比例：右、下鄰近灰階差皆 < FLAT_TOL。
-
-    遮罩是純均勻區域（任何顏色），平坦比例高；正常皇冠列（皇冠/空墊/色帶）有紋理，
-    平坦比例低。此為顏色無關的遮擋訊號。
-    """
-    import cv2
-    import numpy as np
-
-    rgb = as_rgb_array(crop(image, roi))
-    if rgb is None or rgb.shape[0] < 2 or rgb.shape[1] < 2:
-        return 0.0
-    gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY).astype(np.int16)
-    gx = np.abs(np.diff(gray, axis=1))
-    gy = np.abs(np.diff(gray, axis=0))
-    flat = (gx[:-1, :] < FLAT_TOL) & (gy[:, :-1] < FLAT_TOL)
-    return float(flat.mean())
-
-
-def _slot_has_crown(image, roi, tmpl) -> bool:
-    """槽內是否有皇冠（模板比對最大分數 >= CROWN_SCORE_MIN）。"""
+def _slot_template_score(gray, tmpl) -> float:
+    """回傳槽內最高模板分數；放不下模板時不匹配。"""
     import cv2
 
-    gray = cv2.cvtColor(as_rgb_array(crop(image, roi)), cv2.COLOR_RGB2GRAY)
     if gray.shape[0] < tmpl.shape[0] or gray.shape[1] < tmpl.shape[1]:
-        return False
-    res = cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED)
-    score = float(res.max())
-    return score == score and score >= CROWN_SCORE_MIN
+        return -1.0
+    return float(cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED).max())
 
 
 def classify_slots(image, roi) -> list[str] | None:
     """把皇冠列的三個槽各歸為 'crown' / 'unclear' / 'empty'。
 
-    正面辨識到皇冠才算 crown、正面辨識到空墊（有紋理）才算 empty、其餘 unclear。
+    正面辨識到皇冠才算 crown、正面辨識到空墊才算 empty、其餘 unclear。
     模板資產載入失敗時回 None（整列都無法確認，不視為空）。
     """
-    tmpl = _crown_template_gray()
-    if tmpl is None:
+    import cv2
+
+    crown_template = _crown_template_gray()
+    pads = _empty_pad_templates_gray()
+    if crown_template is None or pads is None:
         return None
     left, top, right, bottom = roi
     states = []
-    for x0, x1 in SLOT_X:
+    for (x0, x1), pad_template in zip(SLOT_X, pads, strict=True):
         slot_roi = (max(left, x0), top, min(right, x1), bottom)
-        if _slot_has_crown(image, slot_roi, tmpl):
-            states.append("crown")
-        elif _slot_flat_fraction(image, slot_roi) >= OCCLUSION_FLAT_MIN:
+        rgb = as_rgb_array(crop(image, slot_roi))
+        if rgb is None:
             states.append("unclear")
-        else:
+            continue
+        gray = cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY)
+        if _slot_template_score(gray, crown_template) >= CROWN_SCORE_MIN:
+            states.append("crown")
+        elif _slot_template_score(gray, pad_template) >= EMPTY_PAD_SCORE_MIN:
             states.append("empty")
+        else:
+            states.append("unclear")
     return states
 
 
@@ -343,6 +349,11 @@ def is_settlement_screen(frame_720x1280) -> bool:
     return crowns >= SETTLEMENT_CROWN_ROW_MIN or score >= SETTLEMENT_CROWN_SCORE_MIN
 
 
+def _elixir_drop_pixel(red: int, green: int, blue: int) -> bool:
+    """聖水滴是洋紅色，藍一定比綠高。「搜尋對手」頁的磚紅底色也過得了 is_elixir_pink，藍卻比綠低。"""
+    return is_elixir_pink(red, green, blue) and blue > green
+
+
 def detect_screen_state(frame_720x1280) -> str:
     """底部同時有聖水滴圖示和聖水條槽，才是實際對戰。否則是結算、寶箱或大廳。
 
@@ -361,13 +372,14 @@ def detect_screen_state(frame_720x1280) -> str:
     if is_settlement_screen(image):
         return "non_battle"  # 結算/獎盃/動畫（非完整結算）→ 停手，不猜勝負
     bar = _fraction(crop(image, ELIXIR_BAR_ROI), _slot_pixel)
-    icon = _fraction(crop(image, ELIXIR_ICON_ROI), is_elixir_pink)
+    icon = _fraction(crop(image, ELIXIR_ICON_ROI), _elixir_drop_pixel)
     battle = bar >= 0.72 and icon >= 0.28
     return "battle" if battle else "non_battle"
 
 
 def elixir_from_image(image) -> float | None:
-    ratio = fill_ratio(column_flags(image, is_elixir_pink), max_gap=2)
+    # 選中手牌時，聖水條上會畫一個白框標出那張卡的費用；框線約 4 欄，要跨過去，否則讀到的是費用。
+    ratio = fill_ratio(column_flags(image, is_elixir_pink), max_gap=6)
     if ratio is None:
         return None
     # 量化到 0.1 費。色條本身是連續的，四捨五入只發生在最後。
@@ -398,6 +410,60 @@ def build_card_classifier(
     return TemplateCardClassifier(folder)
 
 
+# 只用 probe_02 訂定：空槽與轉場最高 0.49，冷卻中的灰階卡多在 0.5 以上。
+LIVE_CARD_SCORE_MIN = 0.55
+
+
+class LiveCardClassifier(CardClassifier):
+    """用實機手牌截圖比對指定牌組；沒有把握就交給 fallback。
+
+    assets/live_cards/<卡名>.png 是同一手牌 ROI 的實機裁片。只比對牌組內的卡。
+    """
+
+    SIZE = (54, 60)
+
+    def __init__(self, deck, fallback: CardClassifier, folder: str | Path | None = None) -> None:
+        import cv2
+
+        root = Path(folder) if folder is not None else Path(__file__).resolve().parents[3] / "assets" / "live_cards"
+        self.fallback = fallback
+        self.templates: dict[str, object] = {}
+        for name in deck:
+            path = root / f"{name}.png"
+            bgr = cv2.imread(str(path)) if path.is_file() else None
+            if bgr is not None:
+                self.templates[name] = self.template(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+
+    @classmethod
+    def template(cls, rgb):
+        import cv2
+
+        gray = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), cls.SIZE, interpolation=cv2.INTER_AREA)
+        return gray[6:54, 5:49]
+
+    def scores(self, image) -> dict[str, float]:
+        import cv2
+
+        rgb = as_rgb_array(image)
+        if rgb is None or rgb.shape[0] < 8 or rgb.shape[1] < 8:
+            return {}
+        gray = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), self.SIZE, interpolation=cv2.INTER_AREA)
+        return {
+            name: float(cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED).max())
+            for name, tmpl in self.templates.items()
+        }
+
+    def identify(self, image) -> str | None:
+        scores = self.scores(image)
+        if scores:
+            name = max(scores, key=scores.get)
+            if scores[name] >= LIVE_CARD_SCORE_MIN:
+                return name
+        if len(self.templates) == 8:
+            return None  # 整副牌都有模板仍對不上：空槽、轉場或倒數遮住，不猜牌組外的卡。
+        return self.fallback.identify(image)
+
+
 class HudReader:
     def __init__(
         self,
@@ -409,7 +475,9 @@ class HudReader:
     ) -> None:
         self.catalog = catalog
         self.classifier = classifier or CardClassifier()
-        self.evolution = EvolutionCounter(evo_cycles or (catalog.evo_map() if catalog else {}))
+        # 只有真的放進覺醒格的卡才會充能。卡表的 evo_map 是「有覺醒版的卡」，不能當成已裝備；
+        # 沒指定就當作沒裝備，避免把普通手牌標成覺醒送進模型。
+        self.evolution = EvolutionCounter(evo_cycles)
         self.ready_saturation = ready_saturation
 
     def read_elixir(self, image, roi: tuple[float, float, float, float]) -> float | None:
@@ -429,8 +497,8 @@ class HudReader:
             stats = self.catalog.get(name)
             if stats is not None:
                 cost = stats.cost
-                required = stats.evo_cycles
         if name:
+            required = self.evolution.cycles.get(name)
             charges = self.evolution.charges.get(name, 0)
             if required is not None:
                 evo_ready = charges >= required

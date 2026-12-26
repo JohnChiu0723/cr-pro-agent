@@ -56,17 +56,17 @@ class CoordinateOriginTests(unittest.TestCase):
             positions[origin] = (round(float(unit.x), 4), round(float(unit.y), 4))
         self.assertEqual(positions[(0, 0)], positions[(1563, 15)])
         self.assertEqual(positions[(0, 0)], positions[(1600, 0)])
-        # 畫面中心腳點應落在競技場中心 x≈9、y≈14.97（非桌面原點偏移後的 56.x）。
+        # 畫面中心在河的下方約 3.6 格（非桌面原點偏移後的 56.x）。
         x, y = positions[(0, 0)]
-        self.assertAlmostEqual(x, 9.0, places=3)
-        self.assertAlmostEqual(y, 14.9703, places=3)
+        self.assertAlmostEqual(x, 9.0, delta=0.05)
+        self.assertAlmostEqual(y, 12.38, delta=0.05)
 
     def test_off_center_foot_points_are_not_a_constant_or_clamped(self):
         arena = _arena()
         engine = _engine_with_calibration(arena)
         # 兩個不同腳點，三個桌面原點各得到一致結果，且與 frame 相對像素的線性映射吻合。
         cases = {
-            (0.5, 0.5): (9.0, 14.9703),
+            (0.5, 0.5): arena.screen_to_arena(360, 640),
             (0.25, 0.75): (arena.screen_to_arena(0.25 * 720, 0.75 * 1280)[0],
                            arena.screen_to_arena(0.25 * 720, 0.75 * 1280)[1]),
         }
@@ -82,6 +82,17 @@ class CoordinateOriginTests(unittest.TestCase):
         second = engine._unit_from_detection(Frame(None, 720, 1280, 0.0), _det(0.25, 0.75))
         self.assertNotEqual((round(float(first.x), 4), round(float(first.y), 4)),
                             (round(float(second.x), 4), round(float(second.y), 4)))
+
+    def test_landmarks_of_the_battle_picture_are_on_their_true_tiles(self):
+        """量自 720x1280 實戰畫面：橋的上下緣是河的兩岸，塔心在格子上的已知位置。"""
+        arena = _arena()
+        for pixel, tile in (((172, 541), (3.5, 16.0)), ((549, 541), (14.5, 16.0)),
+                            ((172, 514), (3.5, 17.0)), ((549, 568), (14.5, 15.0)),
+                            ((172, 801), (3.5, 6.5)), ((549, 281), (14.5, 25.5)), ((360, 897), (9.0, 3.0))):
+            for got, want in zip(arena.screen_to_arena(*pixel), tile):
+                self.assertAlmostEqual(got, want, delta=0.1, msg=f"{pixel}")
+            for got, want in zip(arena.arena_to_screen(*tile), pixel):
+                self.assertAlmostEqual(got, want, delta=3.0, msg=f"{tile}")
 
 
 if __name__ == "__main__":

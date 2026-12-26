@@ -11,6 +11,7 @@ from .tensors import (
     CANDIDATE_ABILITY,
     CANDIDATE_DEPLOY,
     TARGET_GRID,
+    target_xy_from_cell,
 )
 
 NATIVE_TICK_MS = 50

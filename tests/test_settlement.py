@@ -7,12 +7,14 @@
 from __future__ import annotations
 
 import importlib.util
+import shutil
 import sys
 import unittest
 from pathlib import Path
 
 import cv2
 import numpy as np
+import pytest
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -24,14 +26,20 @@ from cr_agent.perception.capture import Frame  # noqa: E402
 from cr_agent.perception.hud_reader import (  # noqa: E402
     CROWN_BOTTOM_ROI,
     CROWN_TOP_ROI,
+    classify_slots,
     detect_screen_state,
     settle_outcome,
+    settlement_orientation,
 )
 from cr_agent.state.schemas import CardSlot, ElixirInterval, GameState, wait_action  # noqa: E402
 
 # 皇冠模板左上角位置（上列紅=敵、下列藍=我），左錨定三槽。
 TOP_POS = [(148, 198), (313, 178), (478, 178)]
 BOTTOM_POS = [(150, 573), (313, 573), (478, 573)]
+TOP_PADS = [(148, 238), (314, 228), (481, 238)]
+BOTTOM_PADS = [(148, 638), (314, 628), (481, 638)]
+ROW_MASKS = {"red": (165, 319, 92, 445), "blue": (550, 680, 92, 445)}
+CHECKER_SIZES = (1, 3, 8, 16)
 
 
 def _crown_rgb():
@@ -45,7 +53,7 @@ def _crown_rgb():
 
 
 def _settlement_image(red_crowns: int, blue_crowns: int):
-    """合成完整結算（上紅下藍色帶 + 指定皇冠數）。空墊背景加金色雜訊，模擬有紋理的橫幅。"""
+    """合成完整結算：有紋理的背景與色帶，加上各槽的皇冠或真實空墊圖樣。"""
     img = np.zeros((1280, 720, 3), dtype=np.uint8)
     rng = np.random.default_rng(42)
     base = np.array([175, 145, 55], dtype=np.float64)
@@ -56,10 +64,18 @@ def _settlement_image(red_crowns: int, blue_crowns: int):
     img[640:800, 40:680] = (40, 80, 220)   # 下段藍帶（我）
     crown = _crown_rgb()
     h, w = crown.shape[:2]
-    for x, y in TOP_POS[:red_crowns]:
-        img[y:y + h, x:x + w] = crown
-    for x, y in BOTTOM_POS[:blue_crowns]:
-        img[y:y + h, x:x + w] = crown
+    atlas = cv2.imread(str(ROOT / "assets" / "empty_pad_template.png"), cv2.IMREAD_COLOR)
+    assert atlas is not None, "assets/empty_pad_template.png 缺檔"
+    pads = np.hsplit(atlas, 3)
+    for count, crown_positions, pad_positions in (
+        (red_crowns, TOP_POS, TOP_PADS),
+        (blue_crowns, BOTTOM_POS, BOTTOM_PADS),
+    ):
+        for x, y in crown_positions[:count]:
+            img[y:y + h, x:x + w] = crown
+        for (x, y), pad in zip(pad_positions[count:], pads[count:], strict=True):
+            ph, pw = pad.shape[:2]
+            img[y:y + ph, x:x + pw] = pad
     return img
 
 
@@ -73,6 +89,20 @@ def _battle_image():
     img[top:bottom, left:split] = (230, 40, 180)
     img[top:bottom, split:right] = (30, 80, 220)
     return img
+
+
+def _textured_masks(shape, pasted_content):
+    height, width = shape
+    y, x = np.indices(shape)
+    for size in CHECKER_SIZES:
+        checker = np.where((x // size + y // size) % 2, 240, 20)
+        yield f"checker-{size}", checker.astype(np.uint8)[:, :, None]
+    noise = np.random.default_rng(41).integers(0, 256, size=(height, width, 3), dtype=np.uint8)
+    yield "noise", noise
+    yield "stripes", np.where(x // 3 % 2, 240, 20).astype(np.uint8)[:, :, None]
+    gradient = np.broadcast_to(np.linspace(16, 240, width, dtype=np.uint8), shape)
+    yield "gradient", gradient[:, :, None]
+    yield "pasted-content", pasted_content
 
 
 class WaitPolicy:
@@ -116,6 +146,46 @@ class ReadingTests(unittest.TestCase):
         self.assertIsNone(settle_outcome(img))
         self.assertEqual(detect_screen_state(img), "non_battle")
 
+    def test_textured_occlusion_leaves_winning_row_unconfirmed(self):
+        # 遮住較多皇冠的一方；若遮擋被當成空墊，勝負就會反轉。
+        for row, roi, counts, truth in (
+            ("red", CROWN_TOP_ROI, (2, 1), "defeat"),
+            ("blue", CROWN_BOTTOM_ROI, (1, 2), "victory"),
+        ):
+            image = _settlement_image(*counts)
+            self.assertEqual(settle_outcome(image), truth)
+            y0, y1, x0, x1 = ROW_MASKS[row]
+            height, width = y1 - y0, x1 - x0
+            content = image[310:310 + height, 40:40 + width]
+            for kind, patch in _textured_masks((height, width), content):
+                with self.subTest(row=row, kind=kind):
+                    masked = image.copy()
+                    masked[y0:y1, x0:x1] = patch
+                    self.assertEqual(settlement_orientation(masked), "top_red")
+                    self.assertIsNone(settle_outcome(masked))
+                    self.assertEqual(classify_slots(masked, roi), ["unclear", "unclear", "empty"])
+                    self.assertEqual(detect_screen_state(masked), "non_battle")
+
+    def test_real_two_to_one_defeat_with_textured_red_occlusion(self):
+        path = ROOT / (
+            "runs/stabilize/2026-12-02_2115/live/probe_02/overlay/ending/"
+            "e000002_non_battle_1596.032.jpg"
+        )
+        if not path.is_file():
+            self.skipTest(f"本機無開發圖：{path.name}")
+        image = cv2.cvtColor(cv2.imread(str(path)), cv2.COLOR_BGR2RGB)
+        self.assertEqual(settle_outcome(image), "defeat")
+        y0, y1, x0, x1 = ROW_MASKS["red"]
+        height, width = y1 - y0, x1 - x0
+        content = image[840:840 + height, 40:40 + width]
+        for kind, patch in _textured_masks((height, width), content):
+            with self.subTest(kind=kind):
+                masked = image.copy()
+                masked[y0:y1, x0:x1] = patch
+                self.assertEqual(settlement_orientation(masked), "top_red")
+                self.assertIsNone(settle_outcome(masked))
+                self.assertEqual(detect_screen_state(masked), "non_battle")
+
     def test_crown_roi_constants_match_positions(self):
         # 皇冠位置必須落在皇冠列 ROI 內（槽界左錨定三槽）。
         for x, y in TOP_POS:
@@ -124,6 +194,32 @@ class ReadingTests(unittest.TestCase):
         for x, y in BOTTOM_POS:
             self.assertGreaterEqual(x, CROWN_BOTTOM_ROI[0])
             self.assertLess(x + 54, CROWN_BOTTOM_ROI[2])
+
+
+@pytest.mark.parametrize("broken", ["crown_template.png", "empty_pad_template.png"])
+@pytest.mark.parametrize("corrupt", [False, True], ids=["missing", "corrupt"])
+def test_unreadable_template_rejects_entire_row(tmp_path, broken, corrupt):
+    image = _settlement_image(red_crowns=3, blue_crowns=0)
+    assets = tmp_path / "assets"
+    assets.mkdir()
+    for name in ("crown_template.png", "empty_pad_template.png"):
+        if name == broken:
+            if corrupt:
+                (assets / name).write_bytes(b"not a PNG")
+        elif (ROOT / "assets" / name).is_file():
+            shutil.copyfile(ROOT / "assets" / name, assets / name)
+
+    # 載入獨立模組，讓正式載入器讀取暫存資產且不污染其他測試的快取。
+    spec = importlib.util.spec_from_file_location(
+        "settlement_test_hud_reader", ROOT / "src/cr_agent/perception/hud_reader.py",
+    )
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    module.__file__ = str(tmp_path / "src/cr_agent/perception/hud_reader.py")
+
+    assert module.classify_slots(image, CROWN_TOP_ROI) is None
+    assert module.settle_outcome(image) is None
+    assert module.detect_screen_state(image) == "non_battle"
 
 
 class EngineMeterIntegrationTests(unittest.TestCase):
@@ -166,7 +262,7 @@ class EngineMeterIntegrationTests(unittest.TestCase):
         self.assertEqual(detect_screen_state(occluded), "non_battle")  # 不手填 defeat
         meter.observe(_state("non_battle"), wait_action())
         self.assertEqual(meter.matches_done, 0)
-        clock.t = 6.0
+        clock.t = self.module.SETTLE_TIMEOUT_S + 1.0
         meter.observe(_state("non_battle"), wait_action())
         self.assertEqual(meter.matches_done, 1)
         self.assertIsNone(meter.summary()["outcome"])

@@ -1,7 +1,7 @@
 """FirstLight V4 決策。純模型輸出原樣交給 Humanizer。
 
-V4 LSTM 以 20 Hz（每步 50 ms）訓練。實機感知可以跑 30 FPS 以上，
-這裡用節拍閘把中間幀收成 wait，而且不推進 hidden state。
+V4 LSTM 每步代表 5 個原生 tick（250 ms，4 Hz）。感知仍逐幀更新；
+未到下一個決策格點就回 wait，不組張量或推進 hidden state。
 """
 
 from __future__ import annotations
@@ -18,7 +18,7 @@ from cr_agent.state.tables import Catalog
 class FirstLightPolicy:
     """temperature <= 0 時，對合法遮罩後的動作 logits 做 argmax。"""
 
-    policy_tick_hz = 20.0
+    policy_tick_hz = 4.0
 
     def __init__(self, net, bundle: dict, catalog: Catalog | None = None, *, temperature: float = 0.0) -> None:
         self.net = net
@@ -37,7 +37,7 @@ class FirstLightPolicy:
         self._graphs_disabled = False
         self._hold: RecurrentPolicyStateV4 | None = None
         self.has_20_tick_delay = int(getattr(net.config, "card_runtime_feature_dim", 16)) >= 21
-        self._last_policy_s: float | None = None
+        self._next_policy_s: float | None = None
         self.policy_steps = 0
         self.last_decision: dict[str, float | int | str | None] = {}
         self.rollout_sink: list | None = None
@@ -84,25 +84,33 @@ class FirstLightPolicy:
     def _reset_memory(self) -> None:
         self.adapter.reset()
         self._recurrent = self.net.initial_state(1, device=self.device)
-        self._last_policy_s = None
+        self._next_policy_s = None
+
+    def reset_match(self) -> None:
+        """清除節拍和記憶；非戰鬥的呼叫者可重設而不用呼叫 choose。"""
+        self._reset_memory()
+        if self.trace_enabled:
+            self.last_trace = {
+                "inferred": False,
+                "reason": "non_battle",
+                "policy_steps": self.policy_steps,
+            }
 
     def hidden_abs_sum(self) -> float:
         state = self._recurrent
         return float(state.hidden.detach().abs().sum().item() + state.cell.detach().abs().sum().item())
 
-    def _policy_due(self, elapsed_s: float) -> bool:
-        last = self._last_policy_s
-        if last is None:
-            return True
-        period = 1.0 / float(self.policy_tick_hz)
-        return float(elapsed_s) - float(last) >= period - 1e-9
-
     def choose(self, state: GameState):
-        # 50 ms 節拍在組張量與 CUDA Graph 之前。時間倒退是新局，不當成中間幀。
+        if state.screen != "battle":
+            self.reset_match()
+            return wait_action()
+        # 重設優先於節拍；記住看到的最新戰鬥幀，而非僅記住推論幀。
         elapsed = float(state.elapsed_s)
-        last = self._last_policy_s
-        rewound = last is not None and elapsed + 1e-3 < float(last)
-        if state.screen == "battle" and not rewound and not self._policy_due(elapsed):
+        if elapsed < self.adapter.last_t or self.adapter.needs_reset(state):
+            self._reset_memory()
+        self.adapter.note_time(state)
+        due = self._next_policy_s
+        if due is not None and elapsed + 1e-9 < due:
             if self.trace_enabled:
                 self.last_trace = {
                     "inferred": False,
@@ -110,19 +118,6 @@ class FirstLightPolicy:
                     "policy_steps": self.policy_steps,
                 }
             return ActionCommand("wait", reason="policy_clock")
-        if state.screen != "battle":
-            self._reset_memory()
-            self.adapter.note_time(state)
-            if self.trace_enabled:
-                self.last_trace = {
-                    "inferred": False,
-                    "reason": "non_battle",
-                    "policy_steps": self.policy_steps,
-                }
-            return wait_action()
-        if self.adapter.needs_reset(state):
-            self._reset_memory()
-        self.adapter.note_time(state)
         import torch
 
         batch, plan = self.adapter.encode(state)
@@ -146,7 +141,10 @@ class FirstLightPolicy:
                     "policy_steps": self.policy_steps,
                 }
             raise
-        self._last_policy_s = float(state.elapsed_s)
+        # 正常延遲保留原格點，避免 160 ms 幀距把週期推成 320 ms。
+        # 已錯過整個格點就從當前幀重新定錨，不補跑。
+        period = 1.0 / float(self.policy_tick_hz)
+        self._next_policy_s = (elapsed if due is None or elapsed + 1e-9 >= due + period else due) + period
         self.policy_steps += 1
         self._remember_decision(output, plan)
         command = self.adapter.command_from(output, plan)
@@ -229,6 +227,8 @@ class FirstLightPolicy:
 
     def _run_net(self, batch, *, sample: bool):
         if not sample:
+            if self.trace_enabled:
+                return self.net.act(batch, self._recurrent, validate=False, collect_gate_play_prob=True)
             return self.net.act(batch, self._recurrent, validate=False)
         gate = getattr(self.net, "ppo_gate_temperature", 1.0)
         action = getattr(self.net, "ppo_action_temperature", 1.0)
@@ -239,6 +239,10 @@ class FirstLightPolicy:
                 setter_gate(max(self.temperature, 1e-6))
             if setter_action is not None:
                 setter_action(max(self.temperature, 1e-6))
+            if self.trace_enabled:
+                return self.net.sample_for_ppo_rollout(
+                    batch, self._recurrent, validate=False, collect_gate_play_prob=True,
+                )
             return self.net.sample_for_ppo_rollout(batch, self._recurrent, validate=False)
         finally:
             if setter_gate is not None:
@@ -279,6 +283,10 @@ class FirstLightPolicy:
         gate = int(output.actions.gate[0].item())
         count = int(output.actions.micro_action_count[0].item())
         legal_candidates, can_play = self._shadow_legal(batch)
+        gate_play_prob = getattr(output, "gate_play_prob", None)
+        unavailable = None
+        if gate_play_prob is None:
+            unavailable = "cuda_graph_not_captured" if self._last_backend == "cuda_graph" else "not_reported"
         decoded = None
         if command.kind == "play" and command.card_slot is not None:
             decoded = {
@@ -291,6 +299,8 @@ class FirstLightPolicy:
             "policy_steps": self.policy_steps,
             "backend": self._last_backend,
             "gate": gate,
+            "gate_play_prob": None if gate_play_prob is None else float(gate_play_prob[0].item()),
+            "gate_play_prob_reason": unavailable,
             "micro_actions": count,
             "model_kind": "play" if gate == 1 and count > 0 else "wait",
             "legal_candidates": legal_candidates,
