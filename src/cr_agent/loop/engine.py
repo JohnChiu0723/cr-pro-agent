@@ -72,6 +72,7 @@ BUILDING_FRONT = 1.16
 # 蝙蝠的位置取自框的中心，不是下緣，所以多修一點。
 FLYING_LIFT = {"minions": 0.7, "minion_horde": 0.7, "mega_minion": 0.0, "skeleton_dragons": 1.2, "bats": 1.4}
 # 我方野豬背對鏡頭，框底是豬的後腳，比所在的格子低。30 次落地等待時都低 0.7 到 0.8 格；敵方面向鏡頭，量起來沒有偏。
+# 和法術一起在 full_view 才修，現在的版本看到的不變。
 OWN_FOOT_LOW = {"hog_rider": 0.77}
 # 一次出幾隻的牌，落地時各站在離落點多遠（格）。和模擬相同。
 LANDING_SPOTS = {1: ((0.0, 0.0),), 3: ((0.0, 0.58), (-0.5, -0.29), (0.5, -0.29))}
@@ -112,6 +113,9 @@ def _on_own_king(action: ActionCommand) -> bool:
 
 
 class Engine:
+    # 模型訓練時看得到飛行和範圍法術才打開；沒練過的版本看到會亂掉。
+    full_view = False
+
     def __init__(
         self,
         belief: BeliefEngine,
@@ -134,7 +138,6 @@ class Engine:
         own_deck: tuple[str, ...] = (),
         full_view: bool = False,
     ) -> None:
-        # 模型訓練時看得到飛行和範圍法術才打開；沒練過的版本看到會亂掉。
         self.full_view = bool(full_view)
         self.field_spells = FieldSpells()
         self.own_deck = tuple(own_deck)
@@ -734,7 +737,7 @@ class Engine:
             y += BUILDING_FRONT
         elif air and category == "unit":
             y -= FLYING_LIFT.get(name, 1.0)
-        if det.side == "ally":
+        if self.full_view and det.side == "ally":
             y += OWN_FOOT_LOW.get(name, 0.0)
         hp = None
         image = getattr(frame, "image", None)
