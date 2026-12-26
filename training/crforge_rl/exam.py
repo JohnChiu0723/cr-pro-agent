@@ -67,15 +67,15 @@ HOG_DECKS = (DECKS[8], ("hog_rider", "musketeer", "cannon", "knight", "skeletons
 # Paper 2, from 2026-12-26: the account as it was in its live matches, with the errors measured there. Its
 # scores are never compared with those of paper 1.
 #   hog: 11 live matches of that day, 5 won. Towers 7, opponents 1 (2 times) or 2 (9 times) levels higher.
-#   giant: 64 live matches of 2026-12-25, 37 won. Towers 5, opponents mostly 2 or 3 levels higher; the card
-#   levels are those of the evening before, so they may be a little low.
+#   giant: 66 live matches of 2026-12-25, 37 won. Towers 5 in the first 13 and 6 after that, opponents 2
+#   (39 times) or 3 (22 times) levels higher.
 PAPERS = {
     "hog": (("hog_rider", "skeletons", "cannon", "zap", "fireball", "electro_spirit", "musketeer", "valkyrie"),
             (7, 7, 8, 7, 6, 7, 6, 6), 7, 7),
-    "giant": (DECK, CARD_LEVELS, 5, 6),
+    "giant": (DECK, (3, 7, 5, 5, 6, 6, 6, 6), 6, 7),
 }
-# 5, 48 and 23 of the 76 live matches of those two days whose lead is known and at least 1.
-PAPER_LEADS = (1, 2, 3), (5, 48, 23)
+# The leads in the 75 live matches of those two days whose lead is known and at least 1.
+PAPER_LEADS = (1, 2, 3), (5, 48, 22)
 VIEWS = ("measured", "clean")
 EPICS, EPIC_LEVEL = frozenset(("goblin_barrel", "witch", "skeleton_army", "baby_dragon", "pekka")), 6
 
