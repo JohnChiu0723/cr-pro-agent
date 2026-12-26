@@ -315,3 +315,20 @@ def test_tall_enemy_tower_skin_is_read_once_three_frames_agree():
     # The bar goes away with the tower, not up or down to another place.
     gone = [tracker.update(1.2 + i * 0.3, np.zeros_like(image)) for i in range(12)]
     assert gone[-1]["enemy_left"] == 0.0
+
+
+def test_helmet_tower_bar_is_found_and_a_speech_bubble_is_not_a_bar():
+    from pathlib import Path
+
+    import cv2
+
+    from cr_agent.perception.tower_bar import TowerBarTracker
+
+    crops = cv2.imread(str(Path(__file__).parent / "fixtures" / "helmet_tower_bars.png"))[..., ::-1]
+    plain, bubble = np.zeros((2, 1280, 720, 3), dtype=np.uint8)
+    plain[125:215, 120:620], bubble[125:215, 120:620] = crops[:90], crops[90:]
+    tracker = TowerBarTracker()
+    seen = [tracker.update(i * 0.3, bubble) for i in range(6)]
+    assert seen[-1]["enemy_left"] is None and seen[-1]["enemy_right"] == 1.0
+    seen = [tracker.update(1.8 + i * 0.3, plain) for i in range(6)]
+    assert 0.8 < seen[-1]["enemy_left"] < 0.95 and 0.75 < seen[-1]["enemy_right"] < 0.85

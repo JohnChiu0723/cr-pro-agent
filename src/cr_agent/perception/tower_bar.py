@@ -15,9 +15,10 @@ _BARS = {
     "enemy_king": (322, 428, 46, 49),
 }
 _MAX_DY, _MAX_DX = 10, 6
-# Some enemy tower skins are tall and push the bar 20 to 36 rows up. Together
-# with the search above, these shifts reach 46 rows.
-_TALL_SHIFTS = (-20, -36)
+# Some enemy tower skins are tall and push the bar 20 to 58 rows up (the helmet
+# towers are the tallest seen). Together with the search above, these shifts
+# reach 66 rows.
+_TALL_SHIFTS = (-20, -36, -56)
 _TALL_FRAMES = 3
 _TALL_MIN_RATIO = 0.5
 _OFFSETS = sorted(
@@ -186,6 +187,14 @@ def tower_bar_ratio(image_rgb: np.ndarray, name: str, shift: int = 0) -> float |
     return 0.02 if k == 0 else (k + 3) / (n + 3)
 
 
+def _has_red(image_rgb: np.ndarray, name: str, shift: int) -> bool:
+    """White counts as a bar being hit, so an emote's speech bubble reads as a full bar."""
+    x0, x1, y0, y1 = _BARS[name]
+    band = image_rgb[y0 + shift - _MAX_DY:y1 + shift + _MAX_DY, x0:x1].astype(np.int16)
+    red = (band[..., 0] > 190) & (band[..., 0] - band[..., 1] > 90)
+    return 2 * np.count_nonzero(red) >= 3 * (x1 - x0)
+
+
 _FALL_S, _FALL_HEALTHY_S = 1.5, 3.0
 _LOW_RATIO = 0.15
 _MIN_MISSING = 3  # One slow frame must not count as a long absence.
@@ -265,7 +274,7 @@ class TowerBarTracker:
         # so a short one up there is something else.
         for shift in _TALL_SHIFTS:
             ratio = tower_bar_ratio(image_rgb, name, shift)
-            if ratio is not None and ratio >= _TALL_MIN_RATIO:
+            if ratio is not None and ratio >= _TALL_MIN_RATIO and _has_red(image_rgb, name, shift):
                 last, count = self._candidate.get(name, (shift, 0))
                 count = count + 1 if last == shift else 1
                 self._candidate[name] = (shift, count)
