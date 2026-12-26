@@ -256,6 +256,7 @@ class _Player:
     wrapper: object
     version: int
     style: str
+    heat: float = 1.  # Below 1 it picks the likeliest card and tile more often; when to play is as before.
 
 
 def _play(args, name, games, results, stop, stack):
@@ -284,6 +285,7 @@ def _play(args, name, games, results, stop, stack):
     low_pool = low_arena_pool(sampler.lowest, cache.resolve)
     live_pool = LivePool(low_pool)
     decisions, began = 0, perf_counter()
+    heats = getattr(args, "heat", None) or {}
 
     def begin(match, game):
         # Both games of a pair share the seed, so the seats keep their levels and delays.
@@ -308,8 +310,8 @@ def _play(args, name, games, results, stop, stack):
             match.full_view[side] = path in getattr(args, "full_view", ())
         match.game = game
         match.tally = [{"plays": 0, "elixir_at_play": 0.} for _ in range(2)]
-        match.players = order(_Player(*loaded[game.a], SELF),
-                              None if game.b is None else _Player(*loaded[game.b], game.style))
+        match.players = order(_Player(*loaded[game.a], SELF, heats.get(game.a, 1.)),
+                              None if game.b is None else _Player(*loaded[game.b], game.style, heats.get(game.b, 1.)))
         for side, player in enumerate(match.players):
             if player is not None:
                 match.memory[side] = player.wrapper._new_seat()
@@ -321,7 +323,10 @@ def _play(args, name, games, results, stop, stack):
         players = [match.players[side] for match, side, _ in rows]
         if isinstance(wrapper.net.play_adapter, VersionRouter):
             wrapper.net.play_adapter.route([player.version for player in players])
-        step = _infer(wrapper.net, wrapper.device, rows, bf16=True)
+        heat = None
+        if any(player.heat != 1 for player in players):
+            heat = (torch.tensor([[player.heat] for player in players], device=wrapper.device),) * 2
+        step = _infer(wrapper.net, wrapper.device, rows, bf16=True, heat=heat)
         styles = [player.style for player in players]
         if any(style != SELF for style in styles):
             scalars = torch.cat([obs.match_scalars for _, _, obs in rows])
@@ -607,6 +612,9 @@ def main(argv=None):
                    help="which of the checkpoints learned to see tower levels, besides those next to a view.json")
     p.add_argument("--full-view", type=Path, nargs="+", default=[], metavar="CHECKPOINT",
                    help="which of the checkpoints learned with train_ppo --full-view")
+    p.add_argument("--heat", nargs=2, action="append", default=[], metavar=("CHECKPOINT", "VALUE"),
+                   help="temperature of this player's card and tile choice; when to play is not changed. To compare "
+                        "values for one checkpoint, give copies of it")
     Conditions.add_arguments(p)
     args = p.parse_args(argv)
     args.conditions = Conditions.from_args(p, args)
@@ -640,6 +648,9 @@ def main(argv=None):
     args.full_view = frozenset(path.resolve() for path in args.full_view)
     if not args.full_view <= {args.weights, *args.also, *needed}:
         p.error("--full-view names a checkpoint that does not play")
+    args.heat = {Path(path).resolve(): float(value) for path, value in args.heat}
+    if not args.heat.keys() <= {args.weights, *args.also, *needed} or not all(0 < v < 10 for v in args.heat.values()):
+        p.error("--heat needs a checkpoint that plays and a value between 0 and 10")
     if not args.out.parent.is_dir() or args.out.suffix != ".json":
         p.error("--out must be a .json file in an existing directory")
     if reason := duel.engine_unavailable_reason():
@@ -683,6 +694,7 @@ def main(argv=None):
         "seed_offset": args.seed, "workers": args.workers, "envs_per_worker": args.envs, "level": LEVEL,
         "tower_level": TOWER_LEVEL, "conditions": asdict(args.conditions) | {"live_noise": args.live_noise},
         "sees_levels": sorted(map(str, args.see_levels)), "full_view": sorted(map(str, args.full_view)),
+        "heat": {str(path): value for path, value in args.heat.items()},
         "decision_ticks": duel.DECISION_TICKS,
         "focus_deck": args.focus_deck if args.account else None,
         "seconds": perf_counter() - start,

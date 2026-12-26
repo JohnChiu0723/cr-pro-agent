@@ -92,9 +92,9 @@ def first_distribution(net, batch, context, *, action=None, sample_rows=None, he
                      location.logits, grid, legal, gate.entropy(), context.next_state)
 
 
-def first_step(net, batch, state, *, action=None, episode_start=None, sample_rows=None):
+def first_step(net, batch, state, *, action=None, episode_start=None, sample_rows=None, heat=None):
     return first_distribution(net, batch, net(batch, state, episode_start=episode_start, validate=False),
-                              action=action, sample_rows=sample_rows)
+                              action=action, sample_rows=sample_rows, heat=heat)
 
 
 def replay_sequence(net, rows, initial, starts, actions):

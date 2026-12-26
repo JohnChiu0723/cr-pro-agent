@@ -796,3 +796,20 @@ def test_evaluation_random_opponent_decks_are_eval_seeded_and_valid():
         assert len(pair) == 2
         for deck in pair:
             assert DEFAULT_POOL.validate(deck)
+
+
+def test_heat_sharpens_card_and_tile_but_not_when_to_play(everlight):
+    from training.crforge_rl.ppo_core import first_step
+
+    net, bundle = everlight
+    row = _observations(net, bundle)[0]
+    with torch.no_grad(), torch.random.fork_rng():
+        plain = first_step(net, row, net.initial_state(1))
+        same, cold = (first_step(net, row, net.initial_state(1), action=plain.action, heat=(torch.full((1, 1), heat),) * 2)
+                      for heat in (1., .25))
+    for name in ("gate", "candidate", "location"):
+        torch.testing.assert_close(getattr(same, name), getattr(plain, name))
+    torch.testing.assert_close(cold.gate, plain.gate)
+    for name in ("candidate", "location"):
+        before, after = getattr(plain, name).softmax(-1), getattr(cold, name).softmax(-1)
+        torch.testing.assert_close(after, before.pow(4) / before.pow(4).sum(-1, keepdim=True))
