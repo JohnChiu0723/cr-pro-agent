@@ -198,3 +198,35 @@ def test_the_brawler_from_a_broken_cage_is_not_a_new_card():
     counter = OpponentPlays()
     counter.update(0.0, [], [unit("goblin_brawler", 1)])
     assert counter.has_cage
+
+
+def test_units_already_on_the_field_do_not_name_a_card_dropped_among_them():
+    # 女巫放在走過來的骷髏軍團裡，偵測器只認到骷髏，而且一直換追蹤編號。
+    def witch_in_army(t):
+        return clock_at(t, 4.0), [unit("skeletons", int(t / 0.5) * 20 + i, 260 + 8 * i, 440 + 15 * t) for i in range(10)]
+
+    # 皮卡超人放在三隻亡靈旁邊，其中一隻斷軌重認。
+    def pekka_by_minions(t):
+        return clock_at(t, 4.0), [unit("minions", i if i or t < 4.0 else 9, 280 + 20 * i) for i in range(3)]
+
+    assert play(witch_in_army) == play(pekka_by_minions) == [None]
+
+
+def test_the_same_card_played_beside_its_older_units_is_still_named():
+    def more(t):
+        old = [unit("archers", i, 290 + 20 * i) for i in range(2)]
+        return clock_at(t, 4.0), old + ([unit("archers", 5 + i, 290 + 20 * i, 505) for i in range(2)] if t >= 4.0 else [])
+
+    def after_the_first_died(t):
+        return clock_at(t, 4.0), [unit("valkyrie", 1, 600, 900)] if t < 3.9 else [unit("valkyrie", 2)]
+
+    assert play(more) == ["archers"]
+    assert play(after_the_first_died) == ["valkyrie"]
+
+
+def test_an_army_is_not_mistaken_for_what_a_witch_raises():
+    def scene(t):
+        units = [unit("witch", 1, 310, 480)] + ([unit("skeletons", 10 + i, 260 + 8 * i) for i in range(12)] if t >= 5.0 else [])
+        return clock_at(t, 1.0) + clock_at(t, 5.0, 300.0, 520.0), units if t >= 1.0 else []
+
+    assert play(scene, 8.0) == ["witch", "skeleton_army"]
