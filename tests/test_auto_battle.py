@@ -340,6 +340,15 @@ def test_child_follows_the_given_training_folder(tmp_path, extra):
     assert command[command.index("--deck") + 1] == "a,b"
 
 
+@pytest.mark.parametrize("full", [False, True])
+def test_child_gets_the_full_view_only_when_asked(tmp_path, full):
+    from scripts.run_live import build_parser
+
+    base = ["py", "scripts/run_live.py", "--metrics-log", "old.jsonl"]
+    command = auto_battle.child_command(base, tmp_path, full_view=full)
+    assert build_parser().parse_args(command[command.index("scripts/run_live.py") + 1:]).full_view is full
+
+
 def test_summary_counts_draws_separately():
     assert auto_battle.summarize(["victory", "defeat", None]) == "3 場：1 勝 1 敗 1 場平手或未讀到，勝率 50%"
 

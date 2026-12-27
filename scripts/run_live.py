@@ -878,6 +878,7 @@ def decision_trace_row(frame_no, mono, state, action, gesture, policy, *, driver
     hand = [{"name": slot.name, "ready": bool(slot.ready), "cost": int(slot.cost)} for slot in state.hand]
     row = {
         "kind": "decision",
+        "full_view": state.full_view,
         "frame": frame_no,
         "mono": round(float(mono), 4),
         "elapsed_s": round(float(state.elapsed_s), 3),
@@ -1002,6 +1003,7 @@ def _run(args, mumu) -> int:
         pure_model=pure,
         own_deck=deck or hand_reader.deck,
         detector=load_detector(args.detector, args.detector_conf, args.extra_detector),
+        full_view=args.full_view,
     )
     if decision_trace.path is not None:
         def trace_execution_failure(state, action, gesture, driver_called: bool, error: Exception) -> None:
@@ -1296,6 +1298,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="手動指定 ADB 序號。未指定時先看 adb devices，再試 MuMu 常見埠。",
     )
+    parser.add_argument("--full-view", action="store_true",
+                        help="也讓模型看到飛行中的法術、場上的滾木、國王塔是否啟動、對手的牌多久回手。只給練過這些的版本用。")
     parser.add_argument("--temperature", type=float, default=0.0, help="0 為確定性 argmax；大於 0 才做溫度採樣。")
     parser.add_argument("--overlay-dir", default=None, help="對戰中把帶讀數的畫面逐幀存成 jpg。")
     parser.add_argument("--metrics-log", default=None, help="合法出牌、牌序、落點的 jsonl。")
