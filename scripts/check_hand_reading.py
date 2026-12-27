@@ -16,6 +16,9 @@ from pathlib import Path
 
 
 REFILL_S = 2.0  # 出牌到新牌補上並讀到；60 場實機的 99% 在這之內。
+# 四格同時全空多半是手牌不在畫面上（開打前後的城堡畫面，中位 3 秒），不是認不出牌。92 場實機最長 5 秒；
+# 更久就當成真的讀不到。
+MAX_HIDDEN_S = 6.0
 MAX_GAP_S = 1.0  # 兩次觀察隔更久就只算這麼久。
 # 停打的線。2026-12-27 用第四段 60 場實機訂：每場最差的牌最多 11.4%；另外 52 場正常的最多 13.2%；
 # 12/26 已知有毛病的各場是 19.6% 到 99.7%。
@@ -111,7 +114,23 @@ def _assign(scores: list[list[int]], deck: list[str]) -> list[str]:
     return [deck[column] for column in max(best.values())[1]]
 
 
+def _shown(looks: list[Look]) -> list[Look]:
+    """去掉手牌不在畫面上的短暫時間。"""
+    kept, empty = [], []
+    for look in looks:
+        if not any(look.names):
+            empty.append(look)
+            continue
+        if empty and look.t - empty[0].t > MAX_HIDDEN_S:
+            kept += empty
+        kept.append(look)
+        empty = []
+    return kept + empty if empty and empty[-1].t - empty[0].t > MAX_HIDDEN_S else kept
+
+
 def analyse(looks: list[Look], deck: list[str], refill_s: float = REFILL_S) -> Report | None:
+    blank = sum(name is None for look in looks for name in look.names) / (4 * max(1, len(looks)))
+    looks = _shown(looks)
     if len(looks) < 2 or len(deck) != 8:
         return None
     plays = _confirmed(looks)
@@ -154,7 +173,6 @@ def analyse(looks: list[Look], deck: list[str], refill_s: float = REFILL_S) -> R
             run += seconds
         if run:
             card.runs.append(run)
-    blank = sum(name is None for look in looks for name in look.names) / (4 * len(looks))
     return Report(total, blank, dict(cards), right / named if named else 0.0)
 
 

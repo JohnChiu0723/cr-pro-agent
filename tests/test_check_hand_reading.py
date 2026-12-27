@@ -53,3 +53,14 @@ def test_a_rejected_play_does_not_shift_the_order():
               and all(other.played is None and None not in other.names for other in looks[i:i + 25]))
     looks[at] = replace(looks[at], played=0)
     assert check.analyse(looks, deck).agreement > .99
+
+
+@pytest.mark.parametrize("seconds, stops", [(5, False), (90, True)])
+def test_a_short_empty_screen_at_the_end_does_not_count_but_a_long_one_does(seconds, stops):
+    looks, deck = match("normal")
+    before = check.analyse(looks, deck)
+    end = [check.Look(looks[-1].t + i / 4, (None,) * 4, None, 0., None) for i in range(1, 4 * seconds)]
+    after = check.analyse(looks + end, deck)
+    assert bool(check.unread_cards(after)) is stops
+    if not stops:
+        assert after.cards == before.cards
