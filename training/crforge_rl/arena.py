@@ -29,7 +29,7 @@ import signal
 from time import perf_counter
 import traceback
 
-from . import duel
+from . import duel, live_check
 from .decks import DEFAULT_POOL, FOCUS_DECKS, LivePool, low_arena_pool, sample_deck
 from .evaluate import _random_deck_pairs, evaluation_schedule
 from .live_conditions import GAPS, LIVE_GAPS, Conditions, LevelSampler, busy, give
@@ -649,6 +649,7 @@ def main(argv=None):
                    help="temperature of this player's card and tile choice; when to play is not changed. To compare "
                         "values for one checkpoint, give copies of it")
     Conditions.add_arguments(p)
+    live_check.add_argument(p)
     args = p.parse_args(argv)
     args.conditions = Conditions.from_args(p, args)
     if args.staged is not None:
@@ -693,6 +694,12 @@ def main(argv=None):
         p.error("--out must be a .json file in an existing directory")
     if reason := duel.engine_unavailable_reason():
         p.error(reason)
+
+    if args.account:
+        live_check.require("exam", args.focus_deck, live_check.settings_of(
+            noise=args.live_noise, conditions=args.conditions, full_view=args.weights in args.full_view,
+            see_levels=args.weights in args.see_levels, focus=args.focus_deck), args.differs,
+            args.out.with_name(f"{args.out.stem}-live-check.json"))
 
     start, legs = perf_counter(), 2 + len(args.also)
     if args.account:

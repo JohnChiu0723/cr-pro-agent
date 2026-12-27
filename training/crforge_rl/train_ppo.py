@@ -37,6 +37,7 @@ from cr_agent.policy.firstlight_v4.tensors import (
 
 from .decks import FOCUS_DECKS
 from .duel import ROOT, engine_unavailable_reason
+from . import live_check
 from .inference_server import PolicyServer
 from .live_conditions import Conditions
 from .pool import Recorder, round_record
@@ -163,6 +164,7 @@ def _parser() -> argparse.ArgumentParser:
                         help="give each side the towers' health at their levels, relative to its own cards")
     parser.add_argument("--full-view", action="store_true",
                         help="show the learner spells in flight and on the ground, and units left out until 2026-12-26")
+    live_check.add_argument(parser)
     parser.add_argument("--late-lead", nargs=2, type=float, metavar=("SHARE", "RUSH"),
                         help="start this share of the battles where the learner led by one tower with at most 35 s of regular "
                              "time left; in the share RUSH of those the opponent goes all in")
@@ -1135,6 +1137,10 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[train] engine unavailable: {missing}", file=sys.stderr, flush=True)
         return 2
     settings = _build_settings(args)
+    if args.account_deck:
+        live_check.require("training", args.focus_deck, live_check.settings_of(
+            noise=args.vision_noise and (args.live_noise or True), conditions=conditions, full_view=args.full_view,
+            see_levels=args.see_levels, focus=args.focus_deck), args.differs, args.out / "live-check.json")
     try:
         return run(settings)
     except Exception:  # noqa: BLE001
