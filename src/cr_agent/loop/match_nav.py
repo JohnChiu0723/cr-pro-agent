@@ -87,6 +87,9 @@ class PageReader:
         # 只留在本機的圖；沒有就無法確認帳號，一律當成不是。
         account = folder / "account.png"
         self.account = _load(account) if account.is_file() else None
+        # 買了皇室通行券，同一個名字會變成金色。
+        gold = folder / "account_gold.png"
+        self.account_gold = _load(gold) if self.account is not None and gold.is_file() else None
         self.floor = [floor_pattern(_load(folder / f"chest_floor_{i}.png")[..., 0]) for i in range(len(CHEST_FLOOR))]
 
     def scores(self, image_rgb) -> dict[str, float]:
@@ -111,7 +114,10 @@ class PageReader:
         return min(scores)
 
     def is_expected_account(self, image_rgb) -> bool:
-        return self.account is not None and patch_diff(image_rgb, self.account, ACCOUNT_PATCH) <= MAX_DIFF
+        return self.account is not None and any(
+            known is not None and patch_diff(image_rgb, known, ACCOUNT_PATCH) <= MAX_DIFF
+            for known in (self.account, self.account_gold)
+        )
 
 
 def _load(path: Path):
