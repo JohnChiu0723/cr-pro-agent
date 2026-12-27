@@ -189,7 +189,8 @@ def _report(shift=0, fingerprint="same"):
 def test_summary_shows_how_active_each_side_was():
     report = arena.summarize([_row(1, 0, "win"), _row(1, 1, "draw")], 0)
     assert (report["games"], report["wins"], report["draws"], report["win_rate"]) == (2, 1, 1, .5)
-    assert report["stats_by_side"]["b"] == {"plays_per_minute": 1., "elixir_at_play": 5.}
+    assert report["stats_by_side"]["b"] == {
+        "plays_per_minute": 1., "elixir_at_play": 5., "fewest_plays": 2, "full_wait_share": 0.}
 
 
 def test_gauntlet_reports_compare_game_by_game():

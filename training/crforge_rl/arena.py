@@ -329,7 +329,7 @@ def _play(args, name, games, results, stop, stack):
                 match.tower_scales[side] = (1., 1.)  # This version learned with every tower at level 11.
             match.full_view[side] = path in getattr(args, "full_view", ())
         match.game = game
-        match.tally = [{"plays": 0, "elixir_at_play": 0.} for _ in range(2)]
+        match.tally = [{"plays": 0, "elixir_at_play": 0., "full_waits": 0, "early_full_waits": 0} for _ in range(2)]
         match.players = order(_Player(*loaded[game.a], SELF, heats.get(game.a, 1.)),
                               None if game.b is None else _Player(*loaded[game.b], game.style, heats.get(game.b, 1.)))
         for side, player in enumerate(match.players):
@@ -394,6 +394,13 @@ def _play(args, name, games, results, stop, stack):
         for match in matches:
             view, schema = match.vector, match.vector.schema
             for side in range(2):
+                # Decisions that waited on a full bar with something to play, all and in the first two minutes.
+                own = view.observations[0, side]
+                if (view.actions[0, side] == WAIT and not busy(match.reactions, side) and
+                        schema.field(own, "elixir") >= view.max_elixir * schema.scales["elixir_scale"] and
+                        view.masks[0, side, 1:schema.first_ability].any()):
+                    match.tally[side]["full_waits"] += 1
+                    match.tally[side]["early_full_waits"] += int(schema.field(own, "tick") < 2 * TICKS_PER_MINUTE)
                 if 0 < view.actions[0, side] < schema.first_ability:
                     match.tally[side]["plays"] += 1
                     match.tally[side]["elixir_at_play"] += (
@@ -539,6 +546,9 @@ def summarize(rows, seed) -> dict:
             # Wins over an opponent that hardly plays prove nothing.
             "plays_per_minute": plays / minutes if minutes else None,
             "elixir_at_play": sum(row[side]["elixir_at_play"] for row in valid) / plays if plays else None,
+            "fewest_plays": min((row[side]["plays"] for row in valid), default=None),
+            "full_wait_share": sum(row[side].get("full_waits", 0) for row in valid) * duel.DECISION_TICKS
+                               / (minutes * TICKS_PER_MINUTE) if minutes else None,
         }
     return {
         "games": len(rows), "valid_games": len(valid), "wins": counts["win"], "losses": counts["loss"],
