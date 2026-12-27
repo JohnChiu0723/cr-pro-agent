@@ -23,9 +23,13 @@ def add_argument(parser) -> None:
                         help="why this run may differ from the live matches in one item of live_measured.json")
 
 
-def settings_of(*, noise, conditions, full_view, see_levels, focus) -> dict:
-    """This run's value for each item. ``noise`` is False, True or "measured", as in --live-noise."""
-    config = NoiseConfig.measured() if noise == "measured" else NoiseConfig.live() if noise else NoiseConfig.disabled()
+def settings_of(*, noise, conditions, full_view, see_levels, focus, at_our_levels) -> dict:
+    """This run's value for each item.
+
+    ``noise`` is False, True or "measured", as in --live-noise, or "default" for training with only --vision-noise.
+    ``at_our_levels`` is the share of the battles played at the account's levels.
+    """
+    config = {"measured": NoiseConfig.measured, "default": NoiseConfig, True: NoiseConfig.live, False: NoiseConfig.disabled}[noise]()
     config = vars(config)
     names = {"missed units": ("unit_miss_prob", "burst_start_prob", "burst_max_frames", "unit_lost_prob"),
              "wrong names": ("unit_mistaken_prob", "unit_label_error_prob"),
@@ -38,6 +42,7 @@ def settings_of(*, noise, conditions, full_view, see_levels, focus) -> dict:
         "play delay": list(conditions.delay_mix) if conditions.live_delay else None,
         "level lead of the opponent": {"live_levels": conditions.live_levels,
                                        "gaps": deck.gaps and {str(gap): weight for gap, weight in deck.gaps.items()}},
+        "battles at our levels": at_our_levels * conditions.live_levels,
         "spells and units in view": bool(full_view),
         "tower levels in view": bool(see_levels),
         "cells a cannon needs": _cannon_cells(),
@@ -71,10 +76,9 @@ def compare(run: dict, focus: str, reasons=()) -> list[dict] | None:
         given[item] = reason.strip()
     rows = []
     for item, entry in items.items():
-        standing = entry.get("standing") or {}
-        kept = {key: value for key, value in standing.items() if key != "reason"}
         same = run[item] == entry["want"]
-        reason = None if same else given.get(item) or (standing.get("reason") if kept and run[item] == kept else None)
+        standing = next((one["reason"] for one in entry.get("standing", ()) if one["value"] == run[item]), None)
+        reason = None if same else given.get(item) or standing
         rows.append({"item": item, "live": entry["live"], "date": entry["date"], "wanted": entry["want"], "this_run": run[item],
                      "same": same, "reason": reason})
     return rows

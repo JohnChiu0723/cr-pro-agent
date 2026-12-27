@@ -812,6 +812,8 @@ def _aggregate_payloads(payloads: list[dict]) -> dict:
         "opponent_plays_per_game": sum(answers) / len(answers) if answers else None,
         "opponent_fewest_plays": answers[0] if answers else None,
         "full_elixir_wait_by_start": waits,
+        "late_leads_kept": int(sum(p["full_counts"].get("kept", 0) for p in payloads)),
+        "late_leads_refused": int(sum(p["full_counts"].get("kept_refused", 0) for p in payloads)),
         "full_elixir_wait_ratio": full_wait / full if full else None,
         "faults": int(sum(p["full_counts"].get("fault", 0) for p in payloads)),
         "fault_decks": fault_decks,
@@ -1052,6 +1054,8 @@ def run(settings: dict) -> int:
                 "opponent_plays_per_game": agg["opponent_plays_per_game"],
                 "opponent_fewest_plays": agg["opponent_fewest_plays"],
                 "full_elixir_wait_by_start": agg["full_elixir_wait_by_start"],
+                "late_leads_kept": agg["late_leads_kept"],
+                "late_leads_refused": agg["late_leads_refused"],
                 "full_elixir_wait_ratio": agg["full_elixir_wait_ratio"],
                 "mask_corrections": agg["mask_corrections"],
                 "mask_stats": agg["mask_stats"],
@@ -1106,6 +1110,12 @@ def main(argv: list[str] | None = None) -> int:
         parser.error("--pool needs a local file, --resume with a checkpoint, --account-deck and --actor-device server")
     if (args.explore or args.opponent_styles) and args.actor_device != "server":
         parser.error("--explore and --opponent-styles need --actor-device server")
+    if args.late_lead:
+        share, rush = args.late_lead
+        if not (0 < share <= .5 and 0 <= rush <= 1):
+            parser.error("--late-lead needs a SHARE above 0 and at most 0.5, and a RUSH between 0 and 1")
+        if rush and args.actor_device != "server":
+            parser.error("--late-lead with a RUSH share needs --actor-device server")
     if {SCRIPTED, PAST} & parse_mix(args.opponent_styles).keys():
         parser.error("scripted and past opponents have their own weights in --league")
     if args.explore and min(args.explore) < 1:
@@ -1139,8 +1149,9 @@ def main(argv: list[str] | None = None) -> int:
     settings = _build_settings(args)
     if args.account_deck:
         live_check.require("training", args.focus_deck, live_check.settings_of(
-            noise=args.vision_noise and (args.live_noise or True), conditions=conditions, full_view=args.full_view,
-            see_levels=args.see_levels, focus=args.focus_deck), args.differs, args.out / "live-check.json")
+            noise=args.vision_noise and (args.live_noise or "default"), conditions=conditions, full_view=args.full_view,
+            see_levels=args.see_levels, focus=args.focus_deck,
+            at_our_levels=FOCUS_DECKS[args.focus_deck].share), args.differs, args.out / "live-check.json")
     try:
         return run(settings)
     except Exception:  # noqa: BLE001

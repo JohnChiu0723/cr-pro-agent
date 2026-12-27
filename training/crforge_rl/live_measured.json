@@ -23,7 +23,7 @@
     "own cards unread": {
       "want": {"hand_slot_missing_prob": 0.003},
       "live": "0.28% of looks while the card is in hand", "date": "2026-12-27", "source": "hand readings of 92 hog matches",
-      "standing": {"hand_slot_missing_prob": 0.015, "reason": "five times the live rate; kept because it costs little and guards against a worse day"}
+      "standing": [{"value": {"hand_slot_missing_prob": 0.015}, "reason": "five times the live rate; kept because it costs little and guards against a worse day"}]
     },
     "play delay": {
       "want": [0.22, 0.77, 0.01], "live": "0.25, 0.5 or 0.75 s from the choice to the card coming down", "date": "2026-12-26",
@@ -32,6 +32,13 @@
     "level lead of the opponent": {
       "want": {"live_levels": 1.0, "gaps": {"-1": 0.15, "0": 0.3, "1": 0.35, "2": 0.2}}, "live": "towers from 1 below to 2 above ours", "date": "2026-12-26",
       "source": "hog matches"
+    },
+    "battles at our levels": {
+      "want": 1.0, "live": "every match", "date": "2026-12-27",
+      "standing": [
+        {"value": 0.75, "reason": "training: a quarter of the battles cover every card and level, so that it does not only know the low arenas"},
+        {"value": 0.5, "reason": "exam: half of the battles are wide, as in every exam so far, so that the scores can be compared"}
+      ]
     },
     "spells and units in view": {"want": true, "live": "run_live --full-view", "date": "2026-12-27", "source": "live branch a892645"},
     "tower levels in view": {"want": false, "live": "no view.json next to the version", "date": "2026-12-27"},

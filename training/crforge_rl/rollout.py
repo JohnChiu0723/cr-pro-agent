@@ -52,6 +52,7 @@ TRAIN_SEED_LIMIT = 2**30
 KING_HP_11 = 4824
 # A battle worth replaying: the learner leads by one tower with at most 35 s of regular time left.
 LATE_FROM, LATE_UNTIL = 145 * 20, 180 * 20
+MOST_TAKE_UPS = 2  # per kept moment, so that no board is practised over and over
 
 
 def training_seed(seed, game_id):
@@ -334,7 +335,7 @@ class Match:
         """Remember this moment; the battle itself goes on. The networks' memories stay with whoever runs them."""
         self.store.fork_from(self.vector, 0, seat=-1, targets=[0], seeds=[self.game_seed])
         self.kept = {name: getattr(self, name) for name in self.KEPT} | self._minds(self.game_seed)
-        self.was_kept = True
+        self.take_ups = 0
 
     def take_up(self, seed) -> None:
         """Play on from the kept moment, with new chances."""
@@ -343,6 +344,9 @@ class Match:
         self.__dict__.update(self.kept)
         self.__dict__.update(self._minds(seed))
         self.game_seed, self.rng = seed, np.random.default_rng(seed)
+        self.take_ups += 1
+        if self.take_ups == MOST_TAKE_UPS:
+            self.kept = None
         self.start = self.done = False
         self.pending = None
         self.late = self.was_kept = self.taken_up = True
@@ -572,8 +576,14 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                     raise RuntimeError("training seed namespace exhausted")
                 seed = training_seed(settings["seed"], episode_id * settings["actors"] * len(matches)
                                      + actor * len(matches) + i)
-                if m.kept and rng.random() < late_share:
-                    m.take_up(seed)
+                go_on = bool(m.kept) and rng.random() < late_share
+                if go_on:
+                    try:
+                        m.take_up(seed)
+                    except Exception:  # The engine refuses to copy some boards.
+                        m.kept, go_on = None, False
+                        counts["kept_refused"] += 1
+                if go_on:
                     if rng.random() < late_rush:
                         m.style = "rush"
                     take_up.append(i)
@@ -582,8 +592,14 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                               deck_counts, extras)
                     new_games.update((id(m), side) for side in range(2))
             if late_share and not m.was_kept and m.kind != "scripted" and not busy(m.reactions, m.seat) and m.leads_late():
-                m.keep()
-                keep.append(i)
+                m.was_kept = True
+                try:
+                    m.keep()
+                    keep.append(i)
+                    counts["kept"] += 1
+                except Exception:
+                    m.kept = None
+                    counts["kept_refused"] += 1
             m.vector.actions.fill(WAIT)
             other = 1 - m.seat
             if not busy(m.reactions, m.seat):
@@ -712,6 +728,8 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                 # One refused battle must not end an overnight run. It has no result:
                 # close the stream with zero reward and keep the row out of the policy loss.
                 counts["fault"] += 1
+                if m.late:
+                    m.kept = None
                 if info["fault"]:
                     fault_decks.append({
                         "learner": list(m.own_deck),

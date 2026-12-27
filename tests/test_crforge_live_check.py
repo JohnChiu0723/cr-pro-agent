@@ -8,7 +8,7 @@ from training.crforge_rl import live_check
 from training.crforge_rl.live_conditions import Conditions
 
 LIVE = {"noise": "measured", "conditions": Conditions(True, 1., (.22, .77, .01), .7), "full_view": True, "see_levels": False,
-        "focus": "hog"}
+        "focus": "hog", "at_our_levels": .75}
 
 
 def start(tmp_path, reasons=(), **changes):
@@ -19,12 +19,12 @@ def start(tmp_path, reasons=(), **changes):
 
 def test_the_retraining_setup_passes_and_leaves_its_table(tmp_path):
     rows = start(tmp_path)
-    assert [row["item"] for row in rows if not row["same"]] == ["own cards unread"]  # a standing, written reason
+    assert [row["item"] for row in rows if not row["same"]] == ["own cards unread", "battles at our levels"]  # standing reasons
     assert all(row["same"] or row["reason"] for row in rows)
 
 
 @pytest.mark.parametrize("changes", [
-    {"noise": False}, {"noise": True}, {"full_view": False}, {"see_levels": True},
+    {"noise": False}, {"noise": True}, {"noise": "default"}, {"at_our_levels": .6}, {"full_view": False}, {"see_levels": True},
     {"conditions": Conditions()}, {"conditions": Conditions(True, 1., (.02, .67, .31), .7)}, {"conditions": Conditions(True, .5, (.22, .77, .01), .7)},
 ])
 def test_a_difference_without_a_reason_stops_the_run(tmp_path, changes):

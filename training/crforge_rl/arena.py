@@ -698,7 +698,8 @@ def main(argv=None):
     if args.account:
         live_check.require("exam", args.focus_deck, live_check.settings_of(
             noise=args.live_noise, conditions=args.conditions, full_view=args.weights in args.full_view,
-            see_levels=args.weights in args.see_levels, focus=args.focus_deck), args.differs,
+            see_levels=args.weights in args.see_levels, focus=args.focus_deck,
+            at_our_levels=.5), args.differs,
             args.out.with_name(f"{args.out.stem}-live-check.json"))
 
     start, legs = perf_counter(), 2 + len(args.also)

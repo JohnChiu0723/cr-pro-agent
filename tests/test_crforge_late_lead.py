@@ -44,7 +44,7 @@ def test_replay_matches_collection_across_a_taken_up_battle(monkeypatch):
     engine = duel._engine_module()
     settings = train_ppo._build_settings(train_ppo._parser().parse_args(
         "--account-deck --focus-deck hog --live-delay --live-levels 1 --vision-noise --live-noise measured --full-view "
-        "--late-lead 1 0 --league 1 0 0 0 --kl-initial 0 --kl-min 0 --critic units --sequence-length 32".split()))
+        "--late-lead 0.5 0 --league 1 0 0 0 --kl-initial 0 --kl-min 0 --critic units --sequence-length 32".split()))
     settings |= {"actors": 1, "envs": 1, "decisions_per_actor": 64, "bf16": False}
     torch.set_num_threads(2)
     torch.manual_seed(5)
@@ -55,6 +55,7 @@ def test_replay_matches_collection_across_a_taken_up_battle(monkeypatch):
     battle = lambda: engine.VectorBattle(1, 1, install=duel.INSTALL, tables=duel.TABLES, config=config, fields=True)
     tick = lambda m: int(m.vector.schema.field(m.vector.observations[0, 0], "tick"))
     with battle() as vector, battle() as store, torch.no_grad():
+        settings["late_lead"] = (1., 0.)
         match = rollout.Match(vector, None, wrapper)
         match.store = store
         seen = {}
@@ -68,7 +69,7 @@ def test_replay_matches_collection_across_a_taken_up_battle(monkeypatch):
         def taken(m, seed):
             take_up(m, seed)
             seen["taken"] = tick(m), m.vector.observations.copy(), m.memory[m.seat].recurrent.hidden.clone()
-            assert m.late and not m.start and m.memory[m.seat] is not m.kept["memory"][m.seat]
+            assert m.late and not m.start and m.kept and m.memory[m.seat] is not m.kept["memory"][m.seat]
 
         def cut(index):  # The first battle breaks off after the kept moment.
             result = info(index)
@@ -82,6 +83,16 @@ def test_replay_matches_collection_across_a_taken_up_battle(monkeypatch):
                   "low_pool": low_arena_pool(sampler.lowest, match.deck_cache.resolve)}
         result, _ = rollout.collect([match], NameMap(vector.metadata), [], settings, {"current": net}, (None, []), random.Random(3),
                                     0, 0, SimpleNamespace(poll=lambda: False), True, extras=extras)
+        assert result["full_counts"]["kept"] == 1 and "kept_refused" not in result["full_counts"]
+
+        def refuse(*_args, **_kwargs):
+            raise RuntimeError("this board cannot be copied")
+
+        monkeypatch.setattr(rollout.Match, "keep", refuse)
+        match.done, match.kept = True, None
+        again, _ = rollout.collect([match], NameMap(vector.metadata), [], settings, {"current": net}, (None, []), random.Random(4),
+                                   0, 1, SimpleNamespace(poll=lambda: False), False, extras=extras)
+        assert again["full_counts"]["kept_refused"] == 1 and again["decisions"] == 64
     assert seen["kept"][0] == seen["taken"][0] >= 200
     np.testing.assert_array_equal(seen["kept"][1], seen["taken"][1])
     torch.testing.assert_close(seen["kept"][2], seen["taken"][2])
