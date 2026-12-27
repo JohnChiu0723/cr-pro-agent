@@ -320,3 +320,9 @@ def test_staged_exam_through_the_command_line(monkeypatch, tmp_path):
     assert test["floor"] == -.05 and test["most_pairs"] == 700
     with pytest.raises(SystemExit):
         arena.main([*command, "--staged", "--sequential"])
+    # Out of time without an answer is not the same as a fail.
+    some = [_row(pair, leg, "win" if (pair + leg) % 2 else "loss") for pair in range(1, 101) for leg in range(2)]
+    monkeypatch.setattr(arena, "run", lambda schedules, args, decide, legs: ({"account": some}, False))
+    arena.main([*command, "--staged"])
+    cell = json.loads(out.read_text(encoding="utf-8"))["results"][0]
+    assert cell["accepted"] is False and cell["unfinished"] is True

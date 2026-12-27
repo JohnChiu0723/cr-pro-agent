@@ -720,7 +720,8 @@ def main(argv=None):
                        "test": asdict(criterion) | {"error_rate": ERROR_RATE, "first_look": args.first_look,
                                                     "look_every": args.look_every}}
     if args.staged is not None:
-        results[0] |= {"accepted": accepted, "test": {
+        unfinished = decide(rows["account"]) is None and len(rows["account"]) < legs * args.pairs
+        results[0] |= {"accepted": accepted, "unfinished": unfinished, "test": {
             "rule": "staged", "floor": args.staged, "look_every": STAGE, "most_pairs": args.pairs,
             "standard_errors": STAGED_ERRORS, "goal": STAGED_GOAL}}
     report = {
@@ -751,7 +752,7 @@ def main(argv=None):
             print(f"[arena] gain of {Path(cell['player']).name} {gain['mean']:+.1%} +- {gain['margin_95']:.1%} "
                   f"in {gain['pairs']} battles", flush=True)
     if args.staged is not None:
-        print(f"[arena] staged exam {'passed' if accepted else 'failed'}", flush=True)
+        print(f"[arena] staged exam {'passed' if accepted else 'unfinished, not accepted' if unfinished else 'failed'}", flush=True)
     print(f"[arena] {report['seconds']:.0f}s", flush=True)
     if not complete:
         print("[arena] the gauntlet ran out of time; the report is partial", flush=True)
