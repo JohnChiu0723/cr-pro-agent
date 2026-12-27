@@ -223,6 +223,26 @@ def verdict(values, criterion=HEAD_TO_HEAD, *, final=False) -> bool | None:
     return enough if final else None
 
 
+STAGE, STAGES = 350, 7
+STAGED_ERRORS, STAGED_GOAL = 2.5, .03
+
+
+def staged_verdict(values, floor=0., *, final=False) -> bool | None:
+    """The exam rule of 2026-12-27, looked at every ``STAGE`` battles and at most ``STAGES`` times.
+
+    Passed once the mean gain is 2.5 standard errors above ``floor``, on the last look too; that keeps the chance
+    that a version without any gain passes at 2.4%, as in one look at 1.96. Failed once the upper end of the 95%
+    range is below ``floor`` + 3 points. A last look that proves neither is a fail.
+    """
+    if len(values) < 2:
+        return False if final else None
+    mean = sum(values) / len(values)
+    error = math.sqrt(sum((x - mean) ** 2 for x in values) / (len(values) - 1) / len(values))
+    if error and mean - STAGED_ERRORS * error > floor:
+        return True
+    return False if final or mean + 1.96 * error < floor + STAGED_GOAL else None
+
+
 def _load(paths, device) -> dict:
     """Map every checkpoint to (wrapper, version). Those on one base share a wrapper and its forward."""
     import torch
@@ -599,6 +619,8 @@ def main(argv=None):
     p.add_argument("--out", type=Path, required=True, help="JSON report")
     p.add_argument("--pairs", type=int, help="most pairs to play (default: 1200, account 1500, gauntlet 60 per opponent)")
     p.add_argument("--sequential", action="store_true", help="stop as soon as the result is clear (not for a gauntlet)")
+    p.add_argument("--staged", type=float, nargs="?", const=0., metavar="FLOOR",
+                   help="with --account: stop by staged_verdict, against FLOOR (default 0; -0.05 to rule out a loss)")
     p.add_argument("--first-look", type=int, default=80)
     p.add_argument("--look-every", type=int, default=40)
     p.add_argument("--seed", type=int, default=0, help="offset in the evaluation seed namespace")
@@ -619,6 +641,11 @@ def main(argv=None):
     Conditions.add_arguments(p)
     args = p.parse_args(argv)
     args.conditions = Conditions.from_args(p, args)
+    if args.staged is not None:
+        if not args.account or args.sequential or not -.5 < args.staged < .5:
+            p.error("--staged needs --account, a floor between -0.5 and 0.5 and no --sequential")
+        args.first_look = args.look_every = STAGE
+        args.pairs = min(args.pairs or STAGE * STAGES, STAGE * STAGES)
     if args.pairs is None:
         args.pairs = 1200 if args.versus else 1500 if args.account else 60
     if min(args.pairs, args.workers, args.envs, args.first_look, args.look_every) < 1 or args.seed < 0:
@@ -671,9 +698,11 @@ def main(argv=None):
         schedules = {name: [replace(game, noise=noise) for game in games] for name, games in schedules.items()}
 
     def decide(rows, *, final=False):
+        if args.staged is not None:
+            return staged_verdict(values(rows), args.staged, final=final)
         return verdict(values(rows), criterion, final=final)
 
-    rows, accepted = run(schedules, args, decide=decide if args.sequential else None, legs=legs)
+    rows, accepted = run(schedules, args, decide=decide if args.sequential or args.staged is not None else None, legs=legs)
     results = []
     for opponent in opponents:
         results.append({"opponent": opponent.name, "opponent_weights": opponent.weights and str(opponent.weights),
@@ -690,6 +719,10 @@ def main(argv=None):
                        "unfinished": decide(*rows.values()) is None and len(*rows.values()) < legs * args.pairs,
                        "test": asdict(criterion) | {"error_rate": ERROR_RATE, "first_look": args.first_look,
                                                     "look_every": args.look_every}}
+    if args.staged is not None:
+        results[0] |= {"accepted": accepted, "test": {
+            "rule": "staged", "floor": args.staged, "look_every": STAGE, "most_pairs": args.pairs,
+            "standard_errors": STAGED_ERRORS, "goal": STAGED_GOAL}}
     report = {
         "weights": str(args.weights), "weights_sha256": _digest(args.weights), "pairs_per_cell": args.pairs,
         "seed_offset": args.seed, "workers": args.workers, "envs_per_worker": args.envs, "level": LEVEL,
@@ -717,6 +750,8 @@ def main(argv=None):
         if (gain := cell.get("gain", {}).get("all")) and gain["pairs"]:
             print(f"[arena] gain of {Path(cell['player']).name} {gain['mean']:+.1%} +- {gain['margin_95']:.1%} "
                   f"in {gain['pairs']} battles", flush=True)
+    if args.staged is not None:
+        print(f"[arena] staged exam {'passed' if accepted else 'failed'}", flush=True)
     print(f"[arena] {report['seconds']:.0f}s", flush=True)
     if not complete:
         print("[arena] the gauntlet ran out of time; the report is partial", flush=True)
