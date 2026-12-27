@@ -2,7 +2,7 @@
 
 import time
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import torch
@@ -105,8 +105,12 @@ def replay_sequence(net, rows, initial, starts, actions):
         yield step
 
 
-def replay_packed(net, observations, initial, starts, actions, *, encode_block=32, freeze_core=False, heat=None):
-    """Encode in bounded chunks, then unroll time-major observations via the V4 core."""
+def replay_packed(net, observations, initial, starts, actions, *, encode_block=32, freeze_core=False, heat=None,
+                  taken_up=None):
+    """Encode in bounded chunks, then unroll time-major observations via the V4 core.
+
+    ``taken_up`` maps a step to (columns, their memory before it), for battles that go on from a kept moment.
+    """
     length, width = starts.shape
     states = initial
     blocks = []
@@ -117,6 +121,10 @@ def replay_packed(net, observations, initial, starts, actions, *, encode_block=3
             encoded = net.encode_observation(batch, validate=False)
             contexts = []
             for j in range(rows):
+                if taken_up and t + j in taken_up:
+                    columns, memory = taken_up[t + j]
+                    states = replace(states, hidden=states.hidden.index_copy(0, columns, memory.hidden.to(states.hidden)),
+                                     cell=states.cell.index_copy(0, columns, memory.cell.to(states.cell)))
                 ctx = net.advance_core(encoded.narrow_batch(j * width, width), states, episode_start=starts[t + j])
                 states = ctx.next_state
                 contexts.append(ctx)

@@ -163,6 +163,9 @@ def _parser() -> argparse.ArgumentParser:
                         help="give each side the towers' health at their levels, relative to its own cards")
     parser.add_argument("--full-view", action="store_true",
                         help="show the learner spells in flight and on the ground, and units left out until 2026-12-26")
+    parser.add_argument("--late-lead", nargs=2, type=float, metavar=("SHARE", "RUSH"),
+                        help="start this share of the battles where the learner led by one tower with at most 35 s of regular "
+                             "time left; in the share RUSH of those the opponent goes all in")
     parser.add_argument("--opponent-noise", action="store_true", default=DEFAULTS["opponent_noise"])
     parser.add_argument("--kl-initial", type=float, default=DEFAULTS["kl_initial"])
     parser.add_argument("--kl-min", type=float, default=DEFAULTS["kl_min"])
@@ -221,6 +224,7 @@ def _build_settings(args: argparse.Namespace) -> dict:
         "live_decks": args.live_decks,
         "see_levels": args.see_levels,
         "full_view": args.full_view,
+        "late_lead": args.late_lead,
         "live_noise": args.live_noise,
         "vision_noise": args.vision_noise,
         "opponent_noise": args.opponent_noise,
@@ -414,6 +418,17 @@ def _interleave_minibatch(segments: list[dict], device: torch.device):
     return obs, initial, starts, actions
 
 
+def _taken_up(segments: list[dict], device: torch.device) -> dict:
+    """Step -> (columns, memories) of the battles in this minibatch that go on from a kept moment."""
+    found = defaultdict(list)
+    for column, seg in enumerate(segments):
+        for step, memory in seg.get("taken_up", {}).items():
+            found[step].append((column, memory))
+    return {step: (torch.tensor([column for column, _ in rows], device=device),
+                   concatenate_padded_tensor_records(tuple(memory for _, memory in rows)).to(device))
+            for step, rows in found.items()}
+
+
 def _compute_values_gae(streams: list[dict], critic: Critic, device: torch.device, settings: dict):
     """Value each decision, run GAE per stream, and normalize advantages over valid rows."""
     per_stream = []
@@ -528,7 +543,7 @@ def _replay_minibatch(net, mb: list[dict], settings: dict, device: torch.device)
     old_logp = torch.stack([s["logp"] for s in mb], dim=1).reshape(-1).to(device)
     with autocast(device, settings["bf16"]):
         blocks = replay_packed(net, obs, initial, starts, actions, freeze_core=settings["trainable"] == "heads",
-                               heat=settings.get("explore"))
+                               heat=settings.get("explore"), taken_up=_taken_up(mb, device))
     logp = torch.cat([b.log_prob for b in blocks]).float()
     gate_logits = torch.cat([b.gate for b in blocks]).float()
     cand_logits = torch.cat([b.candidate for b in blocks]).float()
@@ -772,7 +787,12 @@ def _aggregate_payloads(payloads: list[dict]) -> dict:
                     fault_cards[card] += 1
     opponent = defaultdict(lambda: defaultdict(int))
     total_plays = 0
-    for kind, result, plays, _, _ in games:
+    waits = {}
+    for name, rows in (("late_lead", [g for g in games if g[0] == "late_lead"]), ("whole", [g for g in games if g[0] != "late_lead"])):
+        held = sum(g[3] for g in rows)
+        waits[name] = sum(g[4] for g in rows) / held if held else None
+    answers = sorted(g[5] for g in games if g[0] != "late_lead")
+    for kind, result, plays, *_ in games:
         opponent[kind][result] += 1
         total_plays += plays
     wins = sum(opponent[k]["win"] for k in opponent)
@@ -786,6 +806,10 @@ def _aggregate_payloads(payloads: list[dict]) -> dict:
         "draws": draws,
         "opponent_results": {k: dict(v) for k, v in sorted(opponent.items())},
         "plays_per_game": total_plays / len(games) if games else None,
+        # The opponent must play too, or the learner practises against nobody.
+        "opponent_plays_per_game": sum(answers) / len(answers) if answers else None,
+        "opponent_fewest_plays": answers[0] if answers else None,
+        "full_elixir_wait_by_start": waits,
         "full_elixir_wait_ratio": full_wait / full if full else None,
         "faults": int(sum(p["full_counts"].get("fault", 0) for p in payloads)),
         "fault_decks": fault_decks,
@@ -1023,6 +1047,9 @@ def run(settings: dict) -> int:
                 "fault_cards": agg["fault_cards"],
                 "opponent_results": agg["opponent_results"],
                 "plays_per_game": agg["plays_per_game"],
+                "opponent_plays_per_game": agg["opponent_plays_per_game"],
+                "opponent_fewest_plays": agg["opponent_fewest_plays"],
+                "full_elixir_wait_by_start": agg["full_elixir_wait_by_start"],
                 "full_elixir_wait_ratio": agg["full_elixir_wait_ratio"],
                 "mask_corrections": agg["mask_corrections"],
                 "mask_stats": agg["mask_stats"],

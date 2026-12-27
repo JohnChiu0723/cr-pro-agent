@@ -39,6 +39,8 @@ class Request(NamedTuple):
     want: np.ndarray  # return the memory before this decision
     style: list  # how each row's side plays, see styles.py
     reference: bool
+    keep: np.ndarray  # battles whose memories are set aside as they are before these rows
+    take_up: np.ndarray  # battles that go on from the memories set aside
 
 
 class Reply(NamedTuple):
@@ -57,7 +59,7 @@ def _from_numpy(value):
     return value
 
 
-def ask(pipe, rows, *, envs, learners, fresh, want, reference) -> Reply:
+def ask(pipe, rows, *, envs, learners, fresh, want, reference, keep=(), take_up=()) -> Reply:
     """Actor side: ``rows`` are ``(match, side, observation, kind)``."""
     obs = concatenate_padded_tensor_records(tuple(row[2] for row in rows))
     ids = [(id(m), side) for m, side, _, _ in rows]
@@ -67,6 +69,7 @@ def ask(pipe, rows, *, envs, learners, fresh, want, reference) -> Reply:
         np.array([LEARNER if key in learners else KINDS[row[3]] for key, row in zip(ids, rows, strict=True)]),
         np.array([key in fresh for key in ids]), np.array([key in want for key in ids]),
         [SELF if side == m.seat else m.style for m, side, _, _ in rows], reference,
+        np.array(keep, dtype=np.int64), np.array(take_up, dtype=np.int64),
     )))
     reply = pipe.recv()
     if reply == "stop":
@@ -85,6 +88,7 @@ class PolicyServer:
         self.explore = settings.get("explore") or (1., 1.)
         empty = net.initial_state(settings["actors"] * self.envs * 3, device=device)
         self.hidden, self.cell = empty.hidden, empty.cell
+        self.kept = None  # the same two tables, made when first needed
         self.rows = self.batches = 0
         self.busy = 0.
 
@@ -120,6 +124,18 @@ class PolicyServer:
         self.encoded = context.encoded
         return step
 
+    def _set_aside(self, requests):
+        def slots(name):
+            at = np.concatenate([actor * self.envs + getattr(r, name) for actor, r in requests])
+            return (torch.from_numpy(at)[:, None] * 3 + torch.arange(3)).flatten().to(self.device)
+
+        keep, take_up = slots("keep"), slots("take_up")
+        if self.kept is None and len(keep):
+            self.kept = torch.zeros_like(self.hidden), torch.zeros_like(self.cell)
+        for table, kept in zip((self.hidden, self.cell), self.kept or ()):
+            table[take_up] = kept[take_up]
+            kept[keep] = table[keep]
+
     @torch.no_grad()
     def answer(self, requests: list[tuple[int, Request]]) -> list[Reply]:
         """Reply to several actors' requests, run as one batch."""
@@ -138,6 +154,7 @@ class PolicyServer:
         for table in (self.hidden, self.cell):
             table[slots[fresh]] = 0.
             table[refs[fresh & (kind == LEARNER).to(device)]] = 0.
+        self._set_aside(requests)
         before = torch.stack((self.hidden[slots[want]], self.cell[slots[want]])).cpu().numpy()
 
         def rows_of(*kinds):
