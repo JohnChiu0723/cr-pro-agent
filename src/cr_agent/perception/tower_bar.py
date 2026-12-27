@@ -22,6 +22,7 @@ _TALL_SHIFTS = (-20, -36, -56)
 _TALL_FRAMES = 3
 _TALL_MIN_RATIO = 0.5
 _EMPTY = 0.02
+_EDGE_SLOT = 2  # Outline pixels beside a bar's left end that pass for empty slot.
 _OFFSETS = sorted(
     (
         (dy, dx)
@@ -89,6 +90,15 @@ def _consistent(rows: np.ndarray, k: np.ndarray) -> np.ndarray:
     return 100 * at_k[..., 0].max(axis=-1) <= 12 * rows.shape[-1]
 
 
+def _from_edge(voted: np.ndarray, slot: np.ndarray) -> bool:
+    """Whether the fill starts at the slot's left edge. Both rows start a few columns before it.
+
+    The health number is white like a bar being hit, so on a nearly dead tower its
+    rows look like a short bar. But empty slot shows to the left of the number.
+    """
+    return bool(np.count_nonzero(slot[:voted.argmax()] & ~voted[:voted.argmax()]) <= _EDGE_SLOT)
+
+
 def _shifted_boundary(
     image_rgb: np.ndarray, x0: int, x1: int, y0: int, y1: int, ally: bool
 ) -> int | None:
@@ -125,8 +135,10 @@ def _shifted_boundary(
     # The dark outline under a bar passes for an empty slot. Seasonal towers put
     # the bar several rows higher, so believe "empty" only when no offset fills.
     found = costs[good[valid]].argmin(axis=-1)
-    filled = np.flatnonzero(found)
-    return int(found[filled[0]]) if filled.size else 0
+    for k, y in zip(found, ys[good[valid]]):
+        if k and _from_edge(voted[y], voted_slot[y]):
+            return int(k)
+    return None if found.all() else 0
 
 
 def _king_boundary(area: np.ndarray, ally: bool) -> int | None:
@@ -179,6 +191,10 @@ def tower_bar_ratio(image_rgb: np.ndarray, name: str, shift: int = 0) -> float |
         costs = _boundary_costs(voted)
         if 10 * costs.min() <= n and (fill | slot).any(axis=-1).all() and _consistent(fill, costs.argmin()):
             k = int(costs.argmin())
+            if k:
+                edge = _classify(image_rgb[y0:y1, x0 - _MAX_DX:x1], ally)
+                if not _from_edge(_majority(*edge[0]), _majority(*edge[1])):
+                    k = None
     if not k:
         shifted = _shifted_boundary(image_rgb, x0, x1, y0, y1, ally)
         k = k if shifted is None else shifted
