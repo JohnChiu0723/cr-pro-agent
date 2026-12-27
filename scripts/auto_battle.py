@@ -52,6 +52,8 @@ def child_command(play_command: list[str], run_dir: Path, training: Path | None 
             args += ["--follow-training", str(training)]
         else:
             args[args.index("--firstlight-weights") + 1] = str(weights)
+            if "--temperature" in args:
+                args[args.index("--temperature") + 1] = "0"  # 作者的預設：永遠選機率最高的，不抽籤。
     if deck is not None:
         if "--deck" in args:
             at = args.index("--deck")
