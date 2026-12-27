@@ -1,6 +1,7 @@
 {
   "decks": {
-    "hog": {"levels": [7, 7, 8, 7, 6, 7, 6, 6], "tower": 8, "king": 8, "date": "2026-12-27", "source": "towers read from recordings after match 36 of hogclimb7; which card went up a level was not read"}
+    "hog": {"cards": ["hog_rider", "skeletons", "cannon", "zap", "fireball", "electro_spirit", "musketeer", "valkyrie"],
+            "levels": [7, 7, 8, 7, 6, 7, 6, 6], "tower": 8, "king": 8, "date": "2026-12-27", "source": "towers read from recordings after match 36 of hogclimb7; which card went up a level was not read"}
   },
   "items": {
     "recognition errors on": {"want": true, "live": "always", "date": "2026-12-26"},

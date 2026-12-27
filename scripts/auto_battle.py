@@ -418,6 +418,8 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--deck", default=None, help="自己的 8 張牌，逗號分隔。")
     parser.add_argument("--evolutions", default=None, help="放在進化格的牌，逗號分隔。")
     parser.add_argument("--full-view", action="store_true", help="同 run_live.py，只給練過這些資訊的版本用。")
+    parser.add_argument("--differs", action="append", default=[], metavar="項目=理由",
+                        help="實機設定和模型練的時候不同時，為什麼可以開打（見 live_preflight.py）。")
     parser.add_argument("--policy-device", choices=("cpu", "cuda"), default=None,
                         help="訓練同時在跑時用 cpu，免得搶顯示卡而變慢。")
     parser.add_argument("--cpu", action="store_true",
@@ -447,7 +449,8 @@ def main(argv=None) -> int:
         from cr_agent.policy.trained_model import read_adopted
 
         # 找不到就停，免得默默用基礎模型打完才發現。
-        if read_adopted(args.training) is None:
+        adopted = read_adopted(args.training)
+        if adopted is None:
             print(f"{args.training} 沒有採用中的模型。", file=sys.stderr, flush=True)
             return 1
 
@@ -460,6 +463,13 @@ def main(argv=None) -> int:
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     out = args.out or ROOT / "runs" / "autoplay" / stamp
+    weights = args.weights if args.weights is not None else adopted.path if args.training is not None else None
+    if weights is not None:  # 沒指定模型時由 start.py 決定，那是一般玩法，不核對。
+        import live_preflight
+
+        if reason := live_preflight.problem(weights, out, full_view=args.full_view, deck=args.deck, reasons=args.differs):
+            print(f"不開打，設定和模型練的時候不一樣：{reason}", file=sys.stderr, flush=True)
+            return 3
     pages = out / "pages"
     pages.mkdir(parents=True, exist_ok=True)
 
