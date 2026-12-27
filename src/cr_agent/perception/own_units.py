@@ -9,6 +9,7 @@ from __future__ import annotations
 from collections.abc import Iterable
 from dataclasses import replace
 
+from cr_agent.perception.unit_tracker import BRAWLER, BRAWLER_READ_AS
 from cr_agent.state.schemas import UnitState
 
 # 出牌後場上出現的單位，用偵測器的類別名稱。沒有列的卡只會出現自己。
@@ -45,8 +46,10 @@ SPAWNS: dict[str, tuple[str, ...]] = {
     "witch": ("skeletons",),
 }
 SAME_UNIT_TILES = 1.75
-# 偵測器沒有硬漢哥布林這一類，實機上多半把它認成火箭。
-BRAWLER_READ_AS = "rocket"
+# 同一棟建築的兩個框，中心差不到這麼多像素。
+SAME_BUILDING_PX = 45
+# 我方的硬漢哥布林背對鏡頭，偵測器認成火箭或哥布林。
+OWN_BRAWLER_READ_AS = (BRAWLER_READ_AS, "goblins")
 
 
 def allowed_names(deck: Iterable[str]) -> frozenset[str] | None:
@@ -57,20 +60,42 @@ def allowed_names(deck: Iterable[str]) -> frozenset[str] | None:
     return frozenset(deck.union(*(SPAWNS.get(name, ()) for name in deck)))
 
 
+def with_own_buildings(detections: list, standing: list) -> list:
+    """補上偵測器沒認到、但等級牌還在的自己的建築。"""
+
+    def seen(building) -> bool:
+        left, top, width, height = building.bbox
+        return any(
+            d.name == building.name and d.side == "ally"
+            and abs(d.bbox[0] + d.bbox[2] / 2 - left - width / 2) * 720 <= SAME_BUILDING_PX
+            and abs(d.bbox[1] + d.bbox[3] / 2 - top - height / 2) * 1280 <= SAME_BUILDING_PX
+            for d in detections
+        )
+
+    return detections + [building for building in standing if not seen(building)]
+
+
 def keep_possible(units: list[UnitState], deck: Iterable[str], tracked: Iterable[UnitState] = ()) -> list[UnitState]:
     """丟掉牌組不可能產生的我方單位。旁邊已有同名敵軍時，是敵我讀反，留給追蹤器黏回敵方。"""
     allowed = allowed_names(deck)
     if allowed is None:
         return units
-    if "goblin_brawler" in allowed and BRAWLER_READ_AS not in allowed:
-        units = [replace(unit, name="goblin_brawler", category="unit") if unit.side == "ally" and unit.name == BRAWLER_READ_AS else unit
-                 for unit in units]
     enemies = [unit for unit in tracked if unit.side == "enemy"]
-
-    def possible(unit: UnitState) -> bool:
-        if unit.side != "ally" or unit.name in allowed:
-            return True
-        return any(enemy.name == unit.name and (enemy.x - unit.x) ** 2 + (enemy.y - unit.y) ** 2 <= SAME_UNIT_TILES**2
-                   for enemy in enemies)
-
-    return [unit for unit in units if possible(unit)]
+    kept = []
+    for unit in units:
+        if unit.side == "ally" and unit.name not in allowed and not any(
+            enemy.name == unit.name and (enemy.x - unit.x) ** 2 + (enemy.y - unit.y) ** 2 <= SAME_UNIT_TILES**2
+            for enemy in enemies
+        ):
+            if BRAWLER not in allowed or unit.name not in OWN_BRAWLER_READ_AS:
+                continue
+            unit = replace(unit, name=BRAWLER, category="unit", air=False)
+        # 偵測器常對同一隻硬漢哥布林給兩個框（哥布林和火箭，或兩個哥布林）；一個牢籠只會跑出一隻。
+        if unit.side == "ally" and unit.name == BRAWLER and any(
+            other.side == "ally" and other.name == BRAWLER
+            and (other.x - unit.x) ** 2 + (other.y - unit.y) ** 2 <= SAME_UNIT_TILES**2
+            for other in kept
+        ):
+            continue
+        kept.append(unit)
+    return kept

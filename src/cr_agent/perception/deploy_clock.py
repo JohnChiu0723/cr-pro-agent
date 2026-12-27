@@ -90,8 +90,8 @@ def find_enemy_clocks(rgb) -> list[tuple[float, float, str | None]]:
         return []
     full, ring, half, half_ring, face = _template()
     x0, y0, x1, y1 = ARENA_CROP_XYXY
-    # 靠邊的時鐘會有一小半超出競技場裁圖，左右多留一點。
-    x0, x1 = x0 - 30, x1 + 30
+    # 靠邊的時鐘會有一小半超出競技場裁圖，左右多留一點。放在國王塔正後方的牌，時鐘頂端在第 96 列，上面也要留。
+    x0, y0, x1 = x0 - 30, y0 - 30, x1 + 30
     arena = np.ascontiguousarray(rgb[y0:y1, x0:x1, 2::-1])
     small = cv2.resize(arena, None, fx=0.5, fy=0.5, interpolation=cv2.INTER_AREA).astype(np.float32)
     mask = cv2.merge([half_ring] * 3)

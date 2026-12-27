@@ -38,18 +38,33 @@ CHILD_BOOT = (
 
 
 def child_command(play_command: list[str], run_dir: Path, training: Path | None = None,
-                  policy_device: str | None = None) -> list[str]:
+                  policy_device: str | None = None, weights: Path | None = None,
+                  deck: str | None = None, evolutions: str | None = None, full_view: bool = False) -> list[str]:
     """把 start.py 組好的實戰命令改成只打一場，紀錄寫進 run_dir。training 換掉跟隨的訓練目錄。"""
     args = list(play_command[play_command.index("scripts/run_live.py"):])
     args[args.index("--metrics-log") + 1] = str(run_dir / "metrics.jsonl")
-    if training is not None:
+    if training is not None or weights is not None:
         for name in ("--follow-training", "--deck-training"):
             if name in args:
                 at = args.index(name)
                 del args[at:at + 2]
-        args += ["--follow-training", str(training)]
+        if training is not None:
+            args += ["--follow-training", str(training)]
+        else:
+            args[args.index("--firstlight-weights") + 1] = str(weights)
+            if "--temperature" in args:
+                args[args.index("--temperature") + 1] = "0"  # 作者的預設：永遠選機率最高的，不抽籤。
+    if deck is not None:
+        if "--deck" in args:
+            at = args.index("--deck")
+            del args[at:at + 2]
+        args += ["--deck", deck]
+    if evolutions is not None:
+        args += ["--evolutions", evolutions]
     if policy_device is not None:
         args += ["--policy-device", policy_device]
+    if full_view:
+        args += ["--full-view"]
     args += ["--max-matches", "1", "--decision-trace", str(run_dir / "decision.jsonl")]
     return [sys.executable, "-u", "-c", CHILD_BOOT, *args]
 
@@ -63,6 +78,34 @@ def read_match(run_dir: Path, kind: str = "match") -> dict | None:
         row = json.loads(line)
         if row.get("kind") == kind:
             return row
+    return None
+
+
+# 正常每秒看 4 次；12/26 變慢那幾場只有 3.75 次，不能當模型強度。
+MIN_LOOKS_PER_S = 3.95
+
+
+def reading_problem(run_dir: Path) -> str | None:
+    """這一場有沒有手牌讀不到、或判斷變慢。有的話不該再打下去。"""
+    import check_hand_reading as hand
+
+    path = run_dir / "decision.jsonl"
+    if not path.is_file():
+        return None
+    if not hand.COST:
+        hand.COST.update(hand._costs())
+    looks, deck = hand.load(path)
+    seconds = looks[-1].t - looks[0].t if looks else 0.0
+    if seconds < hand.MIN_MATCH_S:
+        return None
+    speed = (len(looks) - 1) / seconds
+    if speed < MIN_LOOKS_PER_S:
+        return f"每秒只看 {speed:.2f} 次（要 {MIN_LOOKS_PER_S} 次以上）"
+    report = hand.analyse(looks, deck)
+    if report is None:
+        return "讀不到整副手牌"
+    if bad := hand.unread_cards(report):
+        return "手牌讀不到：" + "、".join(f"{name} {share:.0%}" for name, share in bad.items())
     return None
 
 
@@ -160,7 +203,10 @@ class AutoBattle:
     def __init__(self, *, reader, navigator, grab, tap, screen_state, start_child, out: Path,
                  matches: int, deadline: float, match_timeout_s: float = 900.0,
                  clock=time.monotonic, sleep=time.sleep, emergency=lambda: False, save=None,
-                 recover=None, record=None, frame_s=1.0, memory=lambda: (1e9, 1e9, 1e9)) -> None:
+                 recover=None, record=None, frame_s=1.0, memory=lambda: (1e9, 1e9, 1e9),
+                 idle_s: float = 0.0, start_now: bool = False,
+                 check=lambda run_dir: None) -> None:
+        self.check = check
         self.reader, self.navigator = reader, navigator
         self.grab, self.tap, self.screen_state = grab, tap, screen_state
         self.start_child, self.out = start_child, Path(out)
@@ -171,10 +217,12 @@ class AutoBattle:
         self.frame_s = frame_s
         self.record = record or (lambda image, run_dir, seconds: None)
         self.memory = memory
+        self.idle_s, self.start_now = idle_s, start_now
         self.attempts = 0
         self.recoveries = 0
         self.outcomes: list[str | None] = []
         self._last_page = ""
+        self.problem: str | None = None
 
     def read_page(self, image) -> str:
         page = self.reader.page(image)
@@ -187,6 +235,11 @@ class AutoBattle:
 
     def run(self) -> str:
         failures = 0
+        try:
+            if not self.start_now:
+                self.wait_for_idle()
+        except StopRun as exc:
+            return str(exc)
         while len(self.outcomes) < self.matches:
             if self.clock() >= self.deadline:
                 self.collect_result()
@@ -197,6 +250,9 @@ class AutoBattle:
             try:
                 self.play_one()
                 failures = 0
+                if self.problem:
+                    self.collect_result()
+                    return f"停打，{self.problem}"
             except StopRun as exc:
                 return str(exc)
             except (Stuck, MumuError) as exc:
@@ -231,6 +287,27 @@ class AutoBattle:
                 print(f"記憶體剩 {ram:.1f} GB、顯示卡 {vram:.1f} GB，先等別的程式釋放再開下一場。", flush=True)
             self.sleep(5)
 
+    def wait_for_idle(self, timeout_s: float = 7200.0) -> None:
+        """有人在用遊戲時不搶。停在大廳連續 idle_s 秒沒換過畫面，才當作沒人在用。"""
+        if not self.idle_s:
+            return
+        print(f"等大廳連續 {self.idle_s / 60:.0f} 分鐘沒人動再開打。", flush=True)
+        since, end = None, self.clock() + timeout_s
+        while self.clock() < end:
+            if self.emergency():
+                raise StopRun("使用者按了緊急停止")
+            if (self.out / "STOP").exists():
+                raise StopRun("收到 STOP 檔")
+            if self.read_page(self.grab()) != "lobby":
+                since = None
+            elif since is None:
+                since = self.clock()
+            elif self.clock() - since >= self.idle_s:
+                self.navigator.reset()
+                return
+            self.sleep(1)
+        raise StopRun(f"等了 {timeout_s / 60:.0f} 分鐘，遊戲一直沒有停在大廳")
+
     def play_one(self) -> None:
         self.wait_for_memory()
         index = len(self.outcomes) + 1
@@ -241,6 +318,8 @@ class AutoBattle:
         started = self.clock()
         fought = False
         clean = False
+        searching = left_lobby = False
+        strange = 0
         try:
             while child.running():
                 if self.emergency():
@@ -255,13 +334,27 @@ class AutoBattle:
                     self.record(image, run_dir, now - started)
                 # 打過以後，結算頁要留給 run_live 讀勝負，等它結束才收。
                 if not fought:
+                    # 滑動換頁的瞬間名牌會跑位，連看三次都不對才算換了帳號。
                     if page == "lobby" and not self.reader.is_expected_account(image):
-                        raise StopRun("目前登入的帳號不是設定的小號")
+                        strange += 1
+                        if strange >= 3:
+                            raise StopRun("目前登入的帳號不是設定的小號")
+                        self.sleep(0.5)
+                        continue
+                    strange = 0
+                    left_lobby = left_lobby or (searching and page != "lobby")
+                    if self.idle_s and left_lobby and page == "lobby":
+                        print("配對被取消，可能有人在用遊戲。", flush=True)
+                        searching = left_lobby = False
+                        self.wait_for_idle()
+                        started = self.clock()
+                        continue
                     name = self.navigator.step(page, now, ready=child.ready.is_set())
                     if self.navigator.stop_reason:
                         raise Stuck(self.navigator.stop_reason)
                     if name:
                         self.tap(name)
+                        searching = searching or name == "battle_button"
                 # 需要密集截圖時，在兩次認頁之間多存幾張。
                 if fought and self.frame_s < 0.5:
                     for _ in range(round(0.5 / self.frame_s)):
@@ -289,9 +382,13 @@ class AutoBattle:
         with (self.out / "matches.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
         print(summarize(self.outcomes), flush=True)
+        if problem := self.check(run_dir):
+            self.problem = problem
 
     def collect_result(self, timeout_s: float = 75.0) -> None:
         """最後一場打完，把結算頁收掉，停在大廳。"""
+        if self.navigator.mode == "friend":
+            return
         end = self.clock() + timeout_s
         while self.clock() < end and not self.emergency():
             page = self.read_page(self.grab())
@@ -307,12 +404,20 @@ class AutoBattle:
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--mode", choices=("battle", "camp"), required=True,
-                        help="battle 是配對真人的一般對戰，camp 是訓練營。")
+    parser.add_argument("--mode", choices=("battle", "camp", "friend"), required=True,
+                        help="battle 是配對真人的一般對戰，camp 是訓練營，friend 是友誼賽："
+                             "不點任何對戰外的畫面，等人自己接受邀請，只打一場。")
     parser.add_argument("--matches", type=int, default=1, help="打幾場，預設 1。")
+    parser.add_argument("--idle-minutes", type=float, default=0.0,
+                        help="開打前、或配對被人取消後，等大廳連續幾分鐘沒人動才（繼續）打。0 是不等。")
+    parser.add_argument("--start-now", action="store_true", help="這次開打不等，之後配對被取消才照 --idle-minutes 等。")
     parser.add_argument("--hours", type=float, default=2.0, help="最多跑幾小時，時間到就不再開新局。")
     parser.add_argument("--training", type=Path, default=None, metavar="DIR",
                         help="訓練輸出目錄，每場用它目前採用的模型；預設同 start.py。")
+    parser.add_argument("--weights", type=Path, default=None, help="固定用這個決策權重檔，不跟訓練版。")
+    parser.add_argument("--deck", default=None, help="自己的 8 張牌，逗號分隔。")
+    parser.add_argument("--evolutions", default=None, help="放在進化格的牌，逗號分隔。")
+    parser.add_argument("--full-view", action="store_true", help="同 run_live.py，只給練過這些資訊的版本用。")
     parser.add_argument("--policy-device", choices=("cpu", "cuda"), default=None,
                         help="訓練同時在跑時用 cpu，免得搶顯示卡而變慢。")
     parser.add_argument("--cpu", action="store_true",
@@ -331,9 +436,13 @@ def main(argv=None) -> int:
     args = build_parser().parse_args(argv)
     if not 0.1 <= args.frame_seconds <= 10:
         build_parser().error("--frame-seconds 要在 0.1 到 10 之間")
+    if args.mode == "friend":
+        args.matches = 1
     if PageReader().account is None:
         print("找不到 assets/nav/account.png，無法確認帳號，不開打。", file=sys.stderr, flush=True)
         return 1
+    if args.training is not None and args.weights is not None:
+        build_parser().error("--training 和 --weights 只能選一個")
     if args.training is not None:
         from cr_agent.policy.trained_model import read_adopted
 
@@ -397,7 +506,8 @@ def main(argv=None) -> int:
             mumu.touch_up()
 
         def start_child(run_dir):
-            command = child_command(start.play_command("live"), run_dir, args.training, args.policy_device)
+            command = child_command(start.play_command("live"), run_dir, args.training, args.policy_device,
+                                    args.weights, args.deck, args.evolutions, args.full_view)
             return LiveChild(command, run_dir / "console.log", CPU_ENV if args.cpu else None)
 
         runner = AutoBattle(
@@ -406,14 +516,18 @@ def main(argv=None) -> int:
             start_child=start_child, out=out, matches=args.matches,
             deadline=time.monotonic() + args.hours * 3600,
             emergency=emergency_stop_requested, save=save,
-            recover=None if args.no_recover else recover,
+            # 等人邀請可能要一陣子，也不能在等的時候重開遊戲。
+            match_timeout_s=3600.0 if args.mode == "friend" else 900.0,
+            recover=None if args.no_recover or args.mode == "friend" else recover,
             record=None if args.no_frames else record, frame_s=args.frame_seconds,
+            idle_s=0.0 if args.mode == "friend" else args.idle_minutes * 60,
+            start_now=args.start_now, check=reading_problem,
             memory=(lambda: (*free_memory_gb()[:2], float("inf"))) if args.cpu else free_memory_gb,
         )
         reason = runner.run()
         print(f"停止：{reason}。{summarize(runner.outcomes)}，重開遊戲 {runner.recoveries} 次"
               f"\n紀錄：{out}", flush=True)
-        return 0 if len(runner.outcomes) >= args.matches else 1
+        return 2 if runner.problem else 0 if len(runner.outcomes) >= args.matches else 1
     except MumuError as exc:
         print(f"MuMu 無法使用：{exc}", file=sys.stderr, flush=True)
         return 1

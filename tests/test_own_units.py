@@ -48,6 +48,29 @@ def test_a_single_flicker_is_not_held_as_long_as_a_confirmed_unit():
     assert lifetime([[unit("giant")]], trust_ally=True) == 8
 
 
+def test_a_unit_that_stays_missing_is_no_longer_shown():
+    giant, once = unit("giant"), unit("bats", "enemy", x=3.0)
+    tracker = UnitTracker()
+    tracker.update([giant])
+    tracker.update([giant, once])
+    assert tracker.gone == []
+    tracker.update([])
+    assert names(tracker.gone) == [("enemy", "bats")]
+    tracker.update([])
+    assert ("ally", "giant") in names(tracker.gone)
+    assert len(tracker.units) == 2  # 軌還在，再出現時接得回同一隻
+
+
+def test_a_spell_that_landed_is_gone_at_once():
+    from dataclasses import replace
+
+    tracker, rocket = UnitTracker(), replace(unit("fireball", "enemy"), category="spell_projectile")
+    tracker.update([rocket])
+    tracker.update([rocket])
+    tracker.update([])
+    assert names(tracker.gone) == [("enemy", "fireball")]
+
+
 def test_spawn_names_are_detector_classes():
     from cr_agent.state.tables import load_catalog
 

@@ -47,8 +47,18 @@ class LiveCardTests(unittest.TestCase):
         self.assertIsNone(self.reader.identify(noise))
 
     def test_deck_with_missing_template_uses_fallback(self):
-        reader = LiveCardClassifier(DECK[:7] + ("hog_rider",), Wrong())
+        reader = LiveCardClassifier(DECK[:7] + ("no_picture_card",), Wrong())
         self.assertEqual(reader.identify(np.full((118, 108, 3), 90, np.uint8)), "rage")
+
+    def test_a_card_half_covered_by_the_elixir_shade_is_still_read(self):
+        deck = ("hog_rider", "skeletons", "cannon", "zap", "electro_spirit", "valkyrie", "fireball", "musketeer")
+        reader = LiveCardClassifier(deck, Wrong())
+        for name in deck:
+            card = cv2.imread(str(ROOT / "assets" / "live_cards" / f"{name}.png"))
+            gray = cv2.cvtColor(card, cv2.COLOR_BGR2GRAY).astype(np.float32)
+            gray[:, : gray.shape[1] // 2] = 150 + gray[:, : gray.shape[1] // 2] * 0.35
+            view = np.repeat(gray.clip(0, 255).astype(np.uint8)[..., None], 3, 2)
+            self.assertEqual(reader.identify(view), name)
 
     def test_deck_argument(self):
         catalog = load_catalog(ROOT / "configs" / "cards.yaml")
@@ -61,3 +71,30 @@ class LiveCardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_the_hog_deck_is_read_in_every_look_it_can_have():
+    """進化版和英雄版的卡面也要讀成同一張牌。"""
+    from pathlib import Path
+
+    import cv2
+    from cr_agent.perception.hud_reader import CardClassifier, LiveCardClassifier
+
+    folder = Path(__file__).resolve().parents[1] / "assets" / "live_cards"
+    deck = ("hog_rider", "musketeer", "cannon", "fireball", "the_log", "skeletons", "ice_golem", "ice_spirit")
+    reader = LiveCardClassifier(deck, CardClassifier())
+    assert len(reader.templates) == 8
+    paths = [path for path in folder.glob("*.png") if path.stem.split("__")[0] in deck]
+    assert len(paths) == 11
+    for path in paths:
+        image = cv2.cvtColor(cv2.imread(str(path)), cv2.COLOR_BGR2RGB)
+        assert reader.identify(image) == path.stem.split("__")[0]
+
+
+def test_only_the_named_cards_charge_an_evolution():
+    from run_live import evolution_slots
+    from cr_agent.state.tables import load_catalog
+
+    catalog = load_catalog("configs/cards.yaml")
+    assert evolution_slots("cannon,skeletons", catalog) == {"cannon": 2, "skeletons": 2}
+    assert evolution_slots(None, catalog) == {}

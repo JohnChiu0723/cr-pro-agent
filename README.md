@@ -33,7 +33,7 @@ py -3.12 scripts/start.py deck       # 設定牌組
 
 ## 選單選項
 
-1. **實戰**：用 `--capture mumu --driver mumu`，透過 MuMu 內建 SDK 的同一條實例連線擷取及送觸控，不依賴 Windows 視窗顯示。若 `runs/detector_real/detector_v2.pt` 存在就當偵測權重；決策權重、溫度、牌組讀 `configs/play.json`。每場的 metrics log 存在 `runs/live/<時間>/metrics.jsonl`。請先在遊戲裡自己進入訓練營或好友對戰，程式不會幫你按大廳按鈕。按 `Ctrl+C` 可停止。
+1. **實戰**：用 `--capture mumu --driver mumu`，透過 MuMu 內建 SDK 的同一條實例連線擷取及送觸控，不依賴 Windows 視窗顯示。若 `runs/detector_real/detector_v5.pt` 存在就當偵測權重；決策權重、溫度、牌組讀 `configs/play.json`。每場的 metrics log 存在 `runs/live/<時間>/metrics.jsonl`。請先在遊戲裡自己進入訓練營或好友對戰，程式不會幫你按大廳按鈕。按 `Ctrl+C` 可停止。
 2. **只看不點**：同樣用 `--capture mumu`，但以 `--mode dry-run` 只顯示辨識與預覽，不送觸控。
 3. **繼續訓練**：詢問時數（預設 8 小時），呼叫 `scripts/train_lookahead.py`，輸出到 `runs/crforge/lookahead_v1`。同一局面會試多種出法，往後模擬 15 秒比較結果，再學習較好的出法；每輪用新對局分別和目前最佳、起始模型驗收，贏過目前最佳才採用。若同一個輸出目錄已有訓練程序，會拒絕重複啟動。
 4. **看訓練成績**：讀取 `state.json`、`supervisor.log`、兩種驗收 JSON 和各輪的 `policy.metrics.json`，用白話列出輪數、階段、採用版本及局數、勝率與 95% 區間；檔案尚未產生時會提示。只讀檔案，不載入模型。
@@ -62,7 +62,7 @@ py -3.12 scripts/start.py deck       # 設定牌組
 - `temperature`：`0` 為確定性 argmax；大於 `0` 才做溫度採樣。
 - `deck`：自己的 8 張卡名；`null` 代表自動辨識手牌。
 
-決策權重放在 `models/firstlight/`（正式預設是 `everlight.pt`，並搭配同目錄的 `catalog_bundle.pt`）。偵測權重放在 `models/detector.pt`（正式）或選單預設使用的 `runs/detector_real/detector_v2.pt`。也可以在 `run_live.py` 直接用 `--firstlight-weights PATH` 指定某一個決策權重檔，會覆蓋 `--firstlight-model` 的路徑解析；檔案不存在會直接報錯。
+決策權重放在 `models/firstlight/`（正式預設是 `everlight.pt`，並搭配同目錄的 `catalog_bundle.pt`）。偵測權重放在 `models/detector.pt`（正式）或選單預設使用的 `runs/detector_real/detector_v5.pt`。也可以在 `run_live.py` 直接用 `--firstlight-weights PATH` 指定某一個決策權重檔，會覆蓋 `--firstlight-model` 的路徑解析；檔案不存在會直接報錯。
 
 ## 訓練怎麼接續
 

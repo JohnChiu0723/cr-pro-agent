@@ -23,7 +23,7 @@ for _stream in (sys.stdout, sys.stderr):
             pass
 
 WINDOW_TITLE = "Android Device"
-DETECTOR_REL = Path("runs") / "detector_real" / "detector_v2.pt"
+DETECTOR_REL = Path("runs") / "detector_real" / "detector_v5.pt"
 # 只用來認上面那份沒學過的新卡，見 SupplementedDetector。
 EXTRA_DETECTOR_REL = Path("runs") / "detector_real" / "detector_v3_new_units.pt"
 DEFAULT_POLICY_WEIGHTS = "models/firstlight/everlight.pt"

@@ -38,7 +38,7 @@ class MatchClockTests(unittest.TestCase):
         self.clock = MatchClock(run_live.SETTLE_TIMEOUT_S)
         self.screen = "non_battle"
         for target in (run_live, engine_module):
-            patcher = patch.object(target, "detect_screen_state", lambda image: self.screen)
+            patcher = patch.object(target, "detect_screen_state", lambda image, settlement=None: self.screen)
             patcher.start()
             self.addCleanup(patcher.stop)
         patcher = patch.object(engine_module, "is_settlement_screen", lambda image: False)

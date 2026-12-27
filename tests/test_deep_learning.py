@@ -13,6 +13,7 @@ from cr_agent.estimator.belief_engine import BeliefEngine
 from cr_agent.estimator.card_cycle import empty_cycle
 from cr_agent.loop.engine import Engine
 from cr_agent.perception.detector import (
+    FAINT_CONFIDENCE,
     YOLODetector,
     select_detector,
 )
@@ -247,8 +248,13 @@ class DetectorWeightTests(unittest.TestCase):
             self.assertEqual(model.kwargs["device"], device)
             self.assertEqual(model.kwargs["half"], half)
             self.assertEqual(model.kwargs["imgsz"], 640)
-            self.assertAlmostEqual(model.kwargs["conf"], 0.50)
+            # 門檻以下的框也向模型要，但只放在 faint，不算偵測結果。
+            self.assertAlmostEqual(model.kwargs["conf"], FAINT_CONFIDENCE)
             self.assertAlmostEqual(detector.threshold, 0.50)
+            self.assertEqual(detector.faint, [])
+            Box.conf = [0.49]
+            self.assertEqual(detector.detect(image), [])
+            self.assertEqual([d.name for d in detector.faint], ["hog_rider"])
             if torch.cuda.is_available():
                 self.assertEqual(device, "cuda:0")
                 self.assertTrue(half)

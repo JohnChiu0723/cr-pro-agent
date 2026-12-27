@@ -85,6 +85,10 @@ def is_ready(image, *, threshold: float = 0.25) -> bool:
 # 720×1280 對戰畫面底部的聖水條與左側聖水滴圖示。
 ELIXIR_BAR_ROI = (160, 1252, 719, 1262)
 ELIXIR_ICON_ROI = (145, 1232, 178, 1270)
+# 對戰中，手牌區最左邊這一條一定是藍色面板。1,679 張實戰畫面全是整條藍色；開寶箱的彩光會湊出
+# 聖水滴和聖水條的顏色，這裡卻是紫色。
+PANEL_EDGE_ROI = (4, 1180, 26, 1262)
+PANEL_EDGE_MIN = 0.5
 # 對戰中這裡是藍色手牌托盤。三冠結算會把托盤換成草地。
 HAND_TRAY_ROI = (150, 1060, 700, 1200)
 # 結算中央那排皇冠，以及右側皇冠計分。
@@ -226,19 +230,17 @@ def _empty_pad_templates_gray():
     return pads if all(pad.min() != pad.max() for pad in pads) else None
 
 
-def _band_fractions(image):
-    top = crop(image, SETTLE_TOP_ROI)
-    bot = crop(image, SETTLE_BOTTOM_ROI)
-    top_warm = _hue_count(top, _crown_pink)
-    top_blue = _hue_count(top, _tray_blue)
-    bot_warm = _hue_count(bot, _crown_pink)
-    bot_blue = _hue_count(bot, _tray_blue)
-    top_area = (SETTLE_TOP_ROI[2] - SETTLE_TOP_ROI[0]) * (SETTLE_TOP_ROI[3] - SETTLE_TOP_ROI[1])
-    bot_area = (SETTLE_BOTTOM_ROI[2] - SETTLE_BOTTOM_ROI[0]) * (SETTLE_BOTTOM_ROI[3] - SETTLE_BOTTOM_ROI[1])
-    return (
-        top_warm / top_area, top_blue / top_area,
-        bot_warm / bot_area, bot_blue / bot_area,
-    )
+def _band_colour(image, roi) -> str | None:
+    """這條色帶是 'red'、'blue'，還是都不是。"""
+    rgb = as_rgb_array(crop(image, roi))
+    if rgb is None:
+        return None
+    channels = hsv_channels(rgb)
+    area = (roi[2] - roi[0]) * (roi[3] - roi[1])
+    warm, blue = _crown_pink(*channels).sum() / area, _tray_blue(*channels).sum() / area
+    if warm >= BAND_MAIN_MIN and blue <= BAND_OTHER_MAX:
+        return "red"
+    return "blue" if blue >= BAND_MAIN_MIN and warm <= BAND_OTHER_MAX else None
 
 
 def settlement_orientation(frame_720x1280) -> str | None:
@@ -249,16 +251,11 @@ def settlement_orientation(frame_720x1280) -> str | None:
     image = _frame_image(frame_720x1280)
     if image is None:
         return None
-    tw, tb, bw, bb = _band_fractions(image)
-    red_top = tw >= BAND_MAIN_MIN and tb <= BAND_OTHER_MAX
-    blue_bottom = bb >= BAND_MAIN_MIN and bw <= BAND_OTHER_MAX
-    blue_top = tb >= BAND_MAIN_MIN and tw <= BAND_OTHER_MAX
-    red_bottom = bw >= BAND_MAIN_MIN and bb <= BAND_OTHER_MAX
-    if red_top and blue_bottom:
-        return "top_red"
-    if blue_top and red_bottom:
-        return "top_blue"
-    return None
+    top = _band_colour(image, SETTLE_TOP_ROI)
+    # 對戰中每一幀都會走到這裡，上面那條不像就不用再看下面。
+    if top is None or _band_colour(image, SETTLE_BOTTOM_ROI) != {"red": "blue", "blue": "red"}[top]:
+        return None
+    return f"top_{top}"
 
 
 def is_full_settlement(frame_720x1280) -> bool:
@@ -354,12 +351,25 @@ def _elixir_drop_pixel(red: int, green: int, blue: int) -> bool:
     return is_elixir_pink(red, green, blue) and blue > green
 
 
-def detect_screen_state(frame_720x1280) -> str:
-    """底部同時有聖水滴圖示和聖水條槽，才是實際對戰。否則是結算、寶箱或大廳。
+def _on_panel(image) -> bool:
+    import numpy as np
+
+    rgb = as_rgb_array(crop(image, PANEL_EDGE_ROI))
+    if rgb is None or rgb.size == 0:
+        return False
+    red, green, blue = np.moveaxis(rgb[:, :, :3].astype(np.int16), -1, 0)
+    # 紫色的紅比綠多，面板的藍相反。
+    panel = (blue > 90) & (blue > red + 50) & (blue > green + 15) & (green > red - 5)
+    return float(panel.mean()) >= PANEL_EDGE_MIN
+
+
+def detect_screen_state(frame_720x1280, settlement: bool | None = None) -> str:
+    """底部同時有聖水滴圖示、聖水條槽和藍色面板，才是實際對戰。否則是結算、寶箱或大廳。
 
     槽的比例含洋紅、還沒灌到的深藍，以及槽內 V > 200 的高亮度白光。
     三冠、獎盃結算即使聖水條還在，也算 non_battle。
     勝負只來自完整結算（色帶俱在）＋皇冠數不等；大廳/VS/皇冠動畫/平手/遮擋一律不猜。
+    settlement 是同一張畫面的 is_settlement_screen，已經算過就傳進來。
     """
     image = _frame_image(frame_720x1280)
     if image is None:
@@ -369,21 +379,60 @@ def detect_screen_state(frame_720x1280) -> str:
         if outcome in ("victory", "defeat"):
             return outcome
         return "non_battle"  # 完整結算但皇冠數不清/平手 → 保留未知
-    if is_settlement_screen(image):
+    if is_settlement_screen(image) if settlement is None else settlement:
         return "non_battle"  # 結算/獎盃/動畫（非完整結算）→ 停手，不猜勝負
     bar = _fraction(crop(image, ELIXIR_BAR_ROI), _slot_pixel)
     icon = _fraction(crop(image, ELIXIR_ICON_ROI), _elixir_drop_pixel)
-    battle = bar >= 0.72 and icon >= 0.28
+    battle = bar >= 0.72 and icon >= 0.28 and _on_panel(image)
     return "battle" if battle else "non_battle"
 
 
 def elixir_from_image(image) -> float | None:
+    """聖水條 0..10。粉紅色是整滴，後面那段淺藍色是還沒滿的那一滴。"""
+    # 裁圖下半會碰到「最多：10」的粉紅色字，低於 2 滴時會被當成聖水，只看上面四成。
+    image = None if image is None else image[:max(1, round(len(image) * 0.4))]
+    pink = column_flags(image, is_elixir_pink)
+    # 白色的聖水數字蓋在第一滴上，斷口很寬。第一滴的右端是粉紅色，就代表整滴都是。
+    first = len(pink) // 10
+    if first >= 10 and all(pink[first - 10:first - 2]):
+        pink[:first] = [True] * first
     # 選中手牌時，聖水條上會畫一個白框標出那張卡的費用；框線約 4 欄，要跨過去，否則讀到的是費用。
-    ratio = fill_ratio(column_flags(image, is_elixir_pink), max_gap=6)
-    if ratio is None:
+    whole = fill_ratio(pink, max_gap=6)
+    # 滿格時中間會蓋上「聖水已滿」四個字，斷口很寬；最右邊也是粉紅色就是滿的。
+    if first >= 10 and sum(pink[-first // 2:]) >= first // 4:
+        whole = 1.0
+    part = _partial_elixir(image, whole or 0.0)
+    if whole is None and not part:
         return None
     # 量化到 0.1 費。色條本身是連續的，四捨五入只發生在最後。
-    return round(ratio * 10.0 * 10.0) / 10.0
+    return round(((whole or 0.0) + part) * 10.0 * 10.0) / 10.0
+
+
+def _partial_elixir(image, whole: float) -> float:
+    """粉紅色後面緊接著的淺藍色有多長，以整條為 1。最多一滴。"""
+    import numpy as np
+
+    rgb = as_rgb_array(image)
+    if rgb is None or rgb.shape[1] < 100:
+        return 0.0
+    # 淺藍約 (56, 70, 150)，快滿時會亮到 (150, 160, 255)；空的深藍約 (4, 50, 118)。
+    red, green, blue = np.median(rgb[:, :, :3].astype(np.int16), axis=0).T
+    light = (red >= 28) & (red < 180) & (green < 180) & (blue >= 128) & (blue - red >= 50)
+    width = light.size
+    start = int(round(whole * width))
+    if start < width // 20:
+        # 不到 1 滴：左邊是聖水滴的邊緣，不是聖水；數字 0 也蓋在這一段上。
+        first = np.flatnonzero(light[: width // 10 + 2])
+        return 0.0 if not first.size else min(0.1, (int(first[-1]) + 1) / width) - whole
+    end, gap = start, 0
+    for index in range(start, min(width, start + width // 10 + 2)):
+        if light[index]:
+            end, gap = index + 1, 0
+        else:
+            gap += 1
+            if gap > 6:
+                break
+    return min(0.1, (end - start) / width)
 
 
 def default_card_cnn_path() -> Path:
@@ -412,6 +461,9 @@ def build_card_classifier(
 
 # 只用 probe_02 訂定：空槽與轉場最高 0.49，冷卻中的灰階卡多在 0.5 以上。
 LIVE_CARD_SCORE_MIN = 0.55
+# 聖水不夠的牌被遮罩切成一亮一暗，直接比亮度會讀不到。去掉大片明暗、只比紋路就不受影響。
+# 17 場、2,121 張灰色的牌：認對的最高分中位 0.8、領先第二名 0.6；兩張牌疊在一起的多在 0.3 以下。
+RELIEF_SCORE_MIN, RELIEF_LEAD_MIN = 0.45, 0.25
 
 
 class LiveCardClassifier(CardClassifier):
@@ -427,12 +479,13 @@ class LiveCardClassifier(CardClassifier):
 
         root = Path(folder) if folder is not None else Path(__file__).resolve().parents[3] / "assets" / "live_cards"
         self.fallback = fallback
-        self.templates: dict[str, object] = {}
+        # 一張牌可以有好幾種卡面：<卡名>__evo.png 是進化版，<卡名>__hero.png 是英雄版。
+        self.templates: dict[str, list] = {}
         for name in deck:
-            path = root / f"{name}.png"
-            bgr = cv2.imread(str(path)) if path.is_file() else None
-            if bgr is not None:
-                self.templates[name] = self.template(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            for path in (root / f"{name}.png", *sorted(root.glob(f"{name}__*.png"))):
+                bgr = cv2.imread(str(path)) if path.is_file() else None
+                if bgr is not None:
+                    self.templates.setdefault(name, []).append(self.template(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)))
 
     @classmethod
     def template(cls, rgb):
@@ -449,8 +502,8 @@ class LiveCardClassifier(CardClassifier):
             return {}
         gray = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), self.SIZE, interpolation=cv2.INTER_AREA)
         return {
-            name: float(cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED).max())
-            for name, tmpl in self.templates.items()
+            name: max(float(cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED).max()) for tmpl in looks)
+            for name, looks in self.templates.items()
         }
 
     def identify(self, image) -> str | None:
@@ -460,8 +513,33 @@ class LiveCardClassifier(CardClassifier):
             if scores[name] >= LIVE_CARD_SCORE_MIN:
                 return name
         if len(self.templates) == 8:
-            return None  # 整副牌都有模板仍對不上：空槽、轉場或倒數遮住，不猜牌組外的卡。
+            return self._by_relief(image)  # 整副牌都有模板仍對不上：空槽、轉場或倒數遮住，不猜牌組外的卡。
         return self.fallback.identify(image)
+
+    def _by_relief(self, image) -> str | None:
+        import cv2
+
+        rgb = as_rgb_array(image)
+        if rgb is None or rgb.shape[0] < 8 or rgb.shape[1] < 8:
+            return None
+        view = _relief(cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), self.SIZE, interpolation=cv2.INTER_AREA))
+        ranked = sorted(
+            ((max(float(cv2.matchTemplate(view, _relief(tmpl), cv2.TM_CCOEFF_NORMED).max()) for tmpl in looks), name)
+             for name, looks in self.templates.items()), reverse=True,
+        )
+        if ranked[0][0] >= RELIEF_SCORE_MIN and ranked[0][0] - ranked[1][0] >= RELIEF_LEAD_MIN:
+            return ranked[0][1]
+        return None
+
+
+def _relief(gray):
+    """每一小塊都減掉平均、除以對比，只留下紋路。"""
+    import cv2
+    import numpy as np
+
+    values = np.asarray(gray, np.float32)
+    detail = values - cv2.GaussianBlur(values, (0, 0), 2.5)
+    return detail / (np.sqrt(cv2.GaussianBlur(detail * detail, (0, 0), 2.5)) + 4.0)
 
 
 class HudReader:

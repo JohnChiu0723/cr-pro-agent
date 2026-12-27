@@ -15,6 +15,7 @@ from cr_agent.perception.hud_reader import (
     ELIXIR_BAR_ROI,
     ELIXIR_ICON_ROI,
     HAND_TRAY_ROI,
+    PANEL_EDGE_ROI,
     detect_screen_state,
     is_settlement_screen,
 )
@@ -38,6 +39,8 @@ def _battle_image():
 
     image = np.zeros((1280, 720, 3), dtype=np.uint8)
     image[ELIXIR_ICON_ROI[1] : ELIXIR_ICON_ROI[3], ELIXIR_ICON_ROI[0] : ELIXIR_ICON_ROI[2]] = (230, 40, 180)
+    left, top, right, bottom = PANEL_EDGE_ROI
+    image[top:bottom, left:right] = (20, 90, 180)
     left, top, right, bottom = ELIXIR_BAR_ROI
     split = left + (right - left) // 3
     image[top:bottom, left:split] = (230, 40, 180)
@@ -50,6 +53,8 @@ def _bar_image(color):
 
     image = np.zeros((1280, 720, 3), dtype=np.uint8)
     image[ELIXIR_ICON_ROI[1] : ELIXIR_ICON_ROI[3], ELIXIR_ICON_ROI[0] : ELIXIR_ICON_ROI[2]] = (230, 40, 180)
+    left, top, right, bottom = PANEL_EDGE_ROI
+    image[top:bottom, left:right] = (20, 90, 180)
     left, top, right, bottom = ELIXIR_BAR_ROI
     image[top:bottom, left:right] = color
     return image
@@ -118,6 +123,14 @@ class ScreenStateTests(unittest.TestCase):
         for left, top, right, bottom in (ELIXIR_BAR_ROI, ELIXIR_ICON_ROI):
             image[top:bottom, left:right] = (172, 75, 52)
         self.assertEqual(detect_screen_state(image), "non_battle")
+
+    def test_the_flash_of_an_opening_chest_is_not_a_battle(self):
+        # 彩光湊得出聖水滴和聖水條的顏色，但手牌區左緣是粉紅或紫色（實機量到的平均色），不是藍色面板。
+        left, top, right, bottom = PANEL_EDGE_ROI
+        for color in ((229, 37, 254), (148, 20, 234), (88, 9, 165)):
+            image = _battle_image()
+            image[top:bottom, left:right] = color
+            self.assertEqual(detect_screen_state(image), "non_battle")
 
     def test_elixir_glare_inside_the_bar_still_counts_as_battle(self):
         self.assertEqual(BATTLE_EXIT_FRAMES, 20)

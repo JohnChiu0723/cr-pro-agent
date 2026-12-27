@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import sys
+import os
 import time
 from dataclasses import asdict
 from pathlib import Path
@@ -253,6 +254,16 @@ def load_detector(weights: str | None, confidence: float, extra: str | None = No
         detector = SupplementedDetector(detector, YOLODetector(extra, threshold=EXTRA_DETECTOR_CONF))
     detector.load()
     return detector
+
+
+def evolution_slots(text: str | None, catalog) -> dict[str, int]:
+    """真的放在進化格的牌，和各要先出幾次普通版。"""
+    names = [name.strip() for name in (text or "").split(",") if name.strip()]
+    cycles = catalog.evo_map()
+    unknown = [name for name in names if name not in cycles]
+    if unknown:
+        raise SystemExit(f"--evolutions 有沒有進化版的牌：{unknown}")
+    return {name: cycles[name] for name in names}
 
 
 def parse_deck(text: str | None, catalog) -> tuple[str, ...]:
@@ -867,6 +878,7 @@ def decision_trace_row(frame_no, mono, state, action, gesture, policy, *, driver
     hand = [{"name": slot.name, "ready": bool(slot.ready), "cost": int(slot.cost)} for slot in state.hand]
     row = {
         "kind": "decision",
+        "full_view": state.full_view,
         "frame": frame_no,
         "mono": round(float(mono), 4),
         "elapsed_s": round(float(state.elapsed_s), 3),
@@ -952,8 +964,11 @@ def _run(args, mumu) -> int:
         trace_policy.trace_enabled = True
     belief = BeliefEngine(catalog.costs(), catalog.evo_map(), catalog.crown_table())
     classifier = build_card_classifier(root / "assets" / "cards")
-    hand_reader = LiveCardClassifier(deck, classifier) if deck else AutoDeckClassifier(classifier)
-    hud = HudReader(catalog, hand_reader)
+    hand_reader = (
+        LiveCardClassifier(deck, classifier) if deck
+        else AutoDeckClassifier(classifier, last_deck=read_last_deck(last_deck))
+    )
+    hud = HudReader(catalog, hand_reader, evolution_slots(args.evolutions, catalog))
     pure = resolve_pure_model(
         "firstlight" if type(policy).__name__ == "FirstLightPolicy" else args.policy,
         pure_model=bool(args.pure_model),
@@ -979,14 +994,16 @@ def _run(args, mumu) -> int:
         catalog,
         arena,
         hud=hud,
-        humanizer=Humanizer(),
+        # 379 次實戰出牌，兩種手勢遊戲都收、落點一樣準；拖曳平均 82 ms，點兩下 216 ms，少掉的時間就是反應更快。
+        humanizer=Humanizer(drag_probability=1.0),
         driver=driver,
         execute=live,
         pace=live,
         bc_weights=None,
         pure_model=pure,
-        own_deck=deck,
+        own_deck=deck or hand_reader.deck,
         detector=load_detector(args.detector, args.detector_conf, args.extra_detector),
+        full_view=args.full_view,
     )
     if decision_trace.path is not None:
         def trace_execution_failure(state, action, gesture, driver_called: bool, error: Exception) -> None:
@@ -1268,6 +1285,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="即使是 FirstLight 也套用斬殺接管與幾何吸點。",
     )
     parser.add_argument("--deck", default=None, help="自己的 8 張牌，逗號分隔。給了就用實機卡面比對，並把完整牌組交給模型。")
+    parser.add_argument("--evolutions", default=None, help="放在進化格的牌，逗號分隔。")
     parser.add_argument("--detector", default=None, help="指定單位偵測權重。不給就照 models/ 的預設順序。")
     parser.add_argument("--extra-detector", default=None, help="補充權重：只用來認 --detector 沒學過的卡。")
     parser.add_argument("--detector-conf", type=float, default=0.35, help="配合 --detector 使用的信心門檻。")
@@ -1280,6 +1298,8 @@ def build_parser() -> argparse.ArgumentParser:
         default=None,
         help="手動指定 ADB 序號。未指定時先看 adb devices，再試 MuMu 常見埠。",
     )
+    parser.add_argument("--full-view", action="store_true",
+                        help="也讓模型看到飛行中的法術、場上的滾木、國王塔是否啟動、對手的牌多久回手。只給練過這些的版本用。")
     parser.add_argument("--temperature", type=float, default=0.0, help="0 為確定性 argmax；大於 0 才做溫度採樣。")
     parser.add_argument("--overlay-dir", default=None, help="對戰中把帶讀數的畫面逐幀存成 jpg。")
     parser.add_argument("--metrics-log", default=None, help="合法出牌、牌序、落點的 jsonl。")
@@ -1292,7 +1312,24 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def keep_full_speed() -> None:
+    """不讓 Windows 把這個背景程序放到省電核心：同樣的畫面，一輪 265 ms 會變成 150 ms。"""
+    if os.name != "nt":
+        return
+    import ctypes
+
+    class Throttling(ctypes.Structure):
+        _fields_ = [("version", ctypes.c_ulong), ("control", ctypes.c_ulong), ("state", ctypes.c_ulong)]
+
+    kernel = ctypes.windll.kernel32
+    kernel.GetCurrentProcess.restype = ctypes.c_void_p
+    wanted = Throttling(1, 1, 0)  # 版本 1；管執行速度這一項；不要省電。
+    # 4 是 ProcessPowerThrottling。舊版 Windows 沒有這一項，失敗就照舊。
+    kernel.SetProcessInformation(ctypes.c_void_p(kernel.GetCurrentProcess()), 4, ctypes.byref(wanted), ctypes.sizeof(wanted))
+
+
 def main() -> int:
+    keep_full_speed()
     return run(build_parser().parse_args())
 
 

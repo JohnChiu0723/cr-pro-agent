@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import random
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 @dataclass(frozen=True)
@@ -22,6 +22,14 @@ class Gesture:
     slot: int
     reaction_s: float
     samples: tuple[TouchSample, ...]
+
+
+def after_waiting(gesture: Gesture, waited_s: float) -> Gesture:
+    """反應時間從看到畫面那一刻起算。算出牌已經花掉的時間不再等一次，手勢本身不變。"""
+    skip = min(max(0.0, waited_s), gesture.reaction_s)
+    if not skip:
+        return gesture
+    return replace(gesture, samples=tuple(replace(sample, t_s=sample.t_s - skip) for sample in gesture.samples))
 
 
 def clamp_jitter(jx: float, jy: float, limit: float = 4.0) -> tuple[float, float]:

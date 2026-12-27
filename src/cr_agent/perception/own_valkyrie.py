@@ -20,9 +20,23 @@ DRESS_AREA, DRESS_SIDE = (85, 360), (11, 34)
 # 從頭髮上緣到腳的高度與身寬，依 720×1280 實機截圖量得。
 BODY_W, BODY_H = 34, 54
 SAME_UNIT_PX = 32
+# 已經知道她在附近時，被血條、時鐘或自己的武器遮掉一部分也認：頭髮夠大，或下面看得到一點藍裙。
+# 頭髮下面是紅裙的是敵方瓦基麗。
+NEAR_PX = 60
+NEAR_AREA, NEAR_SIDE, NEAR_FILL = (70, 460), (8, 34), 0.38
+NEAR_SURE_AREA, NEAR_BLUE, NEAR_RED = 150, 20, 40
 
 
-def find_own_valkyries(rgb) -> list[Detection]:
+def _hair(area: int, w: int, h: int, areas, sides, fill: float) -> bool:
+    return areas[0] <= area <= areas[1] and sides[0] <= min(w, h) and max(w, h) <= sides[1] and area >= fill * w * h
+
+
+def _apart(a, b) -> float:
+    return max(abs(a[0] - b[0]), abs(a[1] - b[1]))
+
+
+def find_own_valkyries(rgb, near: Iterable[tuple[float, float]] = ()) -> list[Detection]:
+    """near：她應該在的位置（頭頂的像素），那附近的條件放寬。"""
     import cv2
     import numpy as np
 
@@ -33,20 +47,25 @@ def find_own_valkyries(rgb) -> list[Detection]:
     hue, sat, val = cv2.split(cv2.cvtColor(np.ascontiguousarray(rgb[y0:y1, x0:x1, :3]), cv2.COLOR_RGB2HSV))
     hair = ((hue >= 3) & (hue <= 14) & (sat > 170) & (val > 170)).astype(np.uint8)
     dress = ((hue >= 95) & (hue <= 112) & (sat > 120) & (val > 70) & (val < 235)).astype(np.uint8)
+    red_dress = ((hue <= 2) | (hue >= 172)) & (sat > 140) & (val > 90)
     hair = cv2.morphologyEx(hair, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
     count, hair_ids, stats, _ = cv2.connectedComponentsWithStats(hair, connectivity=8)
     _, dress_ids, dresses, _ = cv2.connectedComponentsWithStats(dress, connectivity=8)
-    found = []
+    spots, likely = [], []  # 頭髮中心 x、頭頂 y、裙子的藍色有幾個像素
     for index in range(1, count):
         left, top, w, h, area = stats[index].tolist()
-        if not (HAIR_AREA[0] <= area <= HAIR_AREA[1] and HAIR_SIDE[0] <= min(w, h) and max(w, h) <= HAIR_SIDE[1]
-                and area >= HAIR_FILL * w * h):
+        cx, chin = left + w // 2, top + h
+        under = slice(chin - 4, chin + DRESS_DEPTH), slice(max(0, cx - DRESS_HALF_WIDTH), cx + DRESS_HALF_WIDTH)
+        if _hair(area, w, h, NEAR_AREA, NEAR_SIDE, NEAR_FILL):
+            blue, red = int(dress[under].sum()), int(red_dress[under].sum())
+            if (area >= NEAR_SURE_AREA or blue >= NEAR_BLUE) and red <= max(NEAR_RED, blue):
+                likely.append((cx, top, blue))
+        if not _hair(area, w, h, HAIR_AREA, HAIR_SIDE, HAIR_FILL):
             continue
         box = slice(top, top + h), slice(left, left + w)
         if np.median(sat[box][hair_ids[box] == index]) < HAIR_SAT:
             continue
-        cx, chin = left + w // 2, top + h
-        below = dress_ids[chin - 4:chin + DRESS_DEPTH, max(0, cx - DRESS_HALF_WIDTH):cx + DRESS_HALF_WIDTH]
+        below = dress_ids[under]
         below = below[below > 0]
         if not below.size:
             continue
@@ -54,6 +73,14 @@ def find_own_valkyries(rgb) -> list[Detection]:
         if not (DRESS_AREA[0] <= blue <= DRESS_AREA[1] and DRESS_SIDE[0] <= min(dress_w, dress_h)
                 and max(dress_w, dress_h) <= DRESS_SIDE[1]):
             continue
+        spots.append((cx, top, blue))
+    for x, y in near:
+        here = (x - x0, y - y0)
+        spot = min(likely, key=lambda spot: _apart(spot, here), default=None)
+        if spot is not None and _apart(spot, here) <= NEAR_PX and all(_apart(spot, s) > SAME_UNIT_PX for s in spots):
+            spots.append(spot)
+    found = []
+    for cx, top, blue in spots:
         px, py = x0 + cx, y0 + top
         found.append(Detection(
             name=NAME, category="unit", side="ally", confidence=min(0.9, 0.5 + blue / 1000),
@@ -63,15 +90,12 @@ def find_own_valkyries(rgb) -> list[Detection]:
     return found
 
 
-def add_own_valkyries(detections: list[Detection], rgb, deck: Iterable[str]) -> list[Detection]:
+def with_own_valkyries(detections: list[Detection], found: list[Detection]) -> list[Detection]:
     """模型已經在同一處認出我方瓦基麗時不重複加。"""
-    if NAME not in deck or rgb is None or getattr(rgb, "ndim", 0) != 3:
-        return detections
-    height, width = rgb.shape[:2]
     seen = [d for d in detections if d.name == NAME and d.side == "ally"]
 
-    def new(found: Detection) -> bool:
-        return all(abs(d.foot_x_norm - found.foot_x_norm) * width > SAME_UNIT_PX
-                   or abs(d.foot_y_norm - found.foot_y_norm) * height > SAME_UNIT_PX for d in seen)
+    def new(one: Detection) -> bool:
+        return all(abs(d.foot_x_norm - one.foot_x_norm) * 720 > SAME_UNIT_PX
+                   or abs(d.foot_y_norm - one.foot_y_norm) * 1280 > SAME_UNIT_PX for d in seen)
 
-    return detections + [d for d in find_own_valkyries(rgb) if new(d)]
+    return detections + [d for d in found if new(d)]

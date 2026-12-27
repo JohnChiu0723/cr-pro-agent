@@ -13,7 +13,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 import auto_battle  # noqa: E402
 from cr_agent.loop.game_recovery import PACKAGE, GameControl, RecoveryError  # noqa: E402
 from cr_agent.loop.match_nav import (  # noqa: E402
-    ACCOUNT_PATCH, ASSETS, CHEST_FLOOR, PAGE_PATCHES, TAPS, Navigator, PageReader,
+    ACCOUNT_PATCH, ASSETS, CHEST_FLOOR, LIKE_CHEST, PAGE_PATCHES, TAPS, Navigator, PageReader,
 )
 
 
@@ -28,7 +28,7 @@ def _screen(reader, page):
 def test_reads_each_page_but_not_when_dimmed(page):
     reader = PageReader()
     image = _screen(reader, page)
-    assert reader.page(image) == page
+    assert reader.page(image) == ("chest" if page in LIKE_CHEST else page)
     assert reader.page((image * 0.3).astype(np.uint8)) == "unknown"
 
 
@@ -94,6 +94,14 @@ def test_trophy_road_needs_the_whole_page_not_just_the_ok_button():
     nav = Navigator("battle")
     nav.step("trophy_road", 0, ready=False)
     assert nav.step("trophy_road", 1, ready=False) == "trophy_road_ok"
+
+
+def test_event_news_is_closed_with_its_cross():
+    nav = Navigator("battle")
+    assert nav.step("news", 0, ready=False) is None
+    assert nav.step("news", 1, ready=False) == "news_close"
+    (x0, y0, x1, y1), (x, y) = PAGE_PATCHES["news"][0], TAPS["news_close"]
+    assert x0 < x < x1 and y0 < y < y1
 
 
 def test_gives_up_when_taps_do_nothing():
@@ -200,6 +208,15 @@ def test_plays_matches_back_to_back(tmp_path):
     assert world.taps == ["battle_button", "result_ok"] * 3
     assert world.page_name == "lobby"
     assert len((tmp_path / "matches.jsonl").read_text(encoding="utf-8").splitlines()) == 3
+
+
+def test_a_match_that_was_read_badly_is_the_last_one(tmp_path):
+    world = _World(["victory", "defeat", None])
+    runner = _runner(world, tmp_path, 3)
+    runner.check = lambda run_dir: "手牌讀不到：zap 40%" if run_dir.name == "match002" else None
+    assert runner.run() == "停打，手牌讀不到：zap 40%"
+    assert runner.outcomes == ["victory", "defeat"]
+    assert world.page_name == "lobby"
 
 
 def test_wrong_account_stops_before_any_tap(tmp_path):
@@ -323,6 +340,15 @@ def test_child_follows_the_given_training_folder(tmp_path, extra):
     assert command[command.index("--deck") + 1] == "a,b"
 
 
+@pytest.mark.parametrize("full", [False, True])
+def test_child_gets_the_full_view_only_when_asked(tmp_path, full):
+    from scripts.run_live import build_parser
+
+    base = ["py", "scripts/run_live.py", "--metrics-log", "old.jsonl"]
+    command = auto_battle.child_command(base, tmp_path, full_view=full)
+    assert build_parser().parse_args(command[command.index("scripts/run_live.py") + 1:]).full_view is full
+
+
 def test_summary_counts_draws_separately():
     assert auto_battle.summarize(["victory", "defeat", None]) == "3 場：1 勝 1 敗 1 場平手或未讀到，勝率 50%"
 
@@ -338,3 +364,62 @@ def test_dense_frames_are_saved_during_the_match_only_when_asked(tmp_path):
 
     assert max(gaps(0.25)) <= 0.25 + 1e-6
     assert min(gaps(1.0)) >= 0.5 - 1e-6
+
+
+def test_friendly_match_never_taps_outside_the_battle():
+    nav = Navigator("friend")
+    for now in range(0, 2000, 10):
+        for page in ("lobby", "unknown", "news", "battle", "battle_result", "chest"):
+            assert nav.step(page, float(now), ready=True) is None
+    for now in range(2000, 4000):
+        assert nav.step("unknown", float(now), ready=True) is None
+    assert nav.stop_reason is None
+
+
+def test_waits_until_nobody_uses_the_game(tmp_path):
+    """有人在翻頁時不點；大廳連續安靜夠久才開打。"""
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    read, tap, tapped_at = world.page, world.tap, []
+    world.page = lambda image: "chest" if world.now < 100 and int(world.now) % 30 < 5 else read(image)
+    runner.tap = lambda name: (tapped_at.append(world.now), tap(name))
+    assert runner.run() == "已打完指定場數"
+    assert tapped_at[0] >= 95 + 60
+
+
+def test_cancelled_search_means_somebody_is_there(tmp_path):
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    read, tap, tapped_at = world.page, world.tap, []
+
+    def tap_or_cancel(name):
+        tapped_at.append(world.now)
+        if len(tapped_at) > 1:
+            tap(name)
+
+    runner.tap = tap_or_cancel
+    world.page = lambda image: "unknown" if len(tapped_at) == 1 and world.now < tapped_at[0] + 3 else read(image)
+    assert runner.run() == "已打完指定場數"
+    assert tapped_at[1] - tapped_at[0] >= 60
+
+
+def test_account_name_moving_for_a_moment_is_not_a_new_account(tmp_path):
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    reads = iter([False, False])
+    world.is_expected_account = lambda image: next(reads, True)
+    assert runner.run() == "已打完指定場數"
+
+
+def test_a_fixed_model_and_deck_replace_the_followed_training():
+    play = ["py", "scripts/run_live.py", "--firstlight-weights", "a.pt", "--follow-training", "x",
+            "--deck-training", "y", "--deck", "old", "--metrics-log", "m"]
+    from scripts.auto_battle import child_command
+
+    command = child_command(play, Path("out"), weights=Path("hog.pt"), deck="b,c", evolutions="b")
+    assert "--follow-training" not in command and "--deck-training" not in command
+    assert command[command.index("--firstlight-weights") + 1] == "hog.pt"
+    assert command.count("--deck") == 1 and command[command.index("--deck") + 1] == "b,c"
+    assert command[command.index("--evolutions") + 1] == "b"

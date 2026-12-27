@@ -15,11 +15,13 @@ _BARS = {
     "enemy_king": (322, 428, 46, 49),
 }
 _MAX_DY, _MAX_DX = 10, 6
-# Some enemy tower skins are tall and push the bar 20 to 36 rows up. Together
-# with the search above, these shifts reach 46 rows.
-_TALL_SHIFTS = (-20, -36)
+# Some enemy tower skins are tall and push the bar 20 to 58 rows up (the helmet
+# towers are the tallest seen). Together with the search above, these shifts
+# reach 66 rows.
+_TALL_SHIFTS = (-20, -36, -56)
 _TALL_FRAMES = 3
 _TALL_MIN_RATIO = 0.5
+_EMPTY = 0.02
 _OFFSETS = sorted(
     (
         (dy, dx)
@@ -33,8 +35,16 @@ _SHIFT_Y, _SHIFT_X = np.asarray(_OFFSETS, dtype=np.intp).T
 _SHIFT_Y += _MAX_DY
 _SHIFT_X += _MAX_DX
 
+# The look of a king's tower moves his bar: 29 to 56 rows down in 30 matches. Its
+# gold frame is always the same, so find that first.
+_KING_AREA = {"ally_king": (945, 1000), "enemy_king": (8, 90)}
+# From one gold line to the other, and from a line to the half of the bar next to it.
+_KING_FRAME = slice(18, 22)
+_KING_HALF = slice(5, 10)
+_KING_FREE_END = slice(78, 103)  # The health number never reaches this part.
 
-def _classify(band: np.ndarray, ally: bool, king: bool) -> tuple[np.ndarray, np.ndarray]:
+
+def _classify(band: np.ndarray, ally: bool) -> tuple[np.ndarray, np.ndarray]:
     # Signed channels preserve negative differences in the prototype's tests.
     r, g, b = band.transpose(2, 0, 1).astype(np.int16, order="C")
     flash = (r > 180) & (g > 180) & (b > 180)
@@ -48,9 +58,7 @@ def _classify(band: np.ndarray, ally: bool, king: bool) -> tuple[np.ndarray, np.
         # full bar, but there blue stays below green.
         fill = (r > 190) & (b > 60) & (((diff > 90) & (b > g)) | ((g > 100) & (b > 140)))
 
-    if king:
-        slot = (70 <= r) & (r <= 115) & (50 <= g) & (g <= 100) & (40 <= b) & (b <= 90)
-    elif ally:
+    if ally:
         slot = (90 < b) & (b < 150) & (r < 95) & (diff > 25)
     else:
         slot = (70 < r) & (r < 130) & (g < 75) & (b < 100) & (diff > 25)
@@ -82,12 +90,12 @@ def _consistent(rows: np.ndarray, k: np.ndarray) -> np.ndarray:
 
 
 def _shifted_boundary(
-    image_rgb: np.ndarray, x0: int, x1: int, y0: int, y1: int, ally: bool, king: bool
+    image_rgb: np.ndarray, x0: int, x1: int, y0: int, y1: int, ally: bool
 ) -> int | None:
     # Classify the search area once. Prefix sums on the voted masks let us
     # reject low-coverage offsets before materializing their three-row bands.
     fill, slot = _classify(
-        image_rgb[y0 - _MAX_DY:y1 + _MAX_DY, x0 - _MAX_DX:x1 + _MAX_DX], ally, king
+        image_rgb[y0 - _MAX_DY:y1 + _MAX_DY, x0 - _MAX_DX:x1 + _MAX_DX], ally
     )
     voted = _majority(fill[:-2], fill[1:-1], fill[2:])
     voted_slot = _majority(slot[:-2], slot[1:-1], slot[2:])
@@ -121,6 +129,36 @@ def _shifted_boundary(
     return int(found[filled[0]]) if filled.size else 0
 
 
+def _king_boundary(area: np.ndarray, ally: bool) -> int | None:
+    """Filled columns of a king's bar, or None when its whole gold frame is not in sight."""
+    # The health number covers the upper gold line of the opponent's bar and the
+    # lower one of ours. Read from the other line, and turn the opponent's bar over.
+    if not ally:
+        area = area[::-1]
+    r, g, b = area.transpose(2, 0, 1).astype(np.int16, order="C")
+    gold = (r > 205) & (g > 160) & (b < 135) & (r - b > 110)
+    n = area.shape[1]
+    for y in np.flatnonzero(10 * np.count_nonzero(gold, axis=1) >= 9 * n):
+        other = gold[y:][_KING_FRAME, _KING_FREE_END]
+        if not other.size or 10 * np.count_nonzero(other, axis=1).max() < 8 * other.shape[1]:
+            continue
+        red, green, blue = r[y:][_KING_HALF], g[y:][_KING_HALF], b[y:][_KING_HALF]
+        flash = (red > 180) & (green > 180) & (blue > 180)
+        if ally:
+            fill = (blue > 180) & (blue - red > 80)
+        else:
+            fill = (red > 185) & (red - green > 90) & (blue > 50)
+        # Holding a card tints the opponent's half, so the empty brown part turns red.
+        slot = (55 <= red) & (red <= 185) & (30 <= green) & (green <= 110) & (blue <= 105) & (red - blue >= 15)
+        voted = np.median(fill | flash, axis=0) > 0
+        if 10 * np.count_nonzero(voted | (np.median(slot, axis=0) > 0)) < 9 * n:
+            continue
+        costs = _boundary_costs(voted)
+        if 10 * costs.min() <= n:
+            return int(costs.argmin())
+    return None
+
+
 def tower_bar_ratio(image_rgb: np.ndarray, name: str, shift: int = 0) -> float | None:
     """Return one visible tower's health ratio, or None for no reliable bar."""
     x0, x1, y0, y1 = _BARS[name]
@@ -128,8 +166,11 @@ def tower_bar_ratio(image_rgb: np.ndarray, name: str, shift: int = 0) -> float |
     if image_rgb.shape != (1280, 720, 3) or image_rgb.dtype != np.uint8:
         return None
 
-    ally, king = name.startswith("ally"), name.endswith("king")
-    fill, slot = _classify(image_rgb[y0:y1, x0:x1], ally, king)
+    ally = name.startswith("ally")
+    if name in _KING_AREA:
+        k = _king_boundary(image_rgb[slice(*_KING_AREA[name]), x0:x1], ally)
+        return None if k is None else _EMPTY if k == 0 else (k + 3) / (x1 - x0 + 3)
+    fill, slot = _classify(image_rgb[y0:y1, x0:x1], ally)
     voted = _majority(*fill)
     voted_slot = _majority(*slot)
     n = x1 - x0
@@ -139,12 +180,20 @@ def tower_bar_ratio(image_rgb: np.ndarray, name: str, shift: int = 0) -> float |
         if 10 * costs.min() <= n and (fill | slot).any(axis=-1).all() and _consistent(fill, costs.argmin()):
             k = int(costs.argmin())
     if not k:
-        shifted = _shifted_boundary(image_rgb, x0, x1, y0, y1, ally, king)
+        shifted = _shifted_boundary(image_rgb, x0, x1, y0, y1, ally)
         k = k if shifted is None else shifted
     if k is None:
         return None
     # The crown covers up to three columns of possible fill.
-    return 0.02 if k == 0 else (k + 3) / (n + 3)
+    return _EMPTY if k == 0 else (k + 3) / (n + 3)
+
+
+def _has_red(image_rgb: np.ndarray, name: str, shift: int) -> bool:
+    """White counts as a bar being hit, so an emote's speech bubble reads as a full bar."""
+    x0, x1, y0, y1 = _BARS[name]
+    band = image_rgb[y0 + shift - _MAX_DY:y1 + shift + _MAX_DY, x0:x1].astype(np.int16)
+    red = (band[..., 0] > 190) & (band[..., 0] - band[..., 1] > 90)
+    return 2 * np.count_nonzero(red) >= 3 * (x1 - x0)
 
 
 _FALL_S, _FALL_HEALTHY_S = 1.5, 3.0
@@ -219,14 +268,18 @@ class TowerBarTracker:
 
     def _read(self, image_rgb: np.ndarray, name: str, state: _TowerState) -> float | None:
         ratio = tower_bar_ratio(image_rgb, name, self._shift[name])
-        if ratio is not None or state.value is not None or not name.startswith("enemy"):
+        if state.value is None and ratio == _EMPTY and not name.endswith("king"):
+            # Every bar starts full. An empty one that was never seen with health is
+            # the shadow under a taller skin's bar, and believing it hides that skin.
+            ratio = None
+        if ratio is not None or state.value is not None or name not in ("enemy_left", "enemy_right"):
             self._candidate.pop(name, None)
             return ratio
         # Never read in this battle: the skin may be a tall one. Bars start full,
         # so a short one up there is something else.
         for shift in _TALL_SHIFTS:
             ratio = tower_bar_ratio(image_rgb, name, shift)
-            if ratio is not None and ratio >= _TALL_MIN_RATIO:
+            if ratio is not None and ratio >= _TALL_MIN_RATIO and _has_red(image_rgb, name, shift):
                 last, count = self._candidate.get(name, (shift, 0))
                 count = count + 1 if last == shift else 1
                 self._candidate[name] = (shift, count)
