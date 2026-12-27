@@ -54,3 +54,18 @@ def test_new_card_levels_in_the_account_are_noticed(tmp_path, monkeypatch):
 def test_other_decks_have_no_measurements_yet(tmp_path, capsys):
     live_check.require("training", "account", {}, (), tmp_path / "x.json")
     assert "nothing compared" in capsys.readouterr().out and not (tmp_path / "x.json").exists()
+
+
+def test_the_fixed_paper_needs_reasons_only_for_the_version(tmp_path, monkeypatch):
+    from training.crforge_rl import duel, exam
+
+    weights = tmp_path / "policy.pt"
+    weights.write_bytes(b"x")
+    monkeypatch.setattr(duel, "engine_unavailable_reason", lambda: None)
+    monkeypatch.setattr(exam, "sit", lambda *_: (_ for _ in ()).throw(RuntimeError("started")))
+    command = [str(weights), "--paper", "hog", "--out-dir", str(tmp_path / "out")]
+    with pytest.raises(SystemExit, match="1 item"):  # the version is not said to know the full view
+        exam.main(command)
+    with pytest.raises(RuntimeError, match="started"):
+        exam.main([*command, "--full-view", str(weights)])
+    assert list((tmp_path / "out").glob("*-measured-live-check.json"))

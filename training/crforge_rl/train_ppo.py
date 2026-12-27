@@ -793,6 +793,8 @@ def _aggregate_payloads(payloads: list[dict]) -> dict:
     for name, rows in (("late_lead", [g for g in games if g[0] == "late_lead"]), ("whole", [g for g in games if g[0] != "late_lead"])):
         held = sum(g[3] for g in rows)
         waits[name] = sum(g[4] for g in rows) / held if held else None
+    late = [g for g in games if g[0] == "late_lead"]
+    late_steps = sum(g[6] for g in late)
     answers = sorted(g[5] for g in games if g[0] != "late_lead")
     for kind, result, plays, *_ in games:
         opponent[kind][result] += 1
@@ -812,6 +814,10 @@ def _aggregate_payloads(payloads: list[dict]) -> dict:
         "opponent_plays_per_game": sum(answers) / len(answers) if answers else None,
         "opponent_fewest_plays": answers[0] if answers else None,
         "full_elixir_wait_by_start": waits,
+        # Battles taken up at a late lead: does the learner still try cards, and does it stop holding a full bar?
+        "late_lead_play": {"battles": len(late), "decisions": late_steps, "plays_per_battle": sum(g[7] for g in late) / len(late),
+                           "play_share": sum(g[7] for g in late) / late_steps, "full_wait_share": sum(g[4] for g in late) / late_steps,
+                           "without_a_play": sum(g[7] == 0 for g in late) / len(late)} if late_steps else None,
         "late_leads_kept": int(sum(p["full_counts"].get("kept", 0) for p in payloads)),
         "late_leads_refused": int(sum(p["full_counts"].get("kept_refused", 0) for p in payloads)),
         "full_elixir_wait_ratio": full_wait / full if full else None,
@@ -1054,6 +1060,7 @@ def run(settings: dict) -> int:
                 "opponent_plays_per_game": agg["opponent_plays_per_game"],
                 "opponent_fewest_plays": agg["opponent_fewest_plays"],
                 "full_elixir_wait_by_start": agg["full_elixir_wait_by_start"],
+                "late_lead_play": agg["late_lead_play"],
                 "late_leads_kept": agg["late_leads_kept"],
                 "late_leads_refused": agg["late_leads_refused"],
                 "full_elixir_wait_ratio": agg["full_elixir_wait_ratio"],

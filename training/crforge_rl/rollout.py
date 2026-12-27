@@ -318,7 +318,7 @@ class Match:
         self.start, self.done = True, False
         self.pending = None
         self.late = self.was_kept = self.taken_up = False
-        self.full = self.full_wait = 0
+        self.full = self.full_wait = self.steps = self.chosen = 0
         self.game_index += 1
 
     KEPT = ("kind", "snapshot", "seat", "levels", "tower_scales", "full_view", "own_deck", "other_deck", "buttons", "style")
@@ -350,7 +350,7 @@ class Match:
         self.start = self.done = False
         self.pending = None
         self.late = self.was_kept = self.taken_up = True
-        self.full = self.full_wait = 0
+        self.full = self.full_wait = self.steps = self.chosen = 0
         self.game_index += 1
 
     def _minds(self, seed) -> dict:
@@ -704,6 +704,8 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                 wait = vector.actions[0, side] == WAIT
                 m.full += int(full)
                 m.full_wait += int(full and wait)
+                m.steps += 1
+                m.chosen += int(not wait)
                 counts["full"] += int(full)
                 counts["full_wait"] += int(full and wait)
                 if full and learner_legal[j]:
@@ -753,7 +755,8 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                 terminal = 1. if won else settings["draw_reward"] if draw else -1.
                 answers = vector.schema.field(vector.observations[0, side], "enemy_play_count")
                 games.append(("late_lead" if m.late else m.kind if m.style == SELF else m.style,
-                              "win" if won else "draw" if draw else "loss", plays, m.full, m.full_wait, answers))
+                              "win" if won else "draw" if draw else "loss", plays, m.full, m.full_wait, answers,
+                              m.steps, m.chosen))
                 after = 0.
             else:
                 _, after = resolver(vector, side, info, settings)
