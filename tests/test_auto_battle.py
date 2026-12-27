@@ -40,6 +40,8 @@ def test_account_name_must_match():
     assert not reader.is_expected_account(image)
     image[y0:y1, x0:x1] = reader.account
     assert reader.is_expected_account(image)
+    image[y0:y1, x0:x1, 1:] = 90  # 金色的名字也算
+    assert reader.is_expected_account(image)
     # 本機沒有帳號圖時不能放行。
     reader.account = None
     assert not reader.is_expected_account(image)

@@ -37,6 +37,7 @@ MIN_FLOOR = 0.45
 ACCOUNT_PATCH = (20, 255, 130, 288)
 # 平均絕對差（0-255）。用絕對差而不是正規化相關，變暗的背景頁才不會被當成大廳。
 MAX_DIFF = 18.0
+MIN_NAME_MATCH = 0.9  # 同帳號 141 張最低 0.98，差一個字的名字約 0.7。
 SEARCH = 4
 
 TAPS = {
@@ -87,9 +88,6 @@ class PageReader:
         # 只留在本機的圖；沒有就無法確認帳號，一律當成不是。
         account = folder / "account.png"
         self.account = _load(account) if account.is_file() else None
-        # 買了皇室通行券，同一個名字會變成金色。
-        gold = folder / "account_gold.png"
-        self.account_gold = _load(gold) if self.account is not None and gold.is_file() else None
         self.floor = [floor_pattern(_load(folder / f"chest_floor_{i}.png")[..., 0]) for i in range(len(CHEST_FLOOR))]
 
     def scores(self, image_rgb) -> dict[str, float]:
@@ -114,10 +112,16 @@ class PageReader:
         return min(scores)
 
     def is_expected_account(self, image_rgb) -> bool:
-        return self.account is not None and any(
-            known is not None and patch_diff(image_rgb, known, ACCOUNT_PATCH) <= MAX_DIFF
-            for known in (self.account, self.account_gold)
-        )
+        if self.account is None:
+            return False
+        import cv2
+
+        # 買了皇室通行券，名字會在白、金、橘之間變色。這三種顏色的紅色幾乎一樣，所以只比紅色的筆畫。
+        x0, y0, x1, y1 = ACCOUNT_PATCH
+        seen = np.ascontiguousarray(image_rgb[y0 - SEARCH:y1 + SEARCH, x0 - SEARCH:x1 + SEARCH, 0])
+        if seen.std() < 1:
+            return False
+        return float(cv2.matchTemplate(seen, self.account[..., 0].copy(), cv2.TM_CCOEFF_NORMED).max()) >= MIN_NAME_MATCH
 
 
 def _load(path: Path):
