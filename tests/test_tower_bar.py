@@ -350,3 +350,22 @@ def test_helmet_tower_bar_is_found_and_a_speech_bubble_is_not_a_bar():
     assert seen[-1]["enemy_left"] is None and seen[-1]["enemy_right"] == 1.0
     seen = [tracker.update(1.8 + i * 0.3, plain) for i in range(6)]
     assert 0.8 < seen[-1]["enemy_left"] < 0.95 and 0.75 < seen[-1]["enemy_right"] < 0.85
+
+
+def test_health_number_of_a_nearly_dead_tower_is_not_a_short_bar():
+    from pathlib import Path
+
+    import cv2
+
+    from cr_agent.perception.tower_bar import _BARS, tower_bar_ratio
+
+    # Two towers with about 30 health left, then two short bars that are white from a hit.
+    crops = cv2.imread(str(Path(__file__).parent / "fixtures" / "nearly_dead_tower_bars.png"))[..., ::-1]
+    seen = []
+    for name, crop in zip(("ally_left", "enemy_left", "enemy_left", "enemy_left"), np.split(crops, 4)):
+        x0, x1, y0, y1 = _BARS[name]
+        image = np.zeros((1280, 720, 3), dtype=np.uint8)
+        image[y0 - 15:y1 + 15, x0 - 15:x1 + 15] = crop
+        seen.append(tower_bar_ratio(image, name))
+    assert seen[:2] == [0.02, 0.02]
+    assert all(0.15 < ratio < 0.5 for ratio in seen[2:])
