@@ -479,12 +479,13 @@ class LiveCardClassifier(CardClassifier):
 
         root = Path(folder) if folder is not None else Path(__file__).resolve().parents[3] / "assets" / "live_cards"
         self.fallback = fallback
-        self.templates: dict[str, object] = {}
+        # 一張牌可以有好幾種卡面：<卡名>__evo.png 是進化版，<卡名>__hero.png 是英雄版。
+        self.templates: dict[str, list] = {}
         for name in deck:
-            path = root / f"{name}.png"
-            bgr = cv2.imread(str(path)) if path.is_file() else None
-            if bgr is not None:
-                self.templates[name] = self.template(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
+            for path in (root / f"{name}.png", *sorted(root.glob(f"{name}__*.png"))):
+                bgr = cv2.imread(str(path)) if path.is_file() else None
+                if bgr is not None:
+                    self.templates.setdefault(name, []).append(self.template(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)))
 
     @classmethod
     def template(cls, rgb):
@@ -501,8 +502,8 @@ class LiveCardClassifier(CardClassifier):
             return {}
         gray = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), self.SIZE, interpolation=cv2.INTER_AREA)
         return {
-            name: float(cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED).max())
-            for name, tmpl in self.templates.items()
+            name: max(float(cv2.matchTemplate(gray, tmpl, cv2.TM_CCOEFF_NORMED).max()) for tmpl in looks)
+            for name, looks in self.templates.items()
         }
 
     def identify(self, image) -> str | None:
@@ -523,8 +524,8 @@ class LiveCardClassifier(CardClassifier):
             return None
         view = _relief(cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), self.SIZE, interpolation=cv2.INTER_AREA))
         ranked = sorted(
-            ((float(cv2.matchTemplate(view, _relief(tmpl), cv2.TM_CCOEFF_NORMED).max()), name)
-             for name, tmpl in self.templates.items()), reverse=True,
+            ((max(float(cv2.matchTemplate(view, _relief(tmpl), cv2.TM_CCOEFF_NORMED).max()) for tmpl in looks), name)
+             for name, looks in self.templates.items()), reverse=True,
         )
         if ranked[0][0] >= RELIEF_SCORE_MIN and ranked[0][0] - ranked[1][0] >= RELIEF_LEAD_MIN:
             return ranked[0][1]

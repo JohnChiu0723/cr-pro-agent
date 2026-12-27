@@ -393,3 +393,15 @@ def test_account_name_moving_for_a_moment_is_not_a_new_account(tmp_path):
     reads = iter([False, False])
     world.is_expected_account = lambda image: next(reads, True)
     assert runner.run() == "已打完指定場數"
+
+
+def test_a_fixed_model_and_deck_replace_the_followed_training():
+    play = ["py", "scripts/run_live.py", "--firstlight-weights", "a.pt", "--follow-training", "x",
+            "--deck-training", "y", "--deck", "old", "--metrics-log", "m"]
+    from scripts.auto_battle import child_command
+
+    command = child_command(play, Path("out"), weights=Path("hog.pt"), deck="b,c", evolutions="b")
+    assert "--follow-training" not in command and "--deck-training" not in command
+    assert command[command.index("--firstlight-weights") + 1] == "hog.pt"
+    assert command.count("--deck") == 1 and command[command.index("--deck") + 1] == "b,c"
+    assert command[command.index("--evolutions") + 1] == "b"

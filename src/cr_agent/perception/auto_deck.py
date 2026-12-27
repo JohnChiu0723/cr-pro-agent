@@ -90,7 +90,7 @@ class AutoDeckClassifier(CardClassifier):
         for card, crop in self._crops.items():
             # 有手工確認過的實機模板就優先用它。
             template = self.known.templates.get(card)
-            self._locked.templates[card] = LiveCardClassifier.template(crop) if template is None else template
+            self._locked.templates[card] = [LiveCardClassifier.template(crop)] if template is None else template
 
     def _forget(self) -> None:
         self.deck = ()

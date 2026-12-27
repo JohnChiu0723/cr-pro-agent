@@ -71,3 +71,30 @@ class LiveCardTests(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_the_hog_deck_is_read_in_every_look_it_can_have():
+    """進化版和英雄版的卡面也要讀成同一張牌。"""
+    from pathlib import Path
+
+    import cv2
+    from cr_agent.perception.hud_reader import CardClassifier, LiveCardClassifier
+
+    folder = Path(__file__).resolve().parents[1] / "assets" / "live_cards"
+    deck = ("hog_rider", "musketeer", "cannon", "fireball", "the_log", "skeletons", "ice_golem", "ice_spirit")
+    reader = LiveCardClassifier(deck, CardClassifier())
+    assert len(reader.templates) == 8
+    paths = [path for path in folder.glob("*.png") if path.stem.split("__")[0] in deck]
+    assert len(paths) == 11
+    for path in paths:
+        image = cv2.cvtColor(cv2.imread(str(path)), cv2.COLOR_BGR2RGB)
+        assert reader.identify(image) == path.stem.split("__")[0]
+
+
+def test_only_the_named_cards_charge_an_evolution():
+    from run_live import evolution_slots
+    from cr_agent.state.tables import load_catalog
+
+    catalog = load_catalog("configs/cards.yaml")
+    assert evolution_slots("cannon,skeletons", catalog) == {"cannon": 2, "skeletons": 2}
+    assert evolution_slots(None, catalog) == {}

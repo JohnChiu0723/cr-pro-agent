@@ -38,16 +38,27 @@ CHILD_BOOT = (
 
 
 def child_command(play_command: list[str], run_dir: Path, training: Path | None = None,
-                  policy_device: str | None = None) -> list[str]:
+                  policy_device: str | None = None, weights: Path | None = None,
+                  deck: str | None = None, evolutions: str | None = None) -> list[str]:
     """把 start.py 組好的實戰命令改成只打一場，紀錄寫進 run_dir。training 換掉跟隨的訓練目錄。"""
     args = list(play_command[play_command.index("scripts/run_live.py"):])
     args[args.index("--metrics-log") + 1] = str(run_dir / "metrics.jsonl")
-    if training is not None:
+    if training is not None or weights is not None:
         for name in ("--follow-training", "--deck-training"):
             if name in args:
                 at = args.index(name)
                 del args[at:at + 2]
-        args += ["--follow-training", str(training)]
+        if training is not None:
+            args += ["--follow-training", str(training)]
+        else:
+            args[args.index("--firstlight-weights") + 1] = str(weights)
+    if deck is not None:
+        if "--deck" in args:
+            at = args.index("--deck")
+            del args[at:at + 2]
+        args += ["--deck", deck]
+    if evolutions is not None:
+        args += ["--evolutions", evolutions]
     if policy_device is not None:
         args += ["--policy-device", policy_device]
     args += ["--max-matches", "1", "--decision-trace", str(run_dir / "decision.jsonl")]
@@ -363,6 +374,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--hours", type=float, default=2.0, help="最多跑幾小時，時間到就不再開新局。")
     parser.add_argument("--training", type=Path, default=None, metavar="DIR",
                         help="訓練輸出目錄，每場用它目前採用的模型；預設同 start.py。")
+    parser.add_argument("--weights", type=Path, default=None, help="固定用這個決策權重檔，不跟訓練版。")
+    parser.add_argument("--deck", default=None, help="自己的 8 張牌，逗號分隔。")
+    parser.add_argument("--evolutions", default=None, help="放在進化格的牌，逗號分隔。")
     parser.add_argument("--policy-device", choices=("cpu", "cuda"), default=None,
                         help="訓練同時在跑時用 cpu，免得搶顯示卡而變慢。")
     parser.add_argument("--cpu", action="store_true",
@@ -386,6 +400,8 @@ def main(argv=None) -> int:
     if PageReader().account is None:
         print("找不到 assets/nav/account.png，無法確認帳號，不開打。", file=sys.stderr, flush=True)
         return 1
+    if args.training is not None and args.weights is not None:
+        build_parser().error("--training 和 --weights 只能選一個")
     if args.training is not None:
         from cr_agent.policy.trained_model import read_adopted
 
@@ -449,7 +465,8 @@ def main(argv=None) -> int:
             mumu.touch_up()
 
         def start_child(run_dir):
-            command = child_command(start.play_command("live"), run_dir, args.training, args.policy_device)
+            command = child_command(start.play_command("live"), run_dir, args.training, args.policy_device,
+                                    args.weights, args.deck, args.evolutions)
             return LiveChild(command, run_dir / "console.log", CPU_ENV if args.cpu else None)
 
         runner = AutoBattle(

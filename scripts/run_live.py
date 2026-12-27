@@ -256,6 +256,16 @@ def load_detector(weights: str | None, confidence: float, extra: str | None = No
     return detector
 
 
+def evolution_slots(text: str | None, catalog) -> dict[str, int]:
+    """真的放在進化格的牌，和各要先出幾次普通版。"""
+    names = [name.strip() for name in (text or "").split(",") if name.strip()]
+    cycles = catalog.evo_map()
+    unknown = [name for name in names if name not in cycles]
+    if unknown:
+        raise SystemExit(f"--evolutions 有沒有進化版的牌：{unknown}")
+    return {name: cycles[name] for name in names}
+
+
 def parse_deck(text: str | None, catalog) -> tuple[str, ...]:
     """逗號分隔的 8 張牌。給了就必須完整且都在卡表內。"""
     if not text:
@@ -957,7 +967,7 @@ def _run(args, mumu) -> int:
         LiveCardClassifier(deck, classifier) if deck
         else AutoDeckClassifier(classifier, last_deck=read_last_deck(last_deck))
     )
-    hud = HudReader(catalog, hand_reader)
+    hud = HudReader(catalog, hand_reader, evolution_slots(args.evolutions, catalog))
     pure = resolve_pure_model(
         "firstlight" if type(policy).__name__ == "FirstLightPolicy" else args.policy,
         pure_model=bool(args.pure_model),
@@ -1273,6 +1283,7 @@ def build_parser() -> argparse.ArgumentParser:
         help="即使是 FirstLight 也套用斬殺接管與幾何吸點。",
     )
     parser.add_argument("--deck", default=None, help="自己的 8 張牌，逗號分隔。給了就用實機卡面比對，並把完整牌組交給模型。")
+    parser.add_argument("--evolutions", default=None, help="放在進化格的牌，逗號分隔。")
     parser.add_argument("--detector", default=None, help="指定單位偵測權重。不給就照 models/ 的預設順序。")
     parser.add_argument("--extra-detector", default=None, help="補充權重：只用來認 --detector 沒學過的卡。")
     parser.add_argument("--detector-conf", type=float, default=0.35, help="配合 --detector 使用的信心門檻。")
