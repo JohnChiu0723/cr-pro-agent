@@ -317,6 +317,24 @@ def test_tall_enemy_tower_skin_is_read_once_three_frames_agree():
     assert gone[-1]["enemy_left"] == 0.0
 
 
+def test_shadow_under_a_taller_bar_is_not_an_empty_tower():
+    # 實機裁片：血條高約 14 像素，原本的位置只剩陰影。以前整場停在 2%。
+    from pathlib import Path
+
+    import cv2
+
+    from cr_agent.perception.tower_bar import TowerBarTracker, tower_bar_ratio
+
+    crop = cv2.imread(str(Path(__file__).parent / "fixtures" / "enemy_mid_tower_bars.png"))[..., ::-1]
+    image = np.zeros((1280, 720, 3), dtype=np.uint8)
+    image[140:215, 120:620] = crop
+    assert tower_bar_ratio(image, "enemy_left") == tower_bar_ratio(image, "enemy_right") == 0.02
+    tracker = TowerBarTracker()
+    seen = [tracker.update(i * 0.25, image) for i in range(4)]
+    assert seen[0]["enemy_left"] is None
+    assert seen[-1]["enemy_left"] > 0.95 and seen[-1]["enemy_right"] > 0.95
+
+
 def test_helmet_tower_bar_is_found_and_a_speech_bubble_is_not_a_bar():
     from pathlib import Path
 

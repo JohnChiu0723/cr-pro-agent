@@ -79,6 +79,34 @@ def read_match(run_dir: Path, kind: str = "match") -> dict | None:
     return None
 
 
+# 正常每秒看 4 次；12/26 變慢那幾場只有 3.75 次，不能當模型強度。
+MIN_LOOKS_PER_S = 3.95
+
+
+def reading_problem(run_dir: Path) -> str | None:
+    """這一場有沒有手牌讀不到、或判斷變慢。有的話不該再打下去。"""
+    import check_hand_reading as hand
+
+    path = run_dir / "decision.jsonl"
+    if not path.is_file():
+        return None
+    if not hand.COST:
+        hand.COST.update(hand._costs())
+    looks, deck = hand.load(path)
+    seconds = looks[-1].t - looks[0].t if looks else 0.0
+    if seconds < hand.MIN_MATCH_S:
+        return None
+    speed = (len(looks) - 1) / seconds
+    if speed < MIN_LOOKS_PER_S:
+        return f"每秒只看 {speed:.2f} 次（要 {MIN_LOOKS_PER_S} 次以上）"
+    report = hand.analyse(looks, deck)
+    if report is None:
+        return "讀不到整副手牌"
+    if bad := hand.unread_cards(report):
+        return "手牌讀不到：" + "、".join(f"{name} {share:.0%}" for name, share in bad.items())
+    return None
+
+
 def summarize(outcomes: list[str | None]) -> str:
     wins, losses = outcomes.count("victory"), outcomes.count("defeat")
     known = wins + losses
@@ -174,7 +202,9 @@ class AutoBattle:
                  matches: int, deadline: float, match_timeout_s: float = 900.0,
                  clock=time.monotonic, sleep=time.sleep, emergency=lambda: False, save=None,
                  recover=None, record=None, frame_s=1.0, memory=lambda: (1e9, 1e9, 1e9),
-                 idle_s: float = 0.0, start_now: bool = False) -> None:
+                 idle_s: float = 0.0, start_now: bool = False,
+                 check=lambda run_dir: None) -> None:
+        self.check = check
         self.reader, self.navigator = reader, navigator
         self.grab, self.tap, self.screen_state = grab, tap, screen_state
         self.start_child, self.out = start_child, Path(out)
@@ -190,6 +220,7 @@ class AutoBattle:
         self.recoveries = 0
         self.outcomes: list[str | None] = []
         self._last_page = ""
+        self.problem: str | None = None
 
     def read_page(self, image) -> str:
         page = self.reader.page(image)
@@ -217,6 +248,9 @@ class AutoBattle:
             try:
                 self.play_one()
                 failures = 0
+                if self.problem:
+                    self.collect_result()
+                    return f"停打，{self.problem}"
             except StopRun as exc:
                 return str(exc)
             except (Stuck, MumuError) as exc:
@@ -346,6 +380,8 @@ class AutoBattle:
         with (self.out / "matches.jsonl").open("a", encoding="utf-8") as handle:
             handle.write(json.dumps(record, ensure_ascii=False) + "\n")
         print(summarize(self.outcomes), flush=True)
+        if problem := self.check(run_dir):
+            self.problem = problem
 
     def collect_result(self, timeout_s: float = 75.0) -> None:
         """最後一場打完，把結算頁收掉，停在大廳。"""
@@ -482,13 +518,13 @@ def main(argv=None) -> int:
             recover=None if args.no_recover or args.mode == "friend" else recover,
             record=None if args.no_frames else record, frame_s=args.frame_seconds,
             idle_s=0.0 if args.mode == "friend" else args.idle_minutes * 60,
-            start_now=args.start_now,
+            start_now=args.start_now, check=reading_problem,
             memory=(lambda: (*free_memory_gb()[:2], float("inf"))) if args.cpu else free_memory_gb,
         )
         reason = runner.run()
         print(f"停止：{reason}。{summarize(runner.outcomes)}，重開遊戲 {runner.recoveries} 次"
               f"\n紀錄：{out}", flush=True)
-        return 0 if len(runner.outcomes) >= args.matches else 1
+        return 2 if runner.problem else 0 if len(runner.outcomes) >= args.matches else 1
     except MumuError as exc:
         print(f"MuMu 無法使用：{exc}", file=sys.stderr, flush=True)
         return 1

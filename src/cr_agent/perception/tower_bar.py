@@ -21,6 +21,7 @@ _MAX_DY, _MAX_DX = 10, 6
 _TALL_SHIFTS = (-20, -36, -56)
 _TALL_FRAMES = 3
 _TALL_MIN_RATIO = 0.5
+_EMPTY = 0.02
 _OFFSETS = sorted(
     (
         (dy, dx)
@@ -168,7 +169,7 @@ def tower_bar_ratio(image_rgb: np.ndarray, name: str, shift: int = 0) -> float |
     ally = name.startswith("ally")
     if name in _KING_AREA:
         k = _king_boundary(image_rgb[slice(*_KING_AREA[name]), x0:x1], ally)
-        return None if k is None else 0.02 if k == 0 else (k + 3) / (x1 - x0 + 3)
+        return None if k is None else _EMPTY if k == 0 else (k + 3) / (x1 - x0 + 3)
     fill, slot = _classify(image_rgb[y0:y1, x0:x1], ally)
     voted = _majority(*fill)
     voted_slot = _majority(*slot)
@@ -184,7 +185,7 @@ def tower_bar_ratio(image_rgb: np.ndarray, name: str, shift: int = 0) -> float |
     if k is None:
         return None
     # The crown covers up to three columns of possible fill.
-    return 0.02 if k == 0 else (k + 3) / (n + 3)
+    return _EMPTY if k == 0 else (k + 3) / (n + 3)
 
 
 def _has_red(image_rgb: np.ndarray, name: str, shift: int) -> bool:
@@ -267,6 +268,10 @@ class TowerBarTracker:
 
     def _read(self, image_rgb: np.ndarray, name: str, state: _TowerState) -> float | None:
         ratio = tower_bar_ratio(image_rgb, name, self._shift[name])
+        if state.value is None and ratio == _EMPTY and not name.endswith("king"):
+            # Every bar starts full. An empty one that was never seen with health is
+            # the shadow under a taller skin's bar, and believing it hides that skin.
+            ratio = None
         if ratio is not None or state.value is not None or name not in ("enemy_left", "enemy_right"):
             self._candidate.pop(name, None)
             return ratio

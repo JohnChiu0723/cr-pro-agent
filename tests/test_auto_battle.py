@@ -210,6 +210,15 @@ def test_plays_matches_back_to_back(tmp_path):
     assert len((tmp_path / "matches.jsonl").read_text(encoding="utf-8").splitlines()) == 3
 
 
+def test_a_match_that_was_read_badly_is_the_last_one(tmp_path):
+    world = _World(["victory", "defeat", None])
+    runner = _runner(world, tmp_path, 3)
+    runner.check = lambda run_dir: "手牌讀不到：zap 40%" if run_dir.name == "match002" else None
+    assert runner.run() == "停打，手牌讀不到：zap 40%"
+    assert runner.outcomes == ["victory", "defeat"]
+    assert world.page_name == "lobby"
+
+
 def test_wrong_account_stops_before_any_tap(tmp_path):
     world = _World(["victory"], account=False)
     runner = _runner(world, tmp_path, 1)
