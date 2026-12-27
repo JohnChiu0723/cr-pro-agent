@@ -11,6 +11,17 @@ LIVE = {"noise": "measured", "conditions": Conditions(True, 1., (.22, .77, .01),
         "focus": "hog", "at_our_levels": .75}
 
 
+@pytest.fixture(autouse=True)
+def account_as_trained(tmp_path_factory, monkeypatch):
+    """The account's levels move on; these tests are about everything else."""
+    measured = json.loads(live_check.MEASURED.read_text(encoding="utf-8"))
+    deck = live_check.FOCUS_DECKS["hog"]
+    measured["decks"]["hog"] |= {"levels": list(deck.levels), "tower": deck.tower, "king": deck.king}
+    copy = tmp_path_factory.mktemp("live") / "measured.json"
+    copy.write_text(json.dumps(measured), encoding="utf-8")
+    monkeypatch.setattr(live_check, "MEASURED", copy)
+
+
 def start(tmp_path, reasons=(), **changes):
     out = tmp_path / "run" / "live-check.json"
     live_check.require("training", "hog", live_check.settings_of(**LIVE | changes), reasons, out)

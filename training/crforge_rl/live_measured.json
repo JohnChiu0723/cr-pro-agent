@@ -1,6 +1,6 @@
 {
   "decks": {
-    "hog": {"levels": [7, 7, 8, 7, 6, 7, 6, 6], "tower": 6, "king": 7, "date": "2026-12-27", "source": "the account's cards, read before the 60 matches"}
+    "hog": {"levels": [7, 7, 8, 7, 6, 7, 6, 6], "tower": 8, "king": 8, "date": "2026-12-27", "source": "towers read from recordings after match 36 of hogclimb7; which card went up a level was not read"}
   },
   "items": {
     "recognition errors on": {"want": true, "live": "always", "date": "2026-12-26"},
