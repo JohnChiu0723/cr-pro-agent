@@ -21,6 +21,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import cv2
 import numpy as np
+import yaml
 
 import build_real_yolo as real
 import generate_synth_yolo as synth
@@ -77,7 +78,7 @@ class Labeller:
             else:
                 near = [(conf, i) for i, (name, conf, other) in enumerate(dets)
                         if name.startswith("enemy") and under(target["badge"], other)]
-                dx, dy, w, h = self.sizes[target["name"]]
+                dx, dy, w, h = self.sizes.get((target["name"], target.get("bar"))) or self.sizes[target["name"]]
                 guess = [target["badge"][0] + dx - w / 2, target["badge"][1] + dy, w, h]
                 fits = [(overlap(guess, dets[i][2]), conf, i) for conf, i in near]
                 best = max(fits, default=(0, 0, None))
@@ -118,8 +119,70 @@ def learn_sizes(targets, dets) -> dict:
                     and box[2] * box[3] > (500 if "skeletons" in target["name"] else 1600)]
             if near:
                 box = max(near)[1]
-                found[target["name"]].append((box[0] + box[2] / 2 - x, box[1] - y, box[2], box[3]))
-    return {name: tuple(float(v) for v in np.median(rows, axis=0)) for name, rows in found.items()}
+                row = (box[0] + box[2] / 2 - x, box[1] - y, box[2], box[3])
+                found[target["name"]].append(row)
+                if "bar" in target:  # 滿血沒有血條，牌子在正上方；受傷後牌子移到血條左端
+                    found[target["name"], target["bar"]].append(row)
+    return {name: tuple(float(v) for v in np.median(rows, axis=0)) for name, rows in found.items()
+            if isinstance(name, str) or len(rows) >= 5}
+
+
+def load_indexed_names(path: Path) -> list[str]:
+    names = yaml.safe_load(path.read_text(encoding="utf-8"))["names"]
+    if isinstance(names, dict):
+        if any(type(i) is not int for i in names) or names.keys() != set(range(len(names))):
+            raise ValueError(f"{path}: 類別編號必須從 0 開始連續排列")
+        names = [names[i] for i in range(len(names))]
+    if not isinstance(names, list) or any(not isinstance(name, str) or not name for name in names):
+        raise ValueError(f"{path}: names 必須是類別名稱的清單或編號表")
+    if len(set(names)) != len(names):
+        raise ValueError(f"{path}: 類別名稱重複")
+    return names
+
+
+def choose_extra(folder: Path, count: int, base_count: int, class_count: int, seed: int) -> list[tuple[Path, Path]]:
+    if not count:
+        return []
+    candidates = []
+    images, labels = folder / "images/train", folder / "labels/train"
+    if not images.is_dir():
+        raise FileNotFoundError(images)
+    for image in sorted(images.glob("synth*.jpg")):
+        label = labels / f"{image.stem}.txt"
+        if not image.is_file() or not label.is_file():
+            continue
+        classes = set()
+        for row in label.read_text(encoding="utf-8").splitlines():
+            if not row.strip():
+                continue
+            try:
+                class_id = int(row.split()[0])
+            except ValueError as exc:
+                raise ValueError(f"{label}: 無效的類別編號：{row}") from exc
+            if not 0 <= class_id < class_count:
+                raise ValueError(f"{label}: 類別編號 {class_id} 超出 --names 的範圍")
+            if class_id >= base_count:
+                classes.add(class_id)
+        if classes:
+            candidates.append((image, label, classes))
+    if len(candidates) < count:
+        raise ValueError(f"--extra-count 要求 {count} 張，但 --extra 中只有 {len(candidates)} 張含新類別")
+
+    random.Random(seed).shuffle(candidates)
+    seen = Counter()
+    selected = []
+
+    def priority(candidate):
+        # 每張圖對一個類別只算一次；先補最少出現的類別，平手保留隨機順序。
+        hits = [seen[i] for i in candidate[2]]
+        return min(hits), sum(hits) / len(hits), -len(hits)
+
+    for _ in range(count):
+        i = min(range(len(candidates)), key=lambda i: priority(candidates[i]))
+        image, label, classes = candidates.pop(i)
+        selected.append((image, label))
+        seen.update(classes)
+    return selected
 
 
 def cut_flame(image, box):
@@ -153,6 +216,9 @@ def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", type=Path, required=True, help="放 select.json、dets.jsonl 的資料夾。")
     parser.add_argument("--base", type=Path, required=True, help="上一版資料夾，訓練圖和考題用硬連結沿用。")
+    parser.add_argument("--names", type=Path, help="擴充後的 data.yaml；只能在原類別表末尾新增。")
+    parser.add_argument("--extra", type=Path, help="含新類別合成圖的資料夾，須同時提供 --names 和 --extra-count。")
+    parser.add_argument("--extra-count", type=int, help="從 --extra 加入的合成圖張數。")
     parser.add_argument("--holdout", required=True, help="留出的場次（正規表示式）。")
     parser.add_argument("--never", default="a^", help="兩邊都不用的場次。")
     parser.add_argument("--repeat", type=int, default=3, help="目標畫面在一輪裡出現幾次。")
@@ -160,29 +226,62 @@ def main() -> int:
     parser.add_argument("--seed", type=int, default=6)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
+    if args.extra is not None and (args.names is None or args.extra_count is None):
+        parser.error("--extra 需要 --names 和 --extra-count")
+    if args.extra_count is not None and (args.extra is None or args.extra_count < 0):
+        parser.error("--extra-count 需要 --extra，且不得為負數")
     if args.out.exists() and any(args.out.iterdir()):
         raise FileExistsError(f"{args.out} 已有內容")
+    base_yaml = args.base / "data.yaml"
+    if args.names is None:
+        names = base_names = real.load_names(base_yaml)
+    else:
+        base_names = load_indexed_names(base_yaml)
+        names = load_indexed_names(args.names)
+        if names[:len(base_names)] != base_names:
+            raise ValueError("--names 的類別表必須完整保留 --base 的類別和編號，只能在末尾新增")
+    extra_files = []
+    if args.extra is not None:
+        if load_indexed_names(args.extra / "data.yaml") != names:
+            raise ValueError("--extra/data.yaml 的類別表必須和 --names 相同")
+        extra_files = choose_extra(args.extra, args.extra_count, len(base_names), len(names), args.seed)
+
     select = json.loads((args.work / "select.json").read_text(encoding="utf-8"))
     dets = dict(json.loads(line) for line in (args.work / "dets.jsonl").open(encoding="utf-8"))
-    names = real.load_names(args.base / "data.yaml")
     class_of = {name: index for index, name in enumerate(names)}
+    frames = []
+    for path, found in dets.items():
+        key = match_key(path)
+        if not re.search(args.never, key) and path not in select.get("drop", ()):
+            frames.append((path, found, key))
+    sizes = learn_sizes(select["targets"], dets)
+    missing = sorted({target["name"] for path, _found, _key in frames for target in select["targets"].get(path, ())
+                      if "box" not in target and target["name"] not in sizes})
+    if missing:
+        message = f"目標找不到可用大小，也沒有手動 box：{', '.join(missing)}"
+        print(message)
+        raise ValueError(message)
+
     for kind in ("images", "labels"):
         for split in ("train", "real_val", "holdout"):
             (args.out / kind / split).mkdir(parents=True)
         for split in ("train", "real_val"):
             for path in (args.base / kind / split).iterdir():
                 (args.out / kind / split / path.name).hardlink_to(path)
-    labeller = Labeller(learn_sizes(select["targets"], dets))
+    for image, label in extra_files:
+        (args.out / "images/train" / f"extra_{image.name}").hardlink_to(image)
+        (args.out / "labels/train" / f"extra_{label.name}").hardlink_to(label)
+    if args.extra is not None:
+        print("加入的新類別合成圖", len(extra_files))
+    labeller = Labeller(sizes)
     print("目標相對等級牌的框", labeller.sizes)
     counts, matches, enemies, decks = Counter(), defaultdict(set), {}, {}
     index, flames, plain = [], [], []
-    for path, found in dets.items():
-        key = match_key(path)
-        if re.search(args.never, key) or path in select.get("drop", ()):
-            continue
+    for path, found, key in frames:
         folder = Path(path).parents[1]
         if folder not in enemies:
-            enemies[folder] = opponent_names(folder)
+            confirmed = select.get("enemies", {}).get(key)  # 人工看過的對手單位，優先於當場認到的
+            enemies[folder] = set(confirmed) if confirmed else opponent_names(folder)
             decks[folder] = next((row["own_deck"] for row in map(json.loads, (folder / "decision.jsonl").open(encoding="utf-8"))
                                   if row.get("own_deck")), [])
         image = cv2.imread(path)
@@ -230,9 +329,10 @@ def main() -> int:
         cv2.imwrite(str(args.out / "images" / "train" / f"flame_{number:04d}.jpg"), arena, [cv2.IMWRITE_JPEG_QUALITY, 93])
         (args.out / "labels" / "train" / f"flame_{number:04d}.txt").write_text("\n".join(lines), encoding="utf-8")
     print("剪下的飛行火球", len(flames))
-    body = [f"path: {args.out.resolve().as_posix()}", "train: images/train", "val: images/real_val", "names:"]
-    body += [f"  {number}: {name}" for number, name in enumerate(names)]
-    (args.out / "data.yaml").write_text("\n".join(body) + "\n", encoding="utf-8")
+    body = [f"path: {args.out.resolve().as_posix()}", "train: images/train", "val: images/real_val"]
+    names_yaml = ("names:\n" + "".join(f"  {number}: {name}\n" for number, name in enumerate(names))
+                  if args.names is None else yaml.safe_dump({"names": dict(enumerate(names))}, allow_unicode=True))
+    (args.out / "data.yaml").write_text("\n".join(body) + "\n" + names_yaml, encoding="utf-8")
     (args.out / "index.json").write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
     print("不用的畫面", dict(labeller.why))
     for key in sorted(counts):
