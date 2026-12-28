@@ -34,6 +34,32 @@ def test_the_retraining_setup_passes_and_leaves_its_table(tmp_path):
     assert all(row["same"] or row["reason"] for row in rows)
 
 
+def test_training_records_the_guest_in_settings_and_live_check(tmp_path, monkeypatch):
+    from training.crforge_rl import train_ppo
+
+    policy = tmp_path / "policy.pt"
+    policy.touch()
+    out = tmp_path / "run"
+    monkeypatch.setattr(train_ppo, "engine_unavailable_reason", lambda: None)
+    settings = {}
+
+    def run(config):
+        settings.update(config)
+        return 0
+
+    monkeypatch.setattr(train_ppo, "run", run)
+    assert train_ppo.main([
+        "--base", str(policy), "--out", str(out), "--account-deck", "--focus-deck", "hog",
+        "--actor-device", "server", "--guest", str(policy), ".2", "--live-delay", "--delay-mix", ".22", ".77", ".01",
+        "--live-levels", "1", "--vision-noise", "--live-noise", "measured", "--full-view",
+    ]) == 0
+    assert settings["guest"] == (str(policy.resolve()), .2)
+    rows = json.loads((out / "live-check.json").read_text(encoding="utf-8"))["items"]
+    assert next(row for row in rows if row["item"] == "guest opponent")["this_run"] == {
+        "policy": str(policy.resolve()), "share": .2,
+    }
+
+
 @pytest.mark.parametrize("changes", [
     {"noise": False}, {"noise": True}, {"noise": "default"}, {"at_our_levels": .6}, {"full_view": False}, {"see_levels": True},
     {"conditions": Conditions()}, {"conditions": Conditions(True, 1., (.02, .67, .31), .7)}, {"conditions": Conditions(True, .5, (.22, .77, .01), .7)},

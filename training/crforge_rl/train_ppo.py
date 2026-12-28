@@ -127,6 +127,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--pool", type=Path, metavar="POLICY",
                         help="do not train a policy: play this one, record every iteration in out/pool for "
                              "advise.py and train only the critic (server mode, account deck and --resume only)")
+    parser.add_argument("--guest", nargs=2, metavar=("POLICY", "SHARE"),
+                        help="play a fixed policy on the account deck for this share of new battles")
     parser.add_argument("--explore", nargs=2, type=float, metavar=("CARD", "TILE"),
                         help="flatten the learner's choice of card and tile while training; "
                              "the saved policy is not flattened (server mode only)")
@@ -204,6 +206,7 @@ def _build_settings(args: argparse.Namespace) -> dict:
         "base": str(args.base.resolve()),
         "anchor": str(args.anchor.resolve()) if args.anchor else None,
         "pool": str(args.pool.resolve()) if args.pool else None,
+        "guest": (str(Path(args.guest[0]).resolve()), float(args.guest[1])) if args.guest else None,
         "explore": args.explore,
         "opponent_styles": parse_mix(args.opponent_styles),
         "trainable": args.trainable,
@@ -336,13 +339,14 @@ def _policy_server(net, settings: dict, bundle, device: torch.device) -> PolicyS
             model.refresh_rollout_static_memory()
         return model
 
-    anchor = settings.get("anchor")
+    anchor, guest = settings.get("anchor"), settings.get("guest")
     recorder = None
     if settings["pool"]:
         anchor, names = None, bundle["name_to_vocab"]
         recorder = Recorder(settings["actors"] * settings["envs"], [int(names[card]) for card in FOCUS_DECKS[settings["focus_deck"]].cards], device)
     return PolicyServer(net, fixed(settings["base"]), settings, device, autocast, load_snapshot,
-                        anchor=fixed(anchor) if anchor else None, recorder=recorder)
+                        anchor=fixed(anchor) if anchor else None, recorder=recorder,
+                        guest=fixed(guest[0]) if guest else None)
 
 
 def _wait_ready(actors: list[_Actor], timeout: float) -> None:
@@ -1112,6 +1116,18 @@ def main(argv: list[str] | None = None) -> int:
         parser.error(f"--base must be a local file: {args.base}")
     if args.anchor and (not args.anchor.is_file() or args.actor_device != "server"):
         parser.error("--anchor must be a local file and needs --actor-device server")
+    if args.guest:
+        policy, share = args.guest
+        try:
+            share = float(share)
+        except ValueError:
+            parser.error("--guest needs a numeric SHARE")
+        if not 0 < share < 1:
+            parser.error("--guest needs a SHARE strictly between 0 and 1")
+        if not Path(policy).is_file():
+            parser.error("--guest POLICY must be a local file")
+        if not args.account_deck or args.focus_deck == "account" or args.actor_device != "server" or args.pool:
+            parser.error("--guest needs --account-deck, a non-account --focus-deck and --actor-device server, without --pool")
     if args.pool and not (args.pool.is_file() and args.resume and args.account_deck and args.actor_device == "server"
                           and args.out and (args.out / "latest.pt").is_file()):
         parser.error("--pool needs a local file, --resume with a checkpoint, --account-deck and --actor-device server")
@@ -1158,7 +1174,7 @@ def main(argv: list[str] | None = None) -> int:
         live_check.require("training", args.focus_deck, live_check.settings_of(
             noise=args.vision_noise and (args.live_noise or "default"), conditions=conditions, full_view=args.full_view,
             see_levels=args.see_levels, focus=args.focus_deck,
-            at_our_levels=FOCUS_DECKS[args.focus_deck].share), args.differs, args.out / "live-check.json")
+            at_our_levels=FOCUS_DECKS[args.focus_deck].share, guest=settings["guest"]), args.differs, args.out / "live-check.json")
     try:
         return run(settings)
     except Exception:  # noqa: BLE001

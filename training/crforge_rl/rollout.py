@@ -24,6 +24,7 @@ from cr_agent.policy.firstlight_v4.tensors import (
 )
 from cr_agent.state.tables import load_catalog
 from .decks import (
+    ACCOUNT_DECK,
     DEFAULT_DECK_MIX,
     DEFAULT_POOL,
     FOCUS_DECKS,
@@ -465,6 +466,13 @@ def _commands(rows, step, stats):
     return valid, has_legal
 
 
+def _opponent_kind(rng, league, snapshots, guest_share=0.):
+    if guest_share and rng.random() < guest_share:
+        return "guest"
+    kind = rng.choices(OPPONENTS, weights=league, k=1)[0]
+    return "everlight" if kind == "snapshot" and not snapshots else kind
+
+
 def _new_game(match, kind, snapshot, seed, rng, settings, deck_counts, extras):
     """Reset one match: decks, levels and reaction delays for a new battle."""
     levels, reactions = None, None
@@ -478,7 +486,9 @@ def _new_game(match, kind, snapshot, seed, rng, settings, deck_counts, extras):
         # that low can appear; the rest cover every card and level.
         account = rng.random() < focus.share
         own, live = focus.cards, False
-        if account and rng.random() >= deck_mix[0] / sum(deck_mix):
+        if kind == "guest":
+            other, live = ACCOUNT_DECK, True
+        elif account and rng.random() >= deck_mix[0] / sum(deck_mix):
             share = extras["conditions"].live_decks
             live = bool(share) and rng.random() < share
             other = (DEFAULT_POOL if not focus.low_arena else extras["live_pool" if live else "low_pool"]).sample(
@@ -501,7 +511,7 @@ def _new_game(match, kind, snapshot, seed, rng, settings, deck_counts, extras):
             levels = conditions.levels(extras["levels"], seed, *rows)
     match.reset(kind, snapshot, seat, seed, own, other, settings, levels=levels, reactions=reactions,
                 focus=focus)
-    match.style = SELF if kind == "scripted" else draw(rng, settings.get("opponent_styles"))
+    match.style = SELF if kind in ("scripted", "guest") else draw(rng, settings.get("opponent_styles"))
 
 
 def collect(matches, names, pools, settings, models, paths, rng, actor, iteration, pipe, record_policy,
@@ -533,6 +543,7 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
     # Absolute iteration blocks keep the seed namespace disjoint across resume.
     # One environment starts at most one game per decision of its own quota.
     late_share, late_rush = settings.get("late_lead") or (0., 0.)
+    guest_share = (settings.get("guest") or (None, 0.))[1]
     slowest = extras["conditions"].delays[-1][0] if settings.get("live_delay") else 0
     games_per_rollout = max(limits) * (1 + slowest)
     completed = [0] * len(matches)
@@ -553,9 +564,8 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
         keep, take_up = [], []
         for i, m in active:
             if m.done:
-                kind = rng.choices(OPPONENTS, weights=settings["league"], k=1)[0]
-                if kind == "snapshot" and not snapshots:
-                    kind = "everlight"
+                # Without a guest, keep the league draw before the take-up draw for old seeds.
+                kind = None if guest_share else _opponent_kind(rng, settings["league"], snapshots)
                 if kind == "snapshot" and not served and not any(other.snapshot and not other.done for other in matches):
                     picked = rng.choice(snapshots)
                     if picked != active_snapshot:
@@ -584,10 +594,12 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                         m.kept, go_on = None, False
                         counts["kept_refused"] += 1
                 if go_on:
-                    if rng.random() < late_rush:
+                    if rng.random() < late_rush and m.kind != "guest":
                         m.style = "rush"
                     take_up.append(i)
                 else:
+                    if kind is None:
+                        kind = _opponent_kind(rng, settings["league"], snapshots, guest_share)
                     _new_game(m, kind, active_snapshot if kind == "snapshot" else None, seed, rng, settings,
                               deck_counts, extras)
                     new_games.update((id(m), side) for side in range(2))

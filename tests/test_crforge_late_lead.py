@@ -30,11 +30,12 @@ def test_server_sets_memories_aside_and_brings_them_back():
     assert server.cell[6:9, 0].tolist() == [-6, -7, -8]
 
 
-def test_replay_matches_collection_across_a_taken_up_battle(monkeypatch):
+@pytest.mark.parametrize("opponent", ["current", "guest"])
+def test_replay_matches_collection_across_a_taken_up_battle(monkeypatch, opponent):
     from cr_agent.policy.firstlight_v4.build import load_catalog_bundle, load_firstlight_model
     from cr_agent.state.tables import load_catalog
     from training.crforge_rl import duel, rollout, train_ppo
-    from training.crforge_rl.decks import low_arena_pool
+    from training.crforge_rl.decks import ACCOUNT_DECK, low_arena_pool
     from training.crforge_rl.live_conditions import Conditions, LevelSampler
     from training.crforge_rl.sim_policy import BatchedFirstLight
     from training.crforge_rl.sim_state import NameMap
@@ -46,6 +47,8 @@ def test_replay_matches_collection_across_a_taken_up_battle(monkeypatch):
         "--account-deck --focus-deck hog --live-delay --live-levels 1 --vision-noise --live-noise measured --full-view "
         "--late-lead 0.5 0 --league 1 0 0 0 --kl-initial 0 --kl-min 0 --critic units --sequence-length 32".split()))
     settings |= {"actors": 1, "envs": 1, "decisions_per_actor": 64, "bf16": False}
+    if opponent == "guest":
+        settings["guest"] = (settings["base"], .9)  # Both fixed seeds start with a guest.
     torch.set_num_threads(2)
     torch.manual_seed(5)
     bundle = load_catalog_bundle()
@@ -70,6 +73,9 @@ def test_replay_matches_collection_across_a_taken_up_battle(monkeypatch):
             take_up(m, seed)
             seen["taken"] = tick(m), m.vector.observations.copy(), m.memory[m.seat].recurrent.hidden.clone()
             assert m.late and not m.start and m.kept and m.memory[m.seat] is not m.kept["memory"][m.seat]
+            assert m.kind == opponent
+            if opponent == "guest":
+                assert m.other_deck == ACCOUNT_DECK and not m.full_view[1 - m.seat]
 
         def cut(index):  # The first battle breaks off after the kept moment.
             result = info(index)
@@ -81,7 +87,8 @@ def test_replay_matches_collection_across_a_taken_up_battle(monkeypatch):
         sampler = LevelSampler(duel.TABLES)
         extras = {"conditions": Conditions(True, 1.), "levels": sampler,
                   "low_pool": low_arena_pool(sampler.lowest, match.deck_cache.resolve)}
-        result, _ = rollout.collect([match], NameMap(vector.metadata), [], settings, {"current": net}, (None, []), random.Random(3),
+        models = {"current": net, opponent: net}
+        result, _ = rollout.collect([match], NameMap(vector.metadata), [], settings, models, (None, []), random.Random(3),
                                     0, 0, SimpleNamespace(poll=lambda: False), True, extras=extras)
         assert result["full_counts"]["kept"] == 1 and "kept_refused" not in result["full_counts"]
 
@@ -90,7 +97,7 @@ def test_replay_matches_collection_across_a_taken_up_battle(monkeypatch):
 
         monkeypatch.setattr(rollout.Match, "keep", refuse)
         match.done, match.kept = True, None
-        again, _ = rollout.collect([match], NameMap(vector.metadata), [], settings, {"current": net}, (None, []), random.Random(4),
+        again, _ = rollout.collect([match], NameMap(vector.metadata), [], settings, models, (None, []), random.Random(4),
                                    0, 1, SimpleNamespace(poll=lambda: False), False, extras=extras)
         assert again["full_counts"]["kept_refused"] == 1 and again["decisions"] == 64
     assert seen["kept"][0] == seen["taken"][0] >= 200

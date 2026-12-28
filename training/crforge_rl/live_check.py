@@ -23,7 +23,7 @@ def add_argument(parser) -> None:
                         help="why this run may differ from the live matches in one item of live_measured.json")
 
 
-def settings_of(*, noise, conditions, full_view, see_levels, focus, at_our_levels) -> dict:
+def settings_of(*, noise, conditions, full_view, see_levels, focus, at_our_levels, guest=None) -> dict:
     """This run's value for each item.
 
     ``noise`` is False, True or "measured", as in --live-noise, or "default" for training with only --vision-noise.
@@ -48,7 +48,7 @@ def settings_of(*, noise, conditions, full_view, see_levels, focus, at_our_level
         "cells a cannon needs": _cannon_cells(),
         "looks per second": 20 / duel.DECISION_TICKS,
         "card levels": {"levels": list(deck.levels), "tower": deck.tower, "king": deck.king},
-    }
+    } | ({"guest opponent": {"policy": guest[0], "share": guest[1]}} if guest else {})
 
 
 def _cannon_cells() -> int:
@@ -68,6 +68,9 @@ def compare(run: dict, focus: str, reasons=()) -> list[dict] | None:
         return None
     items = measured["items"] | {"card levels": {
         "want": {key: deck[key] for key in ("levels", "tower", "king")}, "live": deck["source"], "date": deck["date"]}}
+    if guest := run.get("guest opponent"):
+        items["guest opponent"] = {"want": None, "live": "no fixed guest policy", "date": None,
+                                   "standing": [{"value": guest, "reason": "training: practise against a fixed policy on its own deck"}]}
     given = {}
     for text in reasons:
         item, _, reason = text.partition("=")

@@ -25,8 +25,8 @@ from cr_agent.policy.firstlight_v4.tensors import (
 from .ppo_core import first_distribution
 from .styles import SELF, restyle
 
-LEARNER, CURRENT, EVERLIGHT, SNAPSHOT = range(4)
-KINDS = {"current": CURRENT, "everlight": EVERLIGHT, "snapshot": SNAPSHOT}
+LEARNER, CURRENT, EVERLIGHT, SNAPSHOT, GUEST = range(5)
+KINDS = {"current": CURRENT, "everlight": EVERLIGHT, "snapshot": SNAPSHOT, "guest": GUEST}
 REF_SIDE = 2
 
 
@@ -78,16 +78,22 @@ def ask(pipe, rows, *, envs, learners, fresh, want, reference, keep=(), take_up=
 
 
 class PolicyServer:
-    def __init__(self, net, reference, settings, device, autocast, load_snapshot, anchor=None, recorder=None):
+    def __init__(self, net, reference, settings, device, autocast, load_snapshot, anchor=None, recorder=None, *, guest=None):
         """``reference`` plays the fixed opponent and, without an ``anchor``, is also what the learner is held to."""
         self.net, self.reference, self.anchor, self.device = net, reference, anchor, device
+        self.guest = guest
         self.recorder, self.seen = recorder, None
         self.autocast = lambda: autocast(device, settings["bf16"])
         self.load_snapshot, self.snapshot, self.snapshot_path = load_snapshot, None, None
         self.envs = settings["envs"]
         self.explore = settings.get("explore") or (1., 1.)
-        empty = net.initial_state(settings["actors"] * self.envs * 3, device=device)
+        nslots = settings["actors"] * self.envs * 3
+        empty = net.initial_state(nslots, device=device)
         self.hidden, self.cell = empty.hidden, empty.cell
+        self.guest_memory = self.guest_kept = None
+        if guest is not None:
+            empty = guest.initial_state(nslots, device=device)
+            self.guest_memory = empty.hidden, empty.cell
         self.kept = None  # the same two tables, made when first needed
         self.rows = self.batches = 0
         self.busy = 0.
@@ -115,26 +121,34 @@ class PolicyServer:
             return None
         return [torch.where(explores, heat, 1.)[:, None] for heat in self.explore]
 
-    def _run(self, net, obs, slots, action=None, sample_rows=None, heat=None):
-        state = RecurrentPolicyStateV4(hidden=self.hidden[slots], cell=self.cell[slots])
+    def _run(self, net, obs, slots, action=None, sample_rows=None, heat=None, *, memory=None):
+        hidden, cell = (self.hidden, self.cell) if memory is None else memory
+        state = RecurrentPolicyStateV4(hidden=hidden[slots], cell=cell[slots])
         with self.autocast():
             context = net(obs, state, validate=False)
             step = first_distribution(net, obs, context, action=action, sample_rows=sample_rows, heat=heat)
-        self.hidden[slots], self.cell[slots] = step.state.hidden.float(), step.state.cell.float()
+        hidden[slots], cell[slots] = step.state.hidden.float(), step.state.cell.float()
         self.encoded = context.encoded
         return step
 
-    def _set_aside(self, requests):
+    def _set_aside(self, requests, *, guest_memory=None):
         def slots(name):
             at = np.concatenate([actor * self.envs + getattr(r, name) for actor, r in requests])
             return (torch.from_numpy(at)[:, None] * 3 + torch.arange(3)).flatten().to(self.device)
 
         keep, take_up = slots("keep"), slots("take_up")
-        if self.kept is None and len(keep):
-            self.kept = torch.zeros_like(self.hidden), torch.zeros_like(self.cell)
-        for table, kept in zip((self.hidden, self.cell), self.kept or ()):
-            table[take_up] = kept[take_up]
-            kept[keep] = table[keep]
+
+        def transfer(tables, kept):
+            if kept is None and len(keep):
+                kept = tuple(torch.zeros_like(table) for table in tables)
+            for table, saved in zip(tables, kept or ()):
+                table[take_up] = saved[take_up]
+                saved[keep] = table[keep]
+            return kept
+
+        self.kept = transfer((self.hidden, self.cell), self.kept)
+        if guest_memory is not None:
+            self.guest_kept = transfer(guest_memory, self.guest_kept)
 
     @torch.no_grad()
     def answer(self, requests: list[tuple[int, Request]]) -> list[Reply]:
@@ -148,17 +162,24 @@ class PolicyServer:
             return torch.from_numpy(np.concatenate([getattr(r, name) for _, r in requests]))
 
         kind = joined("kind")
+
+        def rows_of(*kinds):
+            return torch.nonzero(sum(kind == k for k in kinds)).flatten().to(device)
+
+        guests = rows_of(GUEST)
         base = torch.from_numpy(np.concatenate([actor * self.envs + r.env for actor, r in requests])) * 3
         slots, refs = (base + joined("side")).to(device), (base + REF_SIDE).to(device)
         fresh, want = joined("fresh").to(device), joined("want").to(device)
         for table in (self.hidden, self.cell):
             table[slots[fresh]] = 0.
             table[refs[fresh & (kind == LEARNER).to(device)]] = 0.
-        self._set_aside(requests)
+        if len(guests):
+            guest_slots = slots[guests]
+            reset = guest_slots[fresh[guests]]
+            for table in self.guest_memory:
+                table[reset] = 0.
+        self._set_aside(requests, guest_memory=self.guest_memory)
         before = torch.stack((self.hidden[slots[want]], self.cell[slots[want]])).cpu().numpy()
-
-        def rows_of(*kinds):
-            return torch.nonzero(sum(kind == k for k in kinds)).flatten().to(device)
 
         packed = torch.zeros((len(kind), 5), dtype=torch.long, device=device)
 
@@ -202,6 +223,8 @@ class PolicyServer:
             record(rows, step, opponents)
             if reference:
                 logits = torch.cat((step.gate, step.candidate, step.location), dim=1)[opponents:].float().cpu().numpy()
+        if len(guests):
+            record(guests, self._run(self.guest, obs.index_select(guests), guest_slots, memory=self.guest_memory))
         packed = packed.cpu().numpy()
         replies, at, learner_at, want_at = [], 0, 0, 0
         for _, r in requests:

@@ -625,6 +625,85 @@ def test_t1_batched_inference_and_seeded_reproducibility(everlight):
     assert actions_a == actions_b
 
 
+def test_server_routes_guest_rows_and_keeps_their_memory(monkeypatch):
+    from contextlib import nullcontext
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from cr_agent.policy.firstlight_v4.tensors import RecurrentPolicyStateV4, TensorRecordV4
+    from training.crforge_rl import inference_server as server
+    from training.crforge_rl.styles import SELF
+
+    @dataclass
+    class Obs(TensorRecordV4):
+        row: torch.Tensor
+
+        def index_select(self, rows):
+            return Obs(self.row[rows])
+
+    class Net:
+        def __init__(self, tag, width=1):
+            self.tag, self.width = tag, width
+            self.inputs = None
+
+        def initial_state(self, n, *, device):
+            return RecurrentPolicyStateV4(hidden=torch.zeros(n, self.width, device=device),
+                                          cell=torch.zeros(n, self.width, device=device))
+
+        def __call__(self, obs, state, *, validate):
+            assert state.hidden.shape == state.cell.shape == (len(obs.row), self.width)
+            self.inputs = state
+            return SimpleNamespace(encoded=None, state=state)
+
+    calls = []
+
+    def distribution(net, obs, context, *, action, sample_rows, heat):
+        calls.append((net.tag, obs.row.tolist(), None if heat is None else heat[0].flatten().tolist()))
+        change = obs.row[:, None] * torch.arange(1, net.width + 1)
+        state = RecurrentPolicyStateV4(hidden=context.state.hidden + change,
+                                       cell=context.state.cell - change)
+        zeros = torch.zeros(len(obs.row))
+        return SimpleNamespace(state=state, action=obs.row.new_full((len(obs.row), 3), net.tag),
+                               grid=zeros.bool(), legal=zeros.bool(), log_prob=zeros, entropy=zeros,
+                               gate=zeros[:, None].expand(-1, 2), candidate=zeros[:, None].expand(-1, 5),
+                               location=zeros[:, None])
+
+    monkeypatch.setattr(server, "first_distribution", distribution)
+    guest_net = Net(4, width=2)
+    policy = server.PolicyServer(Net(1), Net(2), {"actors": 2, "envs": 2, "bf16": False, "explore": (2., 3.)},
+                                 "cpu", lambda *_: nullcontext(), None, guest=guest_net)
+    policy.snapshot = Net(3)
+    guest = server.KINDS["guest"]
+
+    def request(rows, envs, sides, kinds, *, fresh=False, keep=(), take_up=()):
+        return server.Request(Obs(np.array(rows)), np.array(envs), np.array(sides), np.array(kinds),
+                              np.full(len(rows), fresh), np.array(kinds) == server.LEARNER, [SELF] * len(rows), True,
+                              np.array(keep, dtype=np.int64), np.array(take_up, dtype=np.int64))
+
+    a = request([7, 1, 2], [0, 0, 1], [1, 0, 0], [guest, server.LEARNER, server.CURRENT], fresh=True)
+    b = request([3, 11, 4], [0, 1, 1], [0, 1, 0], [server.SNAPSHOT, guest, server.EVERLIGHT], fresh=True)
+    first, second = policy.answer([(0, a), (1, b)])
+    assert calls == [(1, [1, 2], [2., 1.]), (3, [3], None), (2, [4, 1], [1., 2.]), (4, [7, 11], None)]
+    assert first.packed[:, 0].tolist() == [4, 1, 1]
+    assert second.packed[:, 0].tolist() == [3, 4, 2]
+    assert first.numbers.shape == (1, 4) and first.reference.shape == (1, 8)
+    assert first.hidden.shape == first.cell.shape == (1, 1)
+    assert second.numbers.shape[0] == second.reference.shape[0] == 0
+
+    def again(*, fresh=False, keep=(), take_up=()):
+        policy.answer([(0, request([5], [0], [1], [guest], fresh=fresh, keep=keep, take_up=take_up)),
+                       (1, request([9], [1], [1], [guest]))])
+
+    for kwargs, expected in (({"keep": [0]}, (7., 11.)), ({}, (12., 20.)),
+                             ({"take_up": [0]}, (7., 29.)), ({"fresh": True}, (0., 38.))):
+        again(**kwargs)
+        hidden = torch.tensor([[v, 2 * v] for v in expected])
+        torch.testing.assert_close(guest_net.inputs.hidden, hidden)
+        torch.testing.assert_close(guest_net.inputs.cell, -hidden)
+
+
 def test_snapshot_prune_defers_locked_file(tmp_path, monkeypatch):
     from training.crforge_rl import train_ppo
 
