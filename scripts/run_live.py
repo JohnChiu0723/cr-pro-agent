@@ -403,7 +403,7 @@ def resolve_firstlight_path(root: Path, args) -> Path:
 def load_firstlight(path, args, catalog):
     return FirstLightPolicy.load(
         str(path), catalog=catalog, temperature=float(args.temperature),
-        device=getattr(args, "policy_device", None),
+        device=getattr(args, "policy_device", None), lead_tower_up=getattr(args, "lead_tower_up", False),
     )
 
 
@@ -902,6 +902,9 @@ def decision_trace_row(frame_no, mono, state, action, gesture, policy, *, driver
     }
     if policy is not None:
         row["policy"] = dict(getattr(policy, "last_trace", None) or {})
+        adapter = getattr(policy, "adapter", None)
+        if getattr(adapter, "lead_tower_up", False):
+            row["lead_tower_up"] = adapter.shown_up if row["policy"].get("inferred") else None
     row["engine"] = {
         "action": action.kind,
         "reason": getattr(action, "reason", ""),
@@ -1300,6 +1303,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--full-view", action="store_true",
                         help="也讓模型看到飛行中的法術、場上的滾木、國王塔是否啟動、對手的牌多久回手。只給練過這些的版本用。")
+    parser.add_argument("--lead-tower-up", action="store_true",
+                        help="領先一塔、正規時間最後 35 秒，把倒掉的那座塔當成還有血交給模型，讓它照常出牌。")
     parser.add_argument("--temperature", type=float, default=0.0, help="0 為確定性 argmax；大於 0 才做溫度採樣。")
     parser.add_argument("--overlay-dir", default=None, help="對戰中把帶讀數的畫面逐幀存成 jpg。")
     parser.add_argument("--metrics-log", default=None, help="合法出牌、牌序、落點的 jsonl。")

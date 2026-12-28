@@ -55,12 +55,14 @@ class FirstLightPolicy:
         *,
         bundle_path: str | None = None,
         temperature: float = 0.0,
+        lead_tower_up: bool = False,
     ):
         from cr_agent.policy.firstlight_v4.build import load_catalog_bundle, load_firstlight_model
 
         bundle = load_catalog_bundle(bundle_path)
         net = load_firstlight_model(path, bundle=bundle, device=device)
         policy = cls(net, bundle, catalog, temperature=temperature)
+        policy.adapter.lead_tower_up = lead_tower_up
         policy._warmup()
         return policy
 

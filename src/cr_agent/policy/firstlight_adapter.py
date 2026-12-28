@@ -13,7 +13,8 @@ from functools import lru_cache
 
 import numpy as np
 
-from cr_agent.estimator.clock import GAMEPLAY_END_S
+from cr_agent.estimator.clock import GAMEPLAY_END_S, REGULATION_S
+from cr_agent.perception.hp_reader import estimate_tower_abs_hp
 from cr_agent.policy import spell_view
 from cr_agent.policy.firstlight_names import _adapter_names
 from cr_agent.policy.firstlight_v4.catalogs import UNKNOWN_CARD_VOCAB_ID
@@ -128,6 +129,8 @@ _TOWER_FOOTPRINTS = {
 # 血條比例。滿血開局常常沒有血條，讀到 None 不是破塔。
 _TOWER_HURT_MAX = 0.95
 _TOWER_DEAD_MAX = 0.01
+# lead_tower_up 從這一秒起到正規時間結束有效。
+_LEAD_LATE_S = 145.0
 
 
 def _bar_reading(tower) -> float | None:
@@ -335,9 +338,13 @@ class FirstLightAdapter:
         self._tower_hurt: set[str] = set()
         self._tower_down: set[str] = set()
         self._tower_ratios: dict[str, float] = {}
+        # 現用版領先一塔、正規時間快結束時幾乎不出牌；開著時把那座倒塔當成還有血給它看。
+        self.lead_tower_up = False
+        self.shown_up: str | None = None
 
     def reset(self) -> None:
         self.previous = None
+        self.shown_up = None
         self.resets += 1
         self.last_t = -1.0
         self._tower_hurt = set()
@@ -390,6 +397,25 @@ class FirstLightAdapter:
         if ratio > 0.0:
             return float(tower.hp), None
         return 0.0, None
+
+    def _tower_to_show_up(self, state: GameState) -> str | None:
+        """剛好領先一座側塔的正規時間最後 35 秒：要當成還有血的那座倒塔。"""
+
+        if not self.lead_tower_up or not _LEAD_LATE_S <= float(state.elapsed_s) < REGULATION_S:
+            return None
+        down = {side: [key for key in (f"{side}_left", f"{side}_right") if self._tower_ratios.get(key, 1.0) <= 0.0]
+                for side in ("ally", "enemy")}
+        return down["enemy"][0] if len(down["enemy"]) - len(down["ally"]) == 1 else None
+
+    def _full_enemy_tower_hp(self, state: GameState) -> float:
+        """對手兩座側塔等級相同，所以看還站著的那座；兩座都倒就用 11 等估計，和實機、模擬的讀法一樣。"""
+
+        for key in ("enemy_left", "enemy_right"):
+            ratio = self._tower_ratios.get(key, 1.0)
+            current, maximum = self._absolute_tower_hp(state.towers.get(key), ratio)
+            if ratio > 0.0 and (maximum or ratio == 1.0 and current):
+                return maximum or current
+        return float(estimate_tower_abs_hp(1.0, "princess"))
 
     def _open_lanes(self) -> frozenset[str]:
         opened = set()
@@ -663,8 +689,9 @@ class FirstLightAdapter:
         current_index = TOWER_FEATURE_NAMES.index("hitpoints_over_5000")
         maximum_index = TOWER_FEATURE_NAMES.index("max_hitpoints_over_5000")
         types, troops, owners, features, positions, extents, mask = [], [], [], [], [], [], []
+        self.shown_up = self._tower_to_show_up(state)
         for kind, owner, key, default in _TOWERS:
-            ratio = float(self._tower_ratios.get(key, 1.0))
+            ratio = 1.0 if key == self.shown_up else float(self._tower_ratios.get(key, 1.0))
             alive = ratio > 0.0
             feature = [0.0] * width
             if hp_index < width:
@@ -672,6 +699,8 @@ class FirstLightAdapter:
             if active_index < width:
                 feature[active_index] = 1.0 if alive else 0.0
             current, maximum = self._absolute_tower_hp(state.towers.get(key), ratio)
+            if key == self.shown_up:
+                current = maximum = self._full_enemy_tower_hp(state)
             if current is not None and current_index < width:
                 feature[current_index] = current / 5000.0
             if maximum is not None and maximum_index < width:
