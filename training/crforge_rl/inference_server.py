@@ -114,7 +114,7 @@ class PolicyServer:
         """``reference`` plays the fixed opponent and, without an ``anchor``, is also what the learner is held to."""
         self.net, self.reference, self.anchor, self.device = net, reference, anchor, device
         self.guest = guest
-        self.anchor_sees = lead_tower_up if settings.get("anchor_lead_tower_up") else lambda obs: obs
+        self.anchor_sees = lead_tower_up if anchor is not None and settings.get("anchor_lead_tower_up") else lambda obs: obs
         self.recorder, self.seen = recorder, None
         self.autocast = lambda: autocast(device, settings["bf16"])
         self.load_snapshot, self.snapshot, self.snapshot_path = load_snapshot, None, None
