@@ -391,6 +391,23 @@ def test_waits_until_nobody_uses_the_game(tmp_path):
     assert tapped_at[0] >= 95 + 60
 
 
+def test_resting_on_the_trophy_road_also_counts_as_nobody_there(tmp_path):
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    read, tap, tapped_at = world.page, world.tap, []
+    world.page = lambda image: read(image) if tapped_at else "trophy_road"
+
+    def tap_road_first(name):
+        tapped_at.append((world.now, name))
+        if name != "trophy_road_ok":
+            tap(name)
+
+    runner.tap = tap_road_first
+    assert runner.run() == "已打完指定場數"
+    assert tapped_at[0][1] == "trophy_road_ok" and 60 <= tapped_at[0][0] < 120
+
+
 def test_cancelled_search_means_somebody_is_there(tmp_path):
     world = _World(["victory"])
     runner = _runner(world, tmp_path, 1)
