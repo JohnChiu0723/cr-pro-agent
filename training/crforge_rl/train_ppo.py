@@ -125,6 +125,9 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--base", type=Path, default=DEFAULTS["base"])
     parser.add_argument("--anchor", type=Path,
                         help="policy the KL weight holds the learner to, if not --base (server mode only)")
+    parser.add_argument("--anchor-lead-tower-up", action="store_true",
+                        help="show the anchor the fallen enemy tower at full health while it is one tower ahead in the "
+                             "last 35 s of regular time, so that the learner is pulled to play those leads (needs --anchor)")
     parser.add_argument("--pool", type=Path, metavar="POLICY",
                         help="do not train a policy: play this one, record every iteration in out/pool for "
                              "advise.py and train only the critic (server mode, account deck and --resume only)")
@@ -208,6 +211,7 @@ def _build_settings(args: argparse.Namespace) -> dict:
     settings = {
         "base": str(args.base.resolve()),
         "anchor": str(args.anchor.resolve()) if args.anchor else None,
+        "anchor_lead_tower_up": args.anchor_lead_tower_up,
         "pool": str(args.pool.resolve()) if args.pool else None,
         "guest": (str(Path(args.guest[0]).resolve()), float(args.guest[1])) if args.guest else None,
         "explore": args.explore,
@@ -1185,6 +1189,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--drift-stop needs four finite numbers with GATE_LOW < GATE_HIGH, ELIXIR_DROP > 0 and KL_MAX > 0")
     if not args.base.is_file():
         parser.error(f"--base must be a local file: {args.base}")
+    if args.anchor_lead_tower_up and not args.anchor:
+        parser.error("--anchor-lead-tower-up needs --anchor")
     if args.anchor and (not args.anchor.is_file() or args.actor_device != "server"):
         parser.error("--anchor must be a local file and needs --actor-device server")
     if args.guest:

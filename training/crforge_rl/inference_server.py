@@ -10,24 +10,56 @@ from __future__ import annotations
 
 import random
 import time
-from dataclasses import fields, is_dataclass
+from dataclasses import fields, is_dataclass, replace
 from multiprocessing import connection
 from typing import NamedTuple
 
 import numpy as np
 import torch
 
+from cr_agent.estimator.clock import GAMEPLAY_END_S, REGULATION_S
+from cr_agent.perception.hp_reader import estimate_tower_abs_hp
+from cr_agent.policy.firstlight_v4.config import MATCH_SCALAR_NAMES, TOWER_FEATURE_NAMES
 from cr_agent.policy.firstlight_v4.tensors import (
     RecurrentPolicyStateV4,
     _map_tensors,
     concatenate_padded_tensor_records,
 )
 from .ppo_core import first_distribution
-from .styles import SELF, restyle
+from .styles import MATCH_S, REMAINING, SELF, restyle
 
 LEARNER, CURRENT, EVERLIGHT, SNAPSHOT, GUEST = range(5)
 KINDS = {"current": CURRENT, "everlight": EVERLIGHT, "snapshot": SNAPSHOT, "guest": GUEST}
 REF_SIDE = 2
+LEAD_LATE_S = 145.
+_HP, _ACTIVE, _NOW, _FULL = (TOWER_FEATURE_NAMES.index(name) for name in (
+    "hitpoints_ratio", "active", "hitpoints_over_5000", "max_hitpoints_over_5000"))
+_OVERTIME = MATCH_SCALAR_NAMES.index("overtime_or_sudden_death")
+
+
+def lead_tower_up(obs):
+    """Late in regular time and one side tower ahead, show the fallen enemy tower at full health.
+
+    The live switch of the same name does the same to the live input. A policy that stopped
+    playing in those leads can so be the teacher that a new one learns to play them from.
+    """
+    towers, scalars = obs.towers, obs.match_scalars
+    elapsed = GAMEPLAY_END_S - scalars[:, REMAINING] * MATCH_S
+    late = (elapsed >= LEAD_LATE_S - 1e-3) & (elapsed < REGULATION_S - 1e-3) & (scalars[:, _OVERTIME] == 0)
+    side = towers.mask & (towers.tower_type != 0)
+    down = side & (towers.features[..., _HP] <= 0)
+    enemy = towers.owner_type == 1
+    show = down & enemy & (late & ((down & enemy).sum(1) - (down & ~enemy).sum(1) == 1))[:, None]
+    # Two fallen against one: like the live switch, only the first is shown.
+    show &= show.long().cumsum(1) == 1
+    if not show.any():
+        return obs
+    full = (towers.features[..., _FULL] * (side & enemy & ~down)).amax(1)
+    full = torch.where(full > 0, full, float(estimate_tower_abs_hp(1.0, "princess")) / 5000.)[:, None].expand_as(show)
+    features = towers.features.clone()
+    for index, value in ((_HP, 1.), (_ACTIVE, 1.), (_NOW, full), (_FULL, full)):
+        features[..., index] = torch.where(show, value, features[..., index])
+    return replace(obs, towers=replace(towers, features=features))
 
 
 class Request(NamedTuple):
@@ -82,6 +114,7 @@ class PolicyServer:
         """``reference`` plays the fixed opponent and, without an ``anchor``, is also what the learner is held to."""
         self.net, self.reference, self.anchor, self.device = net, reference, anchor, device
         self.guest = guest
+        self.anchor_sees = lead_tower_up if settings.get("anchor_lead_tower_up") else lambda obs: obs
         self.recorder, self.seen = recorder, None
         self.autocast = lambda: autocast(device, settings["bf16"])
         self.load_snapshot, self.snapshot, self.snapshot_path = load_snapshot, None, None
@@ -218,7 +251,7 @@ class PolicyServer:
             joint = torch.cat((rows, learners)) if reference else rows
             where = torch.cat((slots[rows], refs[learners])) if reference else slots[rows]
             sample = torch.arange(len(joint), device=device) < opponents
-            step = self._run(self.anchor or self.reference, obs.index_select(joint), where, packed[joint, :3], sample,
+            step = self._run(self.anchor or self.reference, self.anchor_sees(obs.index_select(joint)), where, packed[joint, :3], sample,
                              heat=self._heat(~sample))
             record(rows, step, opponents)
             if reference:
