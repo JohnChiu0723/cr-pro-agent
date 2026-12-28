@@ -352,6 +352,21 @@ def test_child_gets_the_full_view_only_when_asked(tmp_path, full):
     assert build_parser().parse_args(command[command.index("scripts/run_live.py") + 1:]).full_view is full
 
 
+def test_child_gets_lead_tower_up_only_when_asked(tmp_path):
+    from scripts.run_live import build_parser
+
+    base = ["py", "scripts/run_live.py", "--metrics-log", "old.jsonl"]
+    default = auto_battle.child_command(base, tmp_path)
+    assert "--lead-tower-up" not in default
+    for flags, enabled in (([], False), (["--lead-tower-up"], True)):
+        args = auto_battle.build_parser().parse_args(["--mode", "camp", *flags])
+        assert args.lead_tower_up is enabled
+        command = auto_battle.child_command(base, tmp_path, lead_tower_up=args.lead_tower_up)
+        assert [arg for arg in command if arg != "--lead-tower-up"] == default
+        assert command.count("--lead-tower-up") == int(enabled)
+        assert build_parser().parse_args(command[command.index("scripts/run_live.py") + 1:]).lead_tower_up is enabled
+
+
 def test_summary_counts_draws_separately():
     assert auto_battle.summarize(["victory", "defeat", None]) == "3 場：1 勝 1 敗 1 場平手或未讀到，勝率 50%"
 
