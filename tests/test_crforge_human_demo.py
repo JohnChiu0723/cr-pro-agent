@@ -165,7 +165,72 @@ def test_demo_scoring_uses_valid_rows_and_clusters_both_seats(monkeypatch, repla
     assert matches[0].counts.tolist() == [[8, 4, 4], [8, 4, 4]]
     assert matches[0].impossible.tolist() == [0, 0]
     metrics = demo._bootstrap(matches, replicas=3)
-    assert all(entry["delta"] == 0. for entry in metrics[1].values())
+    assert all(metrics[1][name]["delta"] == 0. for name in demo.METRICS)
+    for cohort in ("late_lead", "late_tied"):
+        assert metrics[0][cohort]["valid_steps"] == metrics[0][cohort]["plays"] == 0
+        for name in ("actual_play_rate", "model_play_probability", "model_to_actual_ratio"):
+            assert metrics[0][cohort][name] == dict(value=None, ci95=None, delta=None, delta_ci95=None)
+
+
+def test_demo_late_score_and_validation_exclude_invalid_padding_and_legacy(monkeypatch, replay_fixture):
+    net, _, source = replay_fixture
+    segment = source | dict(
+        action=source["action"].clone(),
+        cards=[None] * 5,  # The replay's valid action gate, not the card name, is ground truth.
+        late_lead=torch.tensor([False, True, True, False, True]),
+        late_tied=torch.tensor([True, False, False, True, False]),
+    )
+    segment["action"][2] = segment["action"][1]  # Tagged but invalid.
+    short = demo._slice_segment(segment, 0, 1)
+    assert short["late_lead"].tolist() == [False]
+    assert short["late_tied"].tolist() == [True]
+    split = [demo._slice_segment(segment, 0, 3), demo._slice_segment(segment, 3, 5)]
+    games = [
+        dict(match_id="same", segments=split),
+        dict(match_id="same", segments=[short]),
+        dict(match_id="legacy", segments=[source]),
+    ]
+    monkeypatch.setattr(demo, "_games", lambda *_: iter(games))
+    device = torch.device("cpu")
+    hog = load_catalog_bundle()["name_to_vocab"]["hog_rider"]
+    with torch.no_grad():
+        _, _, step, _ = demo._replay(net, segment, net.initial_state(1), device)
+    p = step.gate[:, 1].exp().tolist()
+    matches, _ = demo._score(None, "valid", [net], device, hog, streams=3)
+    metrics, = demo._bootstrap(matches, replicas=30)
+    late_lead = (p[1] + p[4]) / 2
+    late_tied = (p[0] * 2 + p[3]) / 3
+    for cohort, count, expected in (("late_lead", 2, late_lead), ("late_tied", 3, late_tied)):
+        stats = metrics[cohort]
+        assert stats["valid_steps"] == count
+        assert stats["plays"] == 1
+        assert stats["actual_play_rate"]["value"] == pytest.approx(1 / count)
+        assert stats["model_play_probability"]["value"] == pytest.approx(expected, abs=1e-5)
+        assert stats["model_to_actual_ratio"]["value"] == pytest.approx(expected * count, abs=3e-5)
+    for streams in (1, 3):
+        nll, count, late = demo._validation(net, None, device, streams)
+        assert nll > 0 and count == 9
+        assert late == pytest.approx(dict(valid_late_lead_model_play_probability=late_lead,
+                                          valid_late_tied_model_play_probability=late_tied), abs=1e-5)
+
+
+def test_demo_late_bootstrap_is_paired_by_match_and_handles_zero_plays():
+    a, b = demo._Match(2), demo._Match(2)
+    # Match A has 2/3 of the steps; no cohort plays at all in tied.
+    a.late[:] = [[[2, 1, .4], [1, 0, .2]], [[2, 1, .6], [1, 0, .3]]]
+    b.late[:] = [[[1, 1, .6], [0, 0, 0]], [[1, 1, .7], [0, 0, 0]]]
+    base, new = demo._bootstrap([a, b], replicas=100)
+    lead = base["late_lead"]
+    assert lead["actual_play_rate"]["value"] == pytest.approx(2 / 3)
+    assert lead["actual_play_rate"]["ci95"] == [.5, 1.]
+    assert lead["model_to_actual_ratio"]["value"] == .5
+    assert lead["model_to_actual_ratio"]["ci95"] == [.4, .6]
+    assert new["late_lead"]["model_play_probability"]["delta_ci95"] == pytest.approx([.1, .1])
+    assert new["late_lead"]["model_to_actual_ratio"]["delta_ci95"] == pytest.approx([.1, .2])
+    tied = base["late_tied"]
+    assert tied["actual_play_rate"]["ci95"] == [0., 0.]
+    assert tied["model_play_probability"]["ci95"] == [.2, .2]
+    assert tied["model_to_actual_ratio"] == dict(value=None, ci95=None, delta=None, delta_ci95=None)
 
 
 def test_demo_chunk_gradient_uses_global_valid_count(monkeypatch, replay_fixture):
@@ -349,6 +414,8 @@ def test_demo_resume_recovers_memory_and_rejects_changed_inputs(
     assert visited == [(2, 0.), (1, 2.), (1, 3.), (1, 4.)]
     metrics = [json.loads(line) for line in (out / "metrics.jsonl").read_text().splitlines()]
     assert [row["step"] for row in metrics] == [0, 2, 3, 4, 5]
+    assert all(row["valid_late_lead_model_play_probability"] is None
+               and row["valid_late_tied_model_play_probability"] is None for row in metrics)
     best = torch.load(out / "best.pt", map_location="cpu", weights_only=True)
     assert best["model_state_dict"]["weight"].item() == 5.
 
@@ -375,8 +442,9 @@ def test_demo_early_stop_persists_after_three_stale_quarters(
     monkeypatch.setattr(demo, "_games", lambda *_: iter([dict(match_id=1, segments=[segment])]))
     validations = []
 
-    def valid_nll(net, *_):
+    def valid_nll(net, path, device, streams, late):
         validations.append(float(net.weight.detach()))
+        late[:] = [[2, 1, .5], [1, 0, .75]]
         return 1., 5  # Ties are non-improvements, even though every update changes weights.
 
     monkeypatch.setattr(demo, "_valid_nll", valid_nll)
@@ -395,6 +463,8 @@ def test_demo_early_stop_persists_after_three_stale_quarters(
     rows = [json.loads(line) for line in metrics.read_text().splitlines()]
     assert len(validations) == 4
     assert [row["step"] for row in rows] == [0, 2, 3, 4]
+    assert [row["valid_late_lead_model_play_probability"] for row in rows] == [.25] * 4
+    assert [row["valid_late_tied_model_play_probability"] for row in rows] == [.75] * 4
     assert [row["stale"] for row in rows[1:]] == [1, 2, 3]
     assert all(not row["improved"] for row in rows[1:])
     assert saved["optimizer"]["state"][0]["step"].item() == saved["updates"] == 3

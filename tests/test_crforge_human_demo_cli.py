@@ -56,7 +56,7 @@ def test_score_cli_batches_real_compressed_shards_without_changing_metrics(tmp_p
             rows, actions, starts, cards = [], [], [], []
             for _ in range(length):
                 current = GameState(
-                    elapsed_s=7. + game_i * 4. + pos * .25, phase=1,
+                    elapsed_s=147. + game_i * 4. + pos * .25, phase=2,
                     own_elixir=5. + game_i + pos * .125, opponent_elixir=ElixirInterval(3., 4.),
                     opponent_cycle=CycleState((), (), None, (), 8, {}, (), ()),
                     hand=(CardSlot(0, "hog_rider", 4, True), CardSlot(1, "knight", 3, True),
@@ -81,7 +81,9 @@ def test_score_cli_batches_real_compressed_shards_without_changing_metrics(tmp_p
                 pos += 1
             segments.append(dict(obs=concatenate_padded_tensor_records(tuple(rows)),
                                  action=torch.tensor(actions), valid=torch.ones(length, dtype=torch.bool),
-                                 start=torch.tensor(starts), cards=cards))
+                                 start=torch.tensor(starts), cards=cards,
+                                 late_lead=torch.full((length,), game_i == 0, dtype=torch.bool),
+                                 late_tied=torch.full((length,), game_i == 1, dtype=torch.bool)))
         games.append(dict(match_id=str(game_i), split="held", segments=segments))
     assert [g["segments"][0]["obs"].groups.mask.shape[1] for g in games] == [1, 2]
     data = tmp_path / "dataset"
@@ -119,3 +121,12 @@ def test_score_cli_batches_real_compressed_shards_without_changing_metrics(tmp_p
                 assert parallel[metric][statistic] == pytest.approx(
                     serial[metric][statistic], abs=1e-3, rel=0,
                 )
+        for cohort, valid_steps in (("late_lead", 4), ("late_tied", 5)):
+            assert parallel[cohort]["valid_steps"] == serial[cohort]["valid_steps"] == valid_steps
+            assert parallel[cohort]["plays"] == serial[cohort]["plays"] == 1
+            assert parallel[cohort]["actual_play_rate"]["value"] == pytest.approx(1 / valid_steps)
+            for metric in ("actual_play_rate", "model_play_probability", "model_to_actual_ratio"):
+                for statistic in ("value", "ci95", "delta", "delta_ci95"):
+                    assert parallel[cohort][metric][statistic] == pytest.approx(
+                        serial[cohort][metric][statistic], abs=1e-3, rel=0,
+                    )

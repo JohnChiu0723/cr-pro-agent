@@ -34,6 +34,8 @@ STREAMS = 32
 REPLAY_CHUNK = 8
 INFERENCE_CHUNK = 32
 METRICS = ("nll", "card_accuracy", "near_mass", "hog_auc")
+LATE_COHORTS = ("late_lead", "late_tied")
+LATE_METRICS = ("actual_play_rate", "model_play_probability", "model_to_actual_ratio")
 MODELS = Path(__file__).resolve().parents[2] / "models"
 VOLATILE_SUMMARY_FIELDS = frozenset({
     "elapsed_seconds", "scan_seconds", "replay_seconds", "replay_worker_seconds",
@@ -114,8 +116,9 @@ def _write_text(path, text):
 
 
 def _slice_segment(segment, first, last):
+    keys = ("action", "start", "valid", "cards", *(key for key in LATE_COHORTS if key in segment))
     return dict(obs=segment["obs"].narrow_batch(first, last - first),
-                **{key: segment[key][first:last] for key in ("action", "start", "valid", "cards")})
+                **{key: segment[key][first:last] for key in keys})
 
 
 def _compatible_obs(obs, config):
@@ -223,8 +226,28 @@ def _inference_batches(path, split, streams):
             yield chunk, _parts(chunk)
 
 
+def _late_totals(segments, valid, step):
+    """Per stream/cohort: valid decisions, demonstration plays, sum of gate probabilities."""
+    width = len(segments)
+    masks = [(j, k, seg[key]) for j, seg in enumerate(segments)
+             for k, key in enumerate(LATE_COHORTS) if key in seg]
+    if not masks:  # Legacy replay shards have no cohort labels.
+        return np.zeros((width, len(LATE_COHORTS), 3))
+    mask = torch.zeros((valid.numel() // width, width, len(LATE_COHORTS)), dtype=torch.bool)
+    for j, k, values in masks:
+        mask[:len(values), j, k] = values
+    # The converter's valid mask already excludes unavailable/locked decisions;
+    # keep the same denominator across policies, including models with P(play)=0.
+    eligible = mask.to(valid.device) & valid.reshape(-1, width, 1)
+    plays = (step.action[:, 0] == GATE_ACT).reshape(-1, width, 1)
+    probability = step.gate[:, GATE_ACT].exp().reshape(-1, width, 1)
+    return torch.stack((eligible.sum(dim=0), (eligible & plays).sum(dim=0),
+                        probability.masked_fill(~eligible, 0.).sum(dim=0, dtype=torch.float64)),
+                       dim=-1).cpu().numpy()
+
+
 @torch.no_grad()
-def _valid_nll(net, path, device, streams=STREAMS):
+def _valid_nll(net, path, device, streams=STREAMS, late_totals=None):
     with autocast(device, True):
         net.refresh_rollout_static_memory()
     total, count = 0., 0
@@ -236,9 +259,19 @@ def _valid_nll(net, path, device, streams=STREAMS):
         value, n = _nll(step, valid)
         total += float(value)
         count += n
+        if late_totals is not None:
+            late_totals += _late_totals(segments, valid, step).sum(axis=0)
     if not count:
         raise ValueError(f"{path}: validation split has no valid decisions")
     return total / count, count
+
+
+def _validation(net, path, device, streams):
+    totals = np.zeros((len(LATE_COHORTS), 3))
+    nll, count = _valid_nll(net, path, device, streams, totals)
+    late = {f"valid_{key}_model_play_probability": float(probability / n) if n else None
+            for key, (n, _, probability) in zip(LATE_COHORTS, totals, strict=True)}
+    return nll, count, late
 
 
 def _report_row(history, path):
@@ -332,10 +365,10 @@ def _train(args, out, data, valid, steps, device, settings):
         _report_row(history, log)
 
     if saved is None:
-        best_nll, n_valid = _valid_nll(net, valid, device, streams)
+        best_nll, n_valid, late = _validation(net, valid, device, streams)
         history = [dict(stage="base", epoch=0, step=0, valid_nll=best_nll, valid_steps=n_valid, improved=True,
                         updates=0, interval_updates=0, weight_delta_l2=0., steps_per_second=None,
-                        cuda_peak_allocated_bytes=None)]
+                        cuda_peak_allocated_bytes=None, **late)]
         save(None)
     del saved
     stops = sorted({(steps * quarter + 3) // 4 for quarter in range(1, 5)})
@@ -377,7 +410,7 @@ def _train(args, out, data, valid, steps, device, settings):
             rate = (cursor - begin) / max(time.perf_counter() - started, 1e-12)
             peak = torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None
             updates += interval_updates
-            nll, n_valid = _valid_nll(net, valid, device, streams)
+            nll, n_valid, late = _validation(net, valid, device, streams)
             improved = nll < best_nll
             stale = 0 if improved else stale + 1
             best_nll = min(best_nll, nll)
@@ -386,7 +419,7 @@ def _train(args, out, data, valid, steps, device, settings):
                                 train_steps=interval_count, valid_nll=nll, valid_steps=n_valid,
                                 improved=improved, stale=stale, updates=updates, interval_updates=interval_updates,
                                 weight_delta_l2=_weight_delta(net, base_weights), steps_per_second=rate,
-                                cuda_peak_allocated_bytes=peak))
+                                cuda_peak_allocated_bytes=peak, **late))
             if cursor == steps:
                 epoch, cursor = epoch + 1, 0
                 save(None)
@@ -421,6 +454,7 @@ class _Match:
         self.counts = np.zeros((policies, 3), dtype=np.int64)
         self.impossible = np.zeros(policies, dtype=np.int64)
         self.timing = [[] for _ in range(policies)]
+        self.late = np.zeros((policies, len(LATE_COHORTS), 3))
 
     def add(self, i, sums, counts, scores, labels, impossible):
         self.sums[i] += sums
@@ -455,6 +489,7 @@ def _bootstrap(matches, replicas=1000):
     sums = np.stack([match.sums for match in matches])
     counts = np.stack([match.counts for match in matches])
     impossible = np.stack([match.impossible for match in matches])
+    late = np.stack([match.late for match in matches])
     aucs = []
     for i in range(sums.shape[1]):
         data = [(x, y, j) for j, match in enumerate(matches) for x, y in match.timing[i] if len(x)]
@@ -470,14 +505,20 @@ def _bootstrap(matches, replicas=1000):
         n = (w * counts).sum(axis=0)
         means = np.divide((w * sums).sum(axis=0), n, out=np.full(n.shape, np.nan), where=n > 0)
         means[(weights[:, None] * impossible).sum(axis=0) > 0, 0] = np.nan
-        return np.column_stack((means, [auc(weights) for auc in aucs]))
+        late_steps, late_plays, late_prob = (w[..., None] * late).sum(axis=0).transpose(2, 0, 1)
+        numerators = np.stack((late_plays, late_prob, late_prob), axis=-1)
+        denominators = np.stack((late_steps, late_steps, late_plays), axis=-1)
+        late_means = np.divide(numerators, denominators, out=np.full_like(numerators, np.nan),
+                               where=denominators > 0)
+        return np.column_stack((means, [auc(weights) for auc in aucs])), late_means
 
     size = len(matches)
-    point = measure(np.ones(size, dtype=np.int64))
+    point, late_point = measure(np.ones(size, dtype=np.int64))
     rng = np.random.default_rng(SEED)
-    samples = np.stack([measure(np.bincount(rng.integers(size, size=size), minlength=size))
-                        for _ in range(replicas)])
-    diffs = samples - samples[:, :1, :]
+    samples, late_samples = map(np.stack, zip(*(
+        measure(np.bincount(rng.integers(size, size=size), minlength=size)) for _ in range(replicas)
+    )))
+    late_totals = late.sum(axis=0)
 
     def interval(values):
         defined = values[np.isfinite(values)]
@@ -486,11 +527,25 @@ def _bootstrap(matches, replicas=1000):
     def finite(x):
         return float(x) if np.isfinite(x) else None
 
-    return [{name: dict(value=finite(point[i, j]),
-                        ci95=interval(samples[:, i, j]) if np.isfinite(point[i, j]) else None,
-                        delta=finite(point[i, j] - point[0, j]),
-                        delta_ci95=interval(diffs[:, i, j]) if np.isfinite(point[i, j] - point[0, j]) else None)
-             for j, name in enumerate(METRICS)} for i in range(sums.shape[1])]
+    def estimate(value, base, draws, base_draws):
+        delta = value - base
+        return dict(value=finite(value), ci95=interval(draws) if np.isfinite(value) else None,
+                    delta=finite(delta),
+                    delta_ci95=interval(draws - base_draws) if np.isfinite(delta) else None)
+
+    reports = []
+    for i in range(sums.shape[1]):
+        report = {name: estimate(point[i, j], point[0, j], samples[:, i, j], samples[:, 0, j])
+                  for j, name in enumerate(METRICS)}
+        for k, cohort in enumerate(LATE_COHORTS):
+            steps, plays, _ = late_totals[i, k]
+            report[cohort] = dict(valid_steps=int(steps), plays=int(plays), **{
+                name: estimate(late_point[i, k, j], late_point[0, k, j],
+                               late_samples[:, i, k, j], late_samples[:, 0, k, j])
+                for j, name in enumerate(LATE_METRICS)
+            })
+        reports.append(report)
+    return reports
 
 
 @torch.no_grad()
@@ -505,7 +560,8 @@ def _score(data, split, nets, device, hog_vocab, streams=STREAMS):
             for part, state in zip(batch, states, strict=True):
                 memory[part.slot] = state
             rows = _score_rows(net, obs, valid, step, hog_vocab)
-            per_policy.append(rows.reshape(-1, len(batch), rows.shape[-1]).cpu().numpy())
+            late = _late_totals(segments, valid, step)
+            per_policy.append((rows.reshape(-1, len(batch), rows.shape[-1]).cpu().numpy(), late))
             del obs, valid, step, rows
         for j, (part, segment) in enumerate(zip(batch, segments, strict=True)):
             # New games are assigned in source order to ascending slot indices.
@@ -516,7 +572,7 @@ def _score(data, split, nets, device, hog_vocab, streams=STREAMS):
                 matches[part.match_id] = match = _Match(len(nets))
             seats += int(part.reset)
             hog_labels = np.array([name == "hog_rider" for name in segment["cards"]], dtype=bool)
-            columns = [rows[:part.length, j] for rows in per_policy]
+            columns = [rows[:part.length, j] for rows, _ in per_policy]
             common_hog = np.logical_and.reduce([col[:, 7].astype(bool) for col in columns])
             labels = hog_labels[common_hog]
             hog_decisions += labels.size
@@ -525,6 +581,7 @@ def _score(data, split, nets, device, hog_vocab, streams=STREAMS):
                 totals = col[:, :7].sum(axis=0)
                 match.add(i, totals[:3], totals[3:6].astype(np.int64),
                           col[common_hog, 8], labels, int(totals[6]))
+                match.late[i] += per_policy[i][1][j]
     return list(matches.values()), (seats, hog_decisions, hog_plays)
 
 
@@ -572,6 +629,7 @@ def score(args) -> int:
                   bootstrap_unit="match_id", bootstrap_replicas=replicas, bootstrap_seed=SEED,
                   matches=len(matches), seats=seats, hog_eligible_steps=hog_decisions, hog_plays=hog_plays,
                   hog_eligibility="valid decision with a legal hog candidate under all scored policies",
+                  late_lead_ratio_minimum=.5,
                   delta_direction="policy minus first policy", policies=rows)
     if split != "held":
         report["warning"] = "Validation smoke only; not held-out evidence."

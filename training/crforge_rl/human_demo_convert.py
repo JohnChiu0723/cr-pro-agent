@@ -10,7 +10,7 @@ from functools import lru_cache
 from hashlib import sha256
 import io
 import json
-from math import ceil, isfinite
+from math import isfinite
 import multiprocessing as mp
 import os
 from pathlib import Path
@@ -41,7 +41,9 @@ _BASE_POLICY = ROOT / "runs/crforge/deck_hog/ppo_v4/block-5.pt"
 _SPLITS = ("train", "valid", "held")
 _DEAL_SEED = 11
 _LEAD = 4
-_LAST = 120 * 20
+_TICKS_PER_SECOND = 20
+_PREFIX_TICKS = 120 * _TICKS_PER_SECOND
+_END_TOLERANCE_TICKS = 3 * _TICKS_PER_SECOND
 _LOST_AFTER = 40
 _LONGEST_DELAY = 3  # decisions, see live_conditions
 _WIDTH, _HEIGHT = 18, 32
@@ -50,7 +52,7 @@ _SEGMENT = 32
 _REPLAY_BATCH = 16  # commit a source in bounded chunks so an interruption loses at most this much
 _SHARD_LIMIT = 500_000_000
 _SHARD_TARGET = 440_000_000
-_VERSION = 4
+_VERSION = 5
 _WAIT_ACTION = (0, 0, 0)
 
 
@@ -173,7 +175,7 @@ def _field(vector, side, name):
     return vector.schema.field(vector.observations[0, side], name)
 
 
-def _trace(vector, pending, sides, last=_LAST, missed=None):
+def _trace(vector, pending, sides, replay_ticks, crowns, missed=None):
     """Run both native seats, storing *pre-action* snapshots only for the selected seats."""
     first_ability = vector.schema.first_ability
     frames = {side: [] for side in sides}
@@ -182,10 +184,20 @@ def _trace(vector, pending, sides, last=_LAST, missed=None):
     # one paid command per decision, and the fixed native play delay preserves FIFO.
     inflight = [deque(), deque()]
     placed = [int(_field(vector, 1 - side, "enemy_play_count")) for side in (0, 1)]
+    given = []  # (tick, event) of every submitted card
+    reasons = []
+    paid_loss = False
 
     def record_missed(reason):
         if missed is not None:
             missed[reason] += 1
+
+    def lose_play(reason):
+        nonlocal paid_loss
+        paid_loss = True
+        record_missed(reason)
+        if reason not in reasons:
+            reasons.append(reason)
 
     def miss_ability(side, event):
         record_missed("lost ability")
@@ -197,24 +209,33 @@ def _trace(vector, pending, sides, last=_LAST, missed=None):
         # The human had decided by then, up to the longest delay earlier: no wait labels from there on.
         return max(0, event.due - _LONGEST_DELAY * DECISION_TICKS)
 
-    def finish(cutoff, truncated):
+    def finish(cutoff, *, native_ended=False):
         # Do not teach waits in a tail whose submitted commands never ran.
         unfinished = [queue[0].tick for queue in inflight if queue]
         if unfinished:
-            if not truncated:
-                record_missed("unconfirmed play at replay end")
+            if native_ended:
+                lose_play("unconfirmed play at replay end")
             cutoff = min(cutoff, *unfinished)
+        if paid_loss:
+            record_missed("lost play")
+        if replay_ticks is not None:
+            cutoff = min(cutoff, replay_ticks)
+        if reasons:
+            cutoff = min(cutoff, _PREFIX_TICKS)
+        # A play decided before the cut but given after it would leave false waits before the cut.
+        waiting = [(float("inf"), event) for queue in pending for event in queue if event.card is not None]
+        for tick, event in sorted(given + waiting, key=lambda item: item[0], reverse=True):
+            if before(event) < cutoff <= tick:
+                cutoff = before(event)
         return (
             {side: [frame for frame in stream if frame.tick < cutoff] for side, stream in frames.items()},
             {side: sorted((item for item in stream if item.tick < cutoff), key=lambda item: item.tick)
              for side, stream in played.items()},
-            truncated,
+            tuple(reasons),
         )
 
     while not vector.dones[0]:
         tick = int(_field(vector, 0, "tick"))
-        if tick >= last:
-            break
         vector.actions.fill(WAIT)
         issued = {}
         if tick % DECISION_TICKS == 0:
@@ -227,7 +248,8 @@ def _trace(vector, pending, sides, last=_LAST, missed=None):
                     if event.card is None and (expired or superseded):
                         miss_ability(side, queue.popleft())
                     elif expired:
-                        return finish(before(event), True)
+                        lose_play("play expired")
+                        return finish(before(event))
                     else:
                         break
             for side in sides:
@@ -253,15 +275,23 @@ def _trace(vector, pending, sides, last=_LAST, missed=None):
                     vector.actions[0, side] = native
                     issued[side] = Executed(tick, native, event.card, event.card_id)
         vector.step()
+        if vector.dones[0] and vector.fault(0):
+            # The failed transition didn't confirm any commands or produce a trustworthy final state.
+            reasons.append("engine fault")
+            record_missed("engine fault")
+            uncertain = [before(event) for queue in pending for event in queue
+                         if event.card is not None and event.due <= tick]
+            return finish(min(tick, *uncertain) if uncertain else tick)
         refused_at = []
         for side, action in issued.items():
             refused = bool(_field(vector, side, "last_refusal"))
             if action.card is not None:
                 if refused:
-                    record_missed("play giving refusal")
+                    lose_play("play giving refusal")
                     refused_at.append(tick)
                     continue
                 inflight[side].append(action)
+                given.append((action.tick, pending[side][0]))
             elif refused:
                 miss_ability(side, pending[side].popleft())
                 continue
@@ -277,20 +307,39 @@ def _trace(vector, pending, sides, last=_LAST, missed=None):
                         played[side].append(action)
             placed[side] = ran
             if _field(vector, side, "last_run_refusal"):
-                record_missed("play run refusal")
+                lose_play("play run refusal")
                 refused_at.append(inflight[side][0].tick if inflight[side] else tick)
         if refused_at:
-            return finish(min(refused_at), True)
-    stop = min(last, int(_field(vector, 0, "tick")))
+            return finish(min(refused_at))
+
+    # Schedule and cap against the raw 20 Hz replay clock, not regulation time_ms.
+    stop = cutoff = int(_field(vector, 0, "tick"))
     for side, queue in enumerate(pending):
         for event in queue:
             if event.card is None and event.due < stop:
                 miss_ability(side, event)
-    blocked = [before(event) for queue in pending for event in queue if event.card is not None and event.due < stop]
-    if blocked:
-        record_missed("play still blocked at replay end")
-        return finish(min(blocked), True)
-    return finish(stop, False)
+    for reason, blocked in (
+        ("play still blocked at replay end", True),
+        ("unsubmitted play at replay end", False),
+    ):
+        uncertain = [before(event) for queue in pending for event in queue
+                     if event.card is not None and (event.due < stop) == blocked]
+        if uncertain:
+            lose_play(reason)
+            cutoff = min(cutoff, *uncertain)
+    info = vector.info(0)
+    if info["truncated"]:
+        reasons.append("native replay truncated")
+    if (info["crowns_0"], info["crowns_1"]) != crowns:
+        reasons.append("crown mismatch")
+    if replay_ticks is None:
+        reasons.append("missing replay duration")
+    elif replay_ticks - stop > _END_TOLERANCE_TICKS + 1e-9:
+        reasons.append("ended more than 3 seconds early")
+    elif stop - replay_ticks > _END_TOLERANCE_TICKS + 1e-9:
+        # Crowns taken after the human game was over say nothing about that game.
+        reasons.append("ended more than 3 seconds late")
+    return finish(cutoff, native_ended=True)
 
 
 @dataclass(frozen=True)
@@ -300,6 +349,17 @@ class Label:
     action: tuple[int, int, int]
     valid: bool
     card: str | None = None
+    late_lead: bool = False
+    late_tied: bool = False
+
+
+def _late_state(schema, row):
+    if (not 145_000 <= schema.field(row, "time_ms") < 180_000 or schema.field(row, "overtime")
+            or min(schema.field(row, f"{side}_king_hp") for side in ("own", "enemy")) <= 0):
+        return False, False
+    own, enemy = (sum(schema.field(row, f"{side}_{lane}_hp") == 0 for lane in ("left", "right"))
+                  for side in ("own", "enemy"))
+    return enemy - own == 1, enemy == own
 
 
 def _candidate_for(event, c, frame, schema):
@@ -343,6 +403,7 @@ def _label_rows(match, names, side, frames, played, delays):
             continue
         v.observations[0, side] = row
         v.masks[0, side] = native_mask
+        late = _late_state(schema, row)
         obs = match.encode(side, names)
         c = obs.candidates
         # Use the first-command PPO legality mask, plus rollout's native lock check.
@@ -352,7 +413,7 @@ def _label_rows(match, names, side, frames, played, delays):
         unlocked = schema.field(row, "play_open_in_ticks") <= 0
         if tick in missing_abilities and (event is None or tick != event.tick):
             adapter.remember_wait()
-            yield Label(tick, obs, _WAIT_ACTION, False)
+            yield Label(tick, obs, _WAIT_ACTION, False, None, *late)
             continue
         if event is not None and tick >= begin:
             candidate, cell, native_ok = _candidate_for(event, c, frame, schema)
@@ -364,17 +425,17 @@ def _label_rows(match, names, side, frames, played, delays):
             if scoreable or tick == event.tick:
                 if candidate is None:
                     adapter.remember_wait()
-                    yield Label(tick, obs, _WAIT_ACTION, False, event.card)
+                    yield Label(tick, obs, _WAIT_ACTION, False, event.card, *late)
                 else:
                     ability = int(c.ability_vocab_id[0, candidate])
                     adapter.remember_action(int(c.visible_card_vocab_id[0, candidate]),
                                             int(c.effective_form[0, candidate]), -1 if ability else cell, ability)
-                    yield Label(tick, obs, (1, candidate, cell), bool(scoreable and not ability), event.card)
+                    yield Label(tick, obs, (1, candidate, cell), bool(scoreable and not ability), event.card, *late)
                 busy_until = event.tick
                 event, begin = next_event()
                 continue
         adapter.remember_wait()
-        yield Label(tick, obs, _WAIT_ACTION, bool(legal.any()) and unlocked)
+        yield Label(tick, obs, _WAIT_ACTION, bool(legal.any()) and unlocked, None, *late)
 
 
 def _segments(rows):
@@ -385,8 +446,10 @@ def _segments(rows):
         start = torch.zeros(len(block), dtype=torch.bool)
         start[0] = offset == 0
         chunks.append(dict(obs=obs, action=torch.tensor([r.action for r in block], dtype=torch.long),
-                           valid=torch.tensor([r.valid for r in block], dtype=torch.bool),
-                           start=start, cards=[r.card for r in block]))
+                            valid=torch.tensor([r.valid for r in block], dtype=torch.bool),
+                            late_lead=torch.tensor([r.late_lead for r in block], dtype=torch.bool),
+                            late_tied=torch.tensor([r.late_tied for r in block], dtype=torch.bool),
+                            start=start, cards=[r.card for r in block]))
     return chunks
 
 
@@ -470,14 +533,10 @@ class _Replayer:
             raise _ReplaySkip("unsupported replay setup") from None
         v = self.vector
         duration = payload.get("replay", {}).get("duration", {}).get("timeline_seconds")
-        last = _LAST
-        if isinstance(duration, (int, float)) and isfinite(duration) and 0 < duration < _LAST / 20:
-            last = ceil(duration * 20)
-        frames, played, truncated = _trace(v, pending, sides, last, missed=counts)
-        if v.fault(0):
-            raise _ReplaySkip("engine fault")
-        if truncated:
-            counts["lost play"] += 1
+        replay_ticks = (duration * _TICKS_PER_SECOND
+                        if isinstance(duration, (int, float)) and isfinite(duration) and duration > 0 else None)
+        crowns = tuple(payload["battle"][side].get("crowns") for side in ("team", "opponent"))
+        frames, played, reasons = _trace(v, pending, sides, replay_ticks, crowns, missed=counts)
 
         # Equivalent inputs to rollout.Match.encode; replay controls the native simulation
         # independently, so only point Match at the buffered pre-command observations.
@@ -500,7 +559,8 @@ class _Replayer:
             if not labels:
                 counts["empty prefix"] += 1
                 continue
-            yield dict(match_id=digest, side=side, split=split, segments=_segments(labels), truncated=truncated,
+            yield dict(match_id=digest, side=side, split=split, segments=_segments(labels), truncated=bool(reasons),
+                        untrustworthy_reasons=reasons,
                        replay_ticks=frames[side][-1].tick,
                        plays=sum(row.card is not None for row in labels),
                        invalid_plays=sum(row.card is not None and not row.valid for row in labels))
@@ -630,7 +690,7 @@ def _run_batch(prefix, out, split, chunk, payloads):
     begun = perf_counter()
     buffered, shards = [], []
     size = 0
-    stats, skips = Counter(), Counter()
+    stats, skips, trust_failures = Counter(), Counter(), Counter()
 
     def flush():
         name = f"{prefix}-{len(shards):02d}.pt"
@@ -648,11 +708,22 @@ def _run_batch(prefix, out, split, chunk, payloads):
             for game in _replayer().replay(payload, digest, sides, split, skips):
                 stats["seats"] += 1
                 stats["truncated"] += int(game["truncated"])
+                reasons = game["untrustworthy_reasons"]
+                stats["full_trustworthy_seats"] += int(not reasons)
+                trust_failures.update(reasons)
                 stats["plays"] += game["plays"]
                 stats["invalid_plays"] += game["invalid_plays"]
+                late_lead_steps = 0
                 for seg in game["segments"]:
                     stats["steps"] += len(seg["cards"])
                     stats["valid_steps"] += int(seg["valid"].sum())
+                    lead = seg["late_lead"]
+                    late_lead_steps += int(lead.sum())
+                    stats["late_lead_valid_steps"] += int((lead & seg["valid"]).sum())
+                    stats["late_lead_plays"] += sum(in_lead and card is not None
+                                                    for in_lead, card in zip(lead.tolist(), seg["cards"], strict=True))
+                stats["late_lead_steps"] += late_lead_steps
+                stats["late_lead_seats"] += int(late_lead_steps > 0)
                 packed = _pack_game(game)
                 estimate = sum(_tensor_bytes(s["obs"]) + _tensor_bytes(s["action"]) + 16_384
                                for s in packed["segments"])
@@ -665,7 +736,7 @@ def _run_batch(prefix, out, split, chunk, payloads):
             skips[str(exc)] += len(sides)
     if buffered:
         flush()
-    return {"shards": shards, "stats": dict(stats), "skipped": dict(skips),
+    return {"shards": shards, "stats": dict(stats), "skipped": dict(skips), "untrustworthy_reasons": dict(trust_failures),
             "replay_worker_seconds": perf_counter() - begun}
 
 
@@ -704,13 +775,16 @@ def convert(args) -> int:
         with ProcessPoolExecutor(max_workers=min(workers, len(jobs)), mp_context=mp.get_context("spawn")) as pool:
             results = list(pool.map(_run_source, jobs))
     replay_seconds = perf_counter() - replay_start
-    totals = Counter(dict.fromkeys(("seats", "truncated", "steps", "plays", "invalid_plays", "valid_steps"), 0))
-    skips = Counter()
+    totals = Counter(dict.fromkeys(("seats", "truncated", "steps", "plays", "invalid_plays", "valid_steps",
+                                   "full_trustworthy_seats", "late_lead_steps", "late_lead_valid_steps",
+                                   "late_lead_plays", "late_lead_seats"), 0))
+    skips, trust_failures = Counter(), Counter()
     shards, num_bytes, worker_seconds = [], 0, 0.
     for source in results:
         for batch in source:
             totals.update(batch["stats"])
             skips.update(batch["skipped"])
+            trust_failures.update(batch["untrustworthy_reasons"])
             worker_seconds += batch["replay_worker_seconds"]
             for name, size in batch["shards"]:
                 shards.append(name)
@@ -723,7 +797,9 @@ def convert(args) -> int:
                 and previous["replay_worker_seconds"] == worker_seconds):
             return 0
     summary = dict(totals) | {
-        "split": split, "eligible": plan["eligible"], "sampled_seats": plan["sampled"],
+        "version": _VERSION, "split": split, "eligible": plan["eligible"], "sampled_seats": plan["sampled"],
+        "full_trustworthy_fraction": totals["full_trustworthy_seats"] / totals["seats"] if totals["seats"] else 0.,
+        "untrustworthy_reasons": dict(trust_failures),
         "elapsed_seconds": elapsed, "scan_seconds": plan["scan_seconds"], "replay_seconds": replay_seconds,
         "replay_worker_seconds": worker_seconds,
         "seats_per_worker_second": totals["seats"] / worker_seconds if worker_seconds else 0.,
