@@ -23,9 +23,8 @@ for _stream in (sys.stdout, sys.stderr):
             pass
 
 WINDOW_TITLE = "Android Device"
-DETECTOR_REL = Path("runs") / "detector_real" / "detector_v7.pt"
-# 只用來認上面那份沒學過的新卡，見 SupplementedDetector。
-EXTRA_DETECTOR_REL = Path("runs") / "detector_real" / "detector_v3_new_units.pt"
+# 第 8 版起 270 類全在同一份，不再另外配補充權重。
+DETECTOR_REL = Path("runs") / "detector_real" / "detector_v8.pt"
 DEFAULT_POLICY_WEIGHTS = "models/firstlight/everlight.pt"
 TRAIN_OUT = Path("runs") / "crforge" / "lookahead_v1"
 # 專練一副牌的成果；實戰認出是那副牌時改用這裡的版本。
@@ -222,8 +221,6 @@ def build_run_live_command(
         command += ["--driver", "mumu"]
     if (root_path / DETECTOR_REL).is_file():
         command += ["--detector", DETECTOR_REL.as_posix()]
-        if (root_path / EXTRA_DETECTOR_REL).is_file():
-            command += ["--extra-detector", EXTRA_DETECTOR_REL.as_posix()]
     command += [
         "--firstlight-weights",
         policy_weights_arg(config),

@@ -285,7 +285,14 @@ class AutoBattle:
             if not told:
                 told = True
                 print(f"記憶體剩 {ram:.1f} GB、顯示卡 {vram:.1f} GB，先等別的程式釋放再開下一場。", flush=True)
-            self.sleep(5)
+            self.pause(5)
+
+    def pause(self, seconds: float) -> None:
+        """等待時也常看緊急停止：它要連續看到兩次才算，隔太久看一次會漏掉。"""
+        for _ in range(round(seconds * 10)):
+            self.sleep(0.1)
+            if self.emergency():
+                raise StopRun("使用者按了緊急停止")
 
     def wait_for_idle(self, timeout_s: float = 7200.0) -> None:
         """有人在用遊戲時不搶。停在大廳連續 idle_s 秒沒換過畫面，才當作沒人在用。"""
@@ -305,7 +312,7 @@ class AutoBattle:
             elif self.clock() - since >= self.idle_s:
                 self.navigator.reset()
                 return
-            self.sleep(1)
+            self.pause(1)
         raise StopRun(f"等了 {timeout_s / 60:.0f} 分鐘，遊戲一直沒有停在大廳")
 
     def play_one(self) -> None:

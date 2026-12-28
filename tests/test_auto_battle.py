@@ -12,6 +12,7 @@ sys.path.insert(0, str(ROOT / "scripts"))
 
 import auto_battle  # noqa: E402
 from cr_agent.loop.game_recovery import PACKAGE, GameControl, RecoveryError  # noqa: E402
+from cr_agent.exec.input_driver import EmergencyStop  # noqa: E402
 from cr_agent.loop.match_nav import (  # noqa: E402
     ACCOUNT_PATCH, ASSETS, CHEST_FLOOR, LIKE_CHEST, PAGE_PATCHES, TAPS, Navigator, PageReader,
 )
@@ -425,3 +426,17 @@ def test_a_fixed_model_and_deck_replace_the_followed_training():
     assert command[command.index("--firstlight-weights") + 1] == "hog.pt"
     assert command.count("--deck") == 1 and command[command.index("--deck") + 1] == "b,c"
     assert command[command.index("--evolutions") + 1] == "b"
+
+
+def test_a_one_second_press_stops_the_memory_wait():
+    """F12 按住一秒就要停得下來；以前每五秒才看一次，會漏掉。"""
+    now = [0.0]
+    runner = auto_battle.AutoBattle.__new__(auto_battle.AutoBattle)
+    runner.clock = lambda: now[0]
+    runner.sleep = lambda s: now.__setitem__(0, now[0] + s)
+    runner.memory = lambda: (0.0, 0.0, 0.0)
+    runner.out = Path("no-such-folder")
+    runner.emergency = EmergencyStop(lambda: "F12" if 2.1 <= now[0] <= 3.1 else None, clock=runner.clock)
+    with pytest.raises(auto_battle.StopRun, match="緊急停止"):
+        runner.wait_for_memory()
+    assert now[0] < 4

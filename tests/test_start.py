@@ -35,10 +35,9 @@ def _repo_layout(tmp_path: Path, *, detector: bool = False) -> Path:
     (tmp_path / "configs").mkdir(parents=True, exist_ok=True)
     (tmp_path / "configs" / "cards.yaml").write_text(CARDS.read_text(encoding="utf-8"), encoding="utf-8")
     if detector:
-        target = tmp_path / "runs" / "detector_real" / "detector_v7.pt"
+        target = tmp_path / "runs" / "detector_real" / "detector_v8.pt"
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(b"dummy")
-        target.with_name("detector_v3_new_units.pt").write_bytes(b"dummy")
     return tmp_path
 
 
@@ -106,8 +105,8 @@ def test_run_live_command_composition_with_detector_deck_and_metrics(tmp_path):
     assert command[command.index("--window-title") + 1] == "Android Device"
     assert command[command.index("--capture") + 1] == "mumu"
     assert command[command.index("--driver") + 1] == "mumu"
-    assert command[command.index("--detector") + 1] == "runs/detector_real/detector_v7.pt"
-    assert command[command.index("--extra-detector") + 1] == "runs/detector_real/detector_v3_new_units.pt"
+    assert command[command.index("--detector") + 1] == "runs/detector_real/detector_v8.pt"
+    assert "--extra-detector" not in command
     assert command[command.index("--firstlight-weights") + 1] == "runs/custom/policy.pt"
     assert command[command.index("--temperature") + 1] == "0.5"
     assert command[command.index("--deck") + 1] == ",".join(DECK)
