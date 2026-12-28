@@ -287,20 +287,27 @@ def export_policy(net, target):
 
 
 def save_training(path, net, critic, policy_opt, critic_opt, iteration, settings, *, export=None,
-                  policy_step=0, kl_coef=None):
-    atomic_save({
+                  policy_step=0, kl_coef=None, drift_stop=None):
+    payload = {
         "version": 1, "model_state_dict": cpu_state(net), "critic": cpu_state(critic),
         "policy_optimizer": policy_opt.state_dict(), "critic_optimizer": critic_opt.state_dict(),
         "iteration": iteration, "settings": settings, "policy_step": int(policy_step), "kl_coef": kl_coef,
         "torch_rng": torch.get_rng_state(),
-    }, path)
+    }
+    if drift_stop is not None:
+        payload["drift_stop"] = drift_stop
+    atomic_save(payload, path)
     if export is not None:
         export_policy(net, export)
 
 
-def save_critic(path, critic, critic_opt, iteration):
+def save_critic(path, critic, critic_opt, iteration, *, drift_stop=None):
     """Update the critic and the counter in a training checkpoint. Its policy stays."""
     payload = torch.load(path, map_location="cpu", weights_only=True)
+    if drift_stop is not None:
+        payload["drift_stop"] = drift_stop
+    else:
+        payload.pop("drift_stop", None)
     atomic_save(payload | {"critic": cpu_state(critic), "critic_optimizer": critic_opt.state_dict(),
                            "iteration": iteration, "torch_rng": torch.get_rng_state()}, path)
 

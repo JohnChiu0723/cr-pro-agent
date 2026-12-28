@@ -320,9 +320,11 @@ class Match:
         self.pending = None
         self.late = self.was_kept = self.taken_up = False
         self.full = self.full_wait = self.steps = self.chosen = 0
+        self.elixir_at_play_sum = 0.
         self.game_index += 1
 
-    KEPT = ("kind", "snapshot", "seat", "levels", "tower_scales", "full_view", "own_deck", "other_deck", "buttons", "style")
+    KEPT = ("kind", "snapshot", "seat", "levels", "tower_scales", "full_view", "own_deck", "other_deck",
+            "buttons", "style", "elixir_at_play_sum")
 
     def leads_late(self) -> bool:
         """Whether the learner is one side tower ahead near the end of regular time."""
@@ -532,6 +534,7 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
     rows_by_stream = [[] for _ in matches]
     segments = [[] for _ in matches]
     games, fault_decks, timing = [], [], defaultdict(float)
+    elixir_at_play_sum, elixir_at_play_count = 0., 0
     if deck_counts is None:
         deck_counts = Counter()
     resolver = {"plain": CleanFeatures, "units": UnitFeatures}[settings.get("critic", "plain")](matches[0].vector)
@@ -710,9 +713,11 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
             vector, side = m.vector, m.seat
             features, phi = resolver(vector, side, vector.info(0), settings)
             rows = rows_by_stream[i]
+            schema = vector.schema
+            own = vector.observations[0, side]
+            elixir = schema.field(own, "elixir")
             if j is not None:
-                own = vector.observations[0, side]
-                full = vector.schema.field(own, "elixir") >= vector.max_elixir * vector.schema.scales["elixir_scale"]
+                full = elixir >= vector.max_elixir * schema.scales["elixir_scale"]
                 wait = vector.actions[0, side] == WAIT
                 m.full += int(full)
                 m.full_wait += int(full and wait)
@@ -731,10 +736,17 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                 m.start = False
             decision = m.pending
             give(vector, m.reactions)
+            # Queued cards can execute on WAIT. Use the pre-cost gauge for the
+            # step in which the opposite seat's accepted-play counter advances.
+            before_plays = schema.field(vector.observations[0, 1 - side], "enemy_play_count")
             vector.step()
             info = vector.info(0)
             broken = bool(info["fault"] or info["truncated"])
             m.done = broken or bool(vector.dones[0])
+            if not broken:
+                plays = schema.field(vector.observations[0, 1 - side], "enemy_play_count")
+                if plays > before_plays:
+                    m.elixir_at_play_sum += float(elixir) * int(plays - before_plays) / schema.scales["elixir_scale"]
             if view and i == 0:
                 view.send(m, iteration)
             terminal = None
@@ -757,8 +769,6 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                 after = 0.
                 decision.valid = False
             elif m.done:
-                # The other seat's enemy_play_count counts accepted, executed plays.
-                plays = vector.schema.field(vector.observations[0, 1 - side], "enemy_play_count")
                 winner = info["winner"]
                 if winner not in (side, 1 - side, vector.schema.winner_draw):
                     raise RuntimeError(f"unrecognized terminal result {info}")
@@ -769,6 +779,10 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                 games.append(("late_lead" if m.late else m.kind if m.style == SELF else m.style,
                               "win" if won else "draw" if draw else "loss", plays, m.full, m.full_wait, answers,
                               m.steps, m.chosen))
+                # Like plays_per_game, count only completed games, including
+                # the inherited prefix when a kept battle is taken up again.
+                elixir_at_play_sum += m.elixir_at_play_sum
+                elixir_at_play_count += int(plays)
                 after = 0.
             else:
                 _, after = resolver(vector, side, info, settings)
@@ -787,6 +801,7 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                 resolver(m.vector, m.seat, m.vector.info(0), settings)[0]}
                for m, seq in zip(matches, segments, strict=True)]
     return {"streams": streams, "games": games, "fault_decks": fault_decks,
+            "elixir_at_play_sum": elixir_at_play_sum, "elixir_at_play_count": elixir_at_play_count,
             "timing": dict(timing),
             "decisions": sum(limits), "full_counts": dict(counts), "mask_stats": vars(mask_stats),
             "seconds": perf_counter() - start, "rss_bytes": process_rss(),

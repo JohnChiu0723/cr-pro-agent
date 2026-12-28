@@ -23,6 +23,7 @@ from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import mean
 from types import SimpleNamespace
 from multiprocessing import get_context
 
@@ -177,6 +178,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--kl-target", type=float, default=DEFAULTS["kl_target"],
                         help="hold the divergence from --base near this value by adjusting the KL weight every "
                              "iteration, from --kl-initial and never under --kl-min (0: follow the schedule)")
+    parser.add_argument("--drift-stop", nargs=4, type=float, metavar=("GATE_LOW", "GATE_HIGH", "ELIXIR_DROP", "KL_MAX"),
+                        help="stop on five-round metric drift from round 20 onward (default: off)")
     parser.add_argument("--decisions-per-actor", type=int, default=DEFAULTS["decisions_per_actor"])
     parser.add_argument("--sequence-length", type=int, default=DEFAULTS["sequence_length"])
     parser.add_argument("--gamma", type=float, default=DEFAULTS["gamma"])
@@ -258,6 +261,8 @@ def _build_settings(args: argparse.Namespace) -> dict:
         "resume": args.resume,
         "out": str(args.out.resolve()) if args.out is not None else None,
     }
+    if args.drift_stop is not None:
+        settings["drift_stop"] = args.drift_stop
     return settings
 
 
@@ -759,6 +764,8 @@ def _train_policy(net, policy_opt, segments: list[dict], settings: dict,
 
 def _aggregate_payloads(payloads: list[dict]) -> dict:
     total_decisions = sum(p["decisions"] for p in payloads)
+    elixir_sum = sum(p.get("elixir_at_play_sum", 0.0) for p in payloads)
+    elixir_count = sum(p.get("elixir_at_play_count", 0) for p in payloads)
     timing = {}
     games = []
     full = full_wait = full_legal = full_legal_gate_sum = 0.0
@@ -814,6 +821,7 @@ def _aggregate_payloads(payloads: list[dict]) -> dict:
         "draws": draws,
         "opponent_results": {k: dict(v) for k, v in sorted(opponent.items())},
         "plays_per_game": total_plays / len(games) if games else None,
+        "elixir_at_play_mean": elixir_sum / elixir_count if elixir_count else None,
         # The opponent must play too, or the learner practises against nobody.
         "opponent_plays_per_game": sum(answers) / len(answers) if answers else None,
         "opponent_fewest_plays": answers[0] if answers else None,
@@ -839,6 +847,31 @@ def _aggregate_payloads(payloads: list[dict]) -> dict:
         "vram_allocated_max": max((v for v in allocated if v is not None), default=None),
         "vram_reserved_max": max((v for v in reserved if v is not None), default=None),
     }
+
+
+def _drift_stop_reason(rounds: list[dict[str, float | None]], limits: list[float] | None) -> str | None:
+    """Evaluate completed rounds of this run, including same-run resumed rounds."""
+    if limits is None or len(rounds) < 20:
+        return None
+
+    def average(window, key):
+        values = [row.get(key) for row in window]
+        return None if any(value is None or not math.isfinite(value) for value in values) else mean(values)
+
+    gate_low, gate_high, elixir_drop, kl_max = limits
+    recent = rounds[-5:]
+    gate = average(recent, "gate_prob_mean")
+    if gate is not None and not gate_low <= gate <= gate_high:
+        return f"gate_prob_mean five-round mean {gate:.6g} outside [{gate_low:.6g}, {gate_high:.6g}]"
+    elixir = average(recent, "elixir_at_play_mean")
+    baseline = average(rounds[15:20], "elixir_at_play_mean")
+    if elixir is not None and baseline is not None and elixir < baseline - elixir_drop:
+        return (f"elixir_at_play_mean five-round mean {elixir:.6g} fell more than {elixir_drop:.6g} "
+                f"below baseline {baseline:.6g}")
+    kl = average(recent, "reference_kl")
+    if kl is not None and kl > kl_max:
+        return f"reference_kl five-round mean {kl:.6g} exceeds {kl_max:.6g}"
+    return None
 
 
 def _snapshot_list(out: Path) -> list[Path]:
@@ -893,6 +926,10 @@ def run(settings: dict) -> int:
     start_iteration = settings["start_iteration"]
     policy_step = 0
     kl_coef = settings["kl_initial"] if settings["kl_target"] > 0 else None
+    drift_limits = settings.get("drift_stop")
+    drift_rounds = []
+    if drift_limits is not None:
+        drift_out = str(out.resolve())
     if settings["resume"] and (out / "latest.pt").is_file():
         payload = load_training(out / "latest.pt", None if pool else net, critic, None if pool else policy_opt, critic_opt,
                                 expected_base=settings["base"], expected_trainable=settings["trainable"])
@@ -900,6 +937,11 @@ def run(settings: dict) -> int:
         policy_step = int(payload.get("policy_step", 0))
         if kl_coef is not None and payload.get("kl_coef") is not None:
             kl_coef = payload["kl_coef"]
+        if drift_limits is not None:
+            drift_state = payload.get("drift_stop", {})
+            if (drift_state.get("started") and drift_state.get("out") == drift_out
+                    and drift_state.get("iteration") == payload["iteration"]):
+                drift_rounds = drift_state["rounds"]
         for group in policy_opt.param_groups:
             group["eps"] = ADAM_EPS
             group["lr"] = policy_lr_at(settings["policy_lr"], policy_step)
@@ -921,6 +963,13 @@ def run(settings: dict) -> int:
     current_path = out / "current.pt"
     interrupted = False
     iteration = start_iteration - 1
+
+    def drift_checkpoint():
+        if drift_limits is None:
+            return {}
+        return {"drift_stop": {"out": drift_out, "started": bool(drift_rounds),
+                               "iteration": iteration, "rounds": drift_rounds}}
+
     try:
         _wait_ready(actors, READY_TIMEOUT)
         print(f"[train] {settings['actors']} actor(s) ready", file=sys.stderr, flush=True)
@@ -996,13 +1045,26 @@ def run(settings: dict) -> int:
                           f"{policy['ratio_mean']:.4f} exceeds 0.02 (bf16 batch-size error?)",
                           file=sys.stderr, flush=True)
 
+            drift_reason = None
+            if drift_limits is not None:
+                drift_rounds.append({
+                    "gate_prob_mean": gate_prob,
+                    "elixir_at_play_mean": agg["elixir_at_play_mean"],
+                    "reference_kl": policy.get("reference_kl"),
+                })
+                drift_reason = _drift_stop_reason(drift_rounds, drift_limits)
+
             started = time.monotonic()
             if pool:
-                save_critic(out / "latest.pt", critic, critic_opt, iteration)
+                save_critic(out / "latest.pt", critic, critic_opt, iteration, **drift_checkpoint())
+                if drift_reason is not None:
+                    # Export the fixed policy actually played; the resumable PPO
+                    # policy and optimizer in latest.pt remain untouched.
+                    export_policy(net, out / "policy.pt")
             else:
                 save_training(out / "latest.pt", net, critic, policy_opt, critic_opt,
                               iteration, settings, export=out / "policy.pt", policy_step=policy_step,
-                              kl_coef=kl_coef)
+                              kl_coef=kl_coef, **drift_checkpoint())
             stage["save"] = time.monotonic() - started
 
             started = time.monotonic()
@@ -1061,6 +1123,8 @@ def run(settings: dict) -> int:
                 "fault_cards": agg["fault_cards"],
                 "opponent_results": agg["opponent_results"],
                 "plays_per_game": agg["plays_per_game"],
+                "elixir_at_play_mean": agg["elixir_at_play_mean"],
+                "drift_stop": drift_reason,
                 "opponent_plays_per_game": agg["opponent_plays_per_game"],
                 "opponent_fewest_plays": agg["opponent_fewest_plays"],
                 "full_elixir_wait_by_start": agg["full_elixir_wait_by_start"],
@@ -1087,9 +1151,12 @@ def run(settings: dict) -> int:
             print(f"[train] iteration {iteration}: {agg['decisions']} decisions, "
                   f"{agg['decisions'] / wall_seconds:.1f} dec/s, "
                   f"critic_loss={critic_loss:.4f}"
-                  + (f", approx_kl={policy.get('approx_kl')}, post_update_kl="
-                     f"{post.get('approx_kl')}" if record_policy else ""),
+                   + (f", approx_kl={policy.get('approx_kl')}, post_update_kl="
+                      f"{post.get('approx_kl')}" if record_policy else ""),
                   file=sys.stderr, flush=True)
+            if drift_reason is not None:
+                print(f"[train] drift stop: {drift_reason}", file=sys.stderr, flush=True)
+                return 3
     except KeyboardInterrupt:
         interrupted = True
         print("[train] interrupted; saving checkpoint before exit", file=sys.stderr, flush=True)
@@ -1097,7 +1164,7 @@ def run(settings: dict) -> int:
             if not pool:
                 save_training(out / "latest.pt", net, critic, policy_opt, critic_opt,
                               iteration, settings, export=out / "policy.pt", policy_step=policy_step,
-                              kl_coef=kl_coef)
+                              kl_coef=kl_coef, **drift_checkpoint())
         except Exception as exc:  # noqa: BLE001
             print(f"[train] checkpoint on interrupt failed: {exc}", file=sys.stderr, flush=True)
     finally:
@@ -1112,6 +1179,10 @@ def main(argv: list[str] | None = None) -> int:
     full_speed()
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.drift_stop is not None:
+        low, high, drop, kl_max = args.drift_stop
+        if not all(map(math.isfinite, args.drift_stop)) or not (low < high and drop > 0 and kl_max > 0):
+            parser.error("--drift-stop needs four finite numbers with GATE_LOW < GATE_HIGH, ELIXIR_DROP > 0 and KL_MAX > 0")
     if not args.base.is_file():
         parser.error(f"--base must be a local file: {args.base}")
     if args.anchor and (not args.anchor.is_file() or args.actor_device != "server"):
