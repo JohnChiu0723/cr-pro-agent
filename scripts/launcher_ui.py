@@ -429,7 +429,7 @@ class Launcher:
             pid = self.trainer()
             own = self.active("train") or self.owned_train()
             training.update(running=bool(pid or own), owned=bool(own), job=self.job_view(own) if own else None)
-            detector = next((p for p in (start.DETECTOR_REL, Path("models/detector.engine"), Path("models/detector.pt"))
+            detector = start.detector_in_use(self.root) or next((p for p in (Path("models/detector.engine"), Path("models/detector.pt"))
                              if (self.root / p).is_file()), Path("models/detector.pt"))
             policy = start.policy_weights_arg(self.play_config(config))
             with_name = re.compile(r"(?:mumuplayer|mumunxdevice|mumuvmmheadless|mumuheadless|nemuplayer)\.exe\b", re.I)
@@ -641,8 +641,8 @@ class Launcher:
             "--checkpoint-root", out.as_posix(), "--capture", "mumu", "--driver", "mumu", "--manual-lobby",
             "--window", start.WINDOW_TITLE,
         ]
-        if (self.root / start.DETECTOR_REL).is_file():
-            cmd += ["--detector", start.DETECTOR_REL.as_posix()]
+        if (detector := start.detector_in_use(self.root)) is not None:
+            cmd += ["--detector", detector.as_posix()]
         if deck := self.config()["deck"]:
             cmd += ["--deck", ",".join(deck)]
         return {"job": self.launch(name, cmd, job_id=job_id)}

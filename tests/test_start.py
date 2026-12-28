@@ -397,3 +397,16 @@ def test_run_live_prints_actual_firstlight_weights_path(monkeypatch, capsys, tmp
     assert policy is fake_policy
     output = capsys.readouterr().out
     assert f"決策 FirstLightPolicy {explicit} 純模型" in output
+
+
+def test_launcher_and_worktrees_read_the_same_chosen_detector(tmp_path):
+    folder = tmp_path / "runs" / "detector_real"
+    folder.mkdir(parents=True)
+    tree = tmp_path / ".claude" / "worktrees" / "some-tree"
+    tree.mkdir(parents=True)
+    (folder / "current.json").write_text('{"detector": "detector_v9.pt"}', encoding="utf-8")
+    with pytest.raises(FileNotFoundError):
+        start.detector_in_use(tmp_path)
+    (folder / "detector_v9.pt").write_bytes(b"x")
+    assert start.detector_in_use(tmp_path).as_posix() == "runs/detector_real/detector_v9.pt"
+    assert start.detector_in_use(tree) == folder.resolve() / "detector_v9.pt"

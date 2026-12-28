@@ -24,6 +24,8 @@ for _stream in (sys.stdout, sys.stderr):
 
 WINDOW_TITLE = "Android Device"
 # 第 8 版起 270 類全在同一份，不再另外配補充權重。
+# 現用的辨識版本寫在主資料夾的這個檔，自動對戰（工作樹）和「啟動」都讀它；換版只改這裡。
+DETECTOR_IN_USE = Path("runs") / "detector_real" / "current.json"
 DETECTOR_REL = Path("runs") / "detector_real" / "detector_v8.pt"
 DEFAULT_POLICY_WEIGHTS = "models/firstlight/everlight.pt"
 TRAIN_OUT = Path("runs") / "crforge" / "lookahead_v1"
@@ -35,6 +37,21 @@ STAGE_NAMES = {
     "fit-value": "更新局面評分", "eval-best": "和目前最佳模型驗收",
     "eval-base": "和起始模型驗收",
 }
+
+
+def detector_in_use(root: Path = ROOT) -> Path | None:
+    """現用的辨識權重。指定的檔案不見就直接報錯，不默默換成別的版本。"""
+    root = Path(root).resolve()
+    main = root.parents[2] if root.parent.name == "worktrees" and root.parents[1].name == ".claude" else root
+    chosen = main / DETECTOR_IN_USE
+    if chosen.is_file():
+        path = chosen.parent / json.loads(chosen.read_text(encoding="utf-8"))["detector"]
+        if not path.is_file():
+            raise FileNotFoundError(f"{chosen} 指定的辨識權重不存在：{path}")
+        return path.relative_to(root) if main == root else path
+    return DETECTOR_REL if (root / DETECTOR_REL).is_file() else None
+
+
 DEFAULT_PLAY_CONFIG = {"policy_weights": None, "temperature": 0.0, "deck": None}
 PLAY_TIP = "請先在遊戲內自行進入訓練營或好友對戰（程式不會自己按大廳按鈕）。按 Ctrl+C 可停止。"
 EVAL_FILE_RE = re.compile(r"^eval-(best|base)-(\d+)\.json$")
@@ -219,8 +236,9 @@ def build_run_live_command(
     ]
     if mode == "live":
         command += ["--driver", "mumu"]
-    if (root_path / DETECTOR_REL).is_file():
-        command += ["--detector", DETECTOR_REL.as_posix()]
+    detector = detector_in_use(root_path)
+    if detector is not None:
+        command += ["--detector", detector.as_posix()]
     command += [
         "--firstlight-weights",
         policy_weights_arg(config),
