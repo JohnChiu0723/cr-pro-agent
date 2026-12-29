@@ -230,3 +230,70 @@ def test_auto_deck_starts_over_when_the_deck_changed(tmp_path):
         assert reader.deck == DECK
         assert reader.identify(other) == "hog_rider"
     assert reader.deck == ()
+
+
+HOG = ("hog_rider", "skeletons", "cannon", "zap", "fireball", "electro_spirit", "musketeer", "valkyrie")
+
+
+def _in_use(main, **changes):
+    from cr_agent.policy.trained_model import LIVE_MODELS, file_id
+
+    folder = main / "runs/crforge/deck_hog/live"
+    _adopt(folder, 1)
+    (folder / "state.json").write_text(json.dumps({"best_round": 1, "deck": HOG}), encoding="utf-8")
+    entry = {"folder": "runs/crforge/deck_hog/live", "sha256": file_id(folder / "round-1/policy.pt"),
+             "full_view": True, "lead_tower_up": True, **changes}
+    (main / LIVE_MODELS).write_text(json.dumps({"models": [entry]}), encoding="utf-8")
+    return folder / "round-1/policy.pt"
+
+
+def _loaded(run_live, monkeypatch, root, command, deck):
+    """照 run_live.main 的順序決定載入哪個檔、開哪些選項。"""
+    from cr_agent.policy.trained_model import live_models
+
+    args = run_live.build_parser().parse_args(command[command.index("scripts/run_live.py") + 1:])
+    args.live_models = live_models(root)
+    out = training_for(deck, root / args.follow_training, args.deck_training and root / args.deck_training,
+                       args.live_models if args.deck_training else ())
+    path = read_adopted(out).path
+    seen = {}
+    monkeypatch.setattr(run_live.FirstLightPolicy, "load", lambda path, **kw: seen.update(kw))
+    run_live.load_firstlight(path, args, None)
+    return path, run_live.sees_all(path, args), seen["lead_tower_up"], args.temperature
+
+
+def test_launcher_and_auto_battle_play_the_same_version_with_the_same_options(tmp_path, monkeypatch):
+    start, run_live, auto = _script("start"), _script("run_live"), _script("auto_battle")
+    main, tree = tmp_path, tmp_path / ".claude/worktrees/work"
+    for root in (main, tree):
+        _adopt(root / start.TRAIN_OUT, 2)
+        (root / start.TRAIN_OUT / "round-2/policy.pt").write_bytes(b"general")
+    weights = _in_use(main)
+    config = {"policy_weights": "best", "temperature": 1.0, "deck": None}
+    launcher = start.build_run_live_command(config, "live", root=main)
+    battle = auto.child_command(start.build_run_live_command(config, "live", root=tree), tmp_path / "out")
+    for deck, expected in ((HOG, (True, True)), (DECK, (False, False))):
+        one, two = _loaded(run_live, monkeypatch, main, launcher, deck), _loaded(run_live, monkeypatch, tree, battle, deck)
+        assert one[1:] == two[1:] == (*expected, 1.0)
+        assert one[0].read_bytes() == two[0].read_bytes()
+        assert (one[0] == two[0] == weights) is (deck == HOG)
+    # 關掉：改一個值，兩邊都關。
+    _in_use(main, lead_tower_up=False)
+    assert not _loaded(run_live, monkeypatch, main, launcher, HOG)[2] and not _loaded(run_live, monkeypatch, tree, battle, HOG)[2]
+    # 明確指定別的訓練目錄時，不換成現用版本。
+    pinned = auto.child_command(start.build_run_live_command(config, "live", root=tree), tmp_path / "out", tree / start.TRAIN_OUT)
+    assert _loaded(run_live, monkeypatch, tree, pinned, HOG)[0] != weights
+
+
+def test_a_missing_or_changed_version_in_use_is_an_error(tmp_path):
+    from cr_agent.policy.trained_model import live_models
+
+    assert live_models(tmp_path) == []
+    weights = _in_use(tmp_path)
+    assert len(live_models(tmp_path)) == 1
+    weights.write_bytes(b"other")
+    with pytest.raises(ValueError):
+        live_models(tmp_path)
+    weights.unlink()
+    with pytest.raises(FileNotFoundError):
+        live_models(tmp_path)

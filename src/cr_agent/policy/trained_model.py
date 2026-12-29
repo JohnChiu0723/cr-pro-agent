@@ -14,7 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 POLL_S = 5.0
-LIVE_OPTIONS = Path("runs") / "crforge" / "live_options.json"
+LIVE_MODELS = Path("runs") / "crforge" / "live_models.json"
 
 
 @dataclass(frozen=True)
@@ -53,12 +53,15 @@ def read_adopted(out: str | Path) -> TrainedModel | None:
     return TrainedModel(number, path, win_rate, card_level)
 
 
-def training_for(deck, general: str | Path, special: str | Path | None) -> Path:
-    """這副牌有專練的版本就用專練的目錄，否則用通用的。專練目錄的 state.json 用 deck 寫明是哪 8 張。"""
-    if special is not None and deck and read_adopted(special) is not None:
-        trained_deck = json.loads((Path(special) / "state.json").read_text(encoding="utf-8")).get("deck") or ()
-        if set(trained_deck) == set(deck):
-            return Path(special)
+def _deck_of(folder: str | Path) -> set[str]:
+    return set(json.loads((Path(folder) / "state.json").read_text(encoding="utf-8")).get("deck") or ())
+
+
+def training_for(deck, general: str | Path, special: str | Path | None, models: list[dict] = ()) -> Path:
+    """這副牌有現用版本（live_models）就用它，再來是專練的目錄，否則用通用的。目錄的 state.json 用 deck 寫明是哪 8 張。"""
+    for folder in (*(entry["folder"] for entry in models), special):
+        if folder is not None and deck and read_adopted(folder) is not None and _deck_of(folder) == set(deck):
+            return Path(folder)
     return Path(general)
 
 
@@ -71,18 +74,38 @@ def read_last_deck(path: str | Path) -> tuple[str, ...]:
     return tuple(deck) if isinstance(deck, list) and len(deck) == 8 else ()
 
 
-def live_options(path: str | Path, root: str | Path) -> dict:
-    """這一個模型實戰時要開的選項。寫在主資料夾的 LIVE_OPTIONS，工作樹和「啟動」讀同一份；用內容認模型，換了模型就自動不套用。
+def live_models(root: str | Path) -> list[dict]:
+    """各牌組現用的出牌版本，寫在主資料夾的 LIVE_MODELS；自動對戰（工作樹）和「啟動」都讀它，換版只改這裡。
 
-    關掉：把該模型的 lead_tower_up 改成 false。檔案寫壞會直接報錯，不默默當成關。
+    每一項：folder（訓練目錄，相對於主資料夾，state.json 寫明是哪 8 張）、sha256（前 16 碼）、
+    full_view、lead_tower_up。指定的版本不見或內容不符就報錯，不默默換成別的版本。
     """
     root = Path(root).resolve()
     main = root.parents[2] if root.parent.name == "worktrees" and root.parents[1].name == ".claude" else root
-    chosen = main / LIVE_OPTIONS
-    if not chosen.is_file() or not Path(path).is_file():
+    chosen = main / LIVE_MODELS
+    if not chosen.is_file():
+        return []
+    entries = json.loads(chosen.read_text(encoding="utf-8"))["models"]
+    for entry in entries:
+        folder = entry["folder"] = main / entry["folder"]
+        adopted = read_adopted(folder)
+        if adopted is None or len(_deck_of(folder)) != 8:
+            raise FileNotFoundError(f"{chosen} 指定的出牌版本不存在或不完整：{folder}")
+        if (found := file_id(adopted.path)) != entry["sha256"]:
+            raise ValueError(f"{adopted.path} 的內容是 {found}，{chosen} 寫的是 {entry['sha256']}")
+    return entries
+
+
+def live_options(path: str | Path, models: list[dict]) -> dict:
+    """這一個模型實戰時要開的選項。用檔案內容認，換了模型就自動不套用。"""
+    if not models or not Path(path).is_file():
         return {}
-    options = json.loads(chosen.read_text(encoding="utf-8"))
-    return options.get(hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16], {})
+    found = file_id(path)
+    return next((entry for entry in models if entry["sha256"] == found), {})
+
+
+def file_id(path: str | Path) -> str:
+    return hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16]
 
 
 def describe_model(policy, path: str | Path, trained: TrainedModel | None = None) -> dict:
@@ -91,7 +114,7 @@ def describe_model(policy, path: str | Path, trained: TrainedModel | None = None
     row = {
         "kind": "model",
         "path": str(path),
-        "sha256": hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16],
+        "sha256": file_id(path),
         "round": None if trained is None else trained.round,
         "win_rate": None if trained is None else trained.win_rate,
         "adapter": adapter is not None,

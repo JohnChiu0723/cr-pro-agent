@@ -38,7 +38,7 @@ else:
     from launcher_data import MatchBook, open_shared, rows
     from launcher_training import TrainingMonitor
 
-from cr_agent.policy.trained_model import read_adopted, read_last_deck, training_for  # noqa: E402  (start sets the path)
+from cr_agent.policy.trained_model import live_models, read_adopted, read_last_deck, training_for  # noqa: E402  (start sets the path)
 
 CODE_ROOT = Path(__file__).resolve().parents[1]
 UI = CODE_ROOT / "scripts/launcher_ui"
@@ -377,7 +377,7 @@ class Launcher:
         if config["policy_weights"] != "best":
             return config
         deck = config["deck"] or read_last_deck(self.root / "runs/last_deck.json")
-        out = training_for(deck, self.base, self.root / start.DECK_TRAIN_OUT)
+        out = training_for(deck, self.base, self.root / start.DECK_TRAIN_OUT, live_models(self.root))
         if out != self.base:
             return {**config, "policy_weights": read_adopted(out).path.relative_to(self.root).as_posix()}
         if adopted := read_adopted(self.base):

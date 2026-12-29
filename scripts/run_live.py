@@ -39,6 +39,7 @@ from cr_agent.policy.trained_model import (
     ModelFollower,
     describe_model,
     format_model,
+    live_models,
     live_options,
     read_adopted,
     read_last_deck,
@@ -401,9 +402,15 @@ def resolve_firstlight_path(root: Path, args) -> Path:
     return firstlight_weights(root, args.firstlight_model)
 
 
+def sees_all(path, args) -> bool:
+    """這個模型實戰時要不要 --full-view：命令指定，或 live_models.json 寫明。"""
+    return bool(getattr(args, "full_view", False)) or live_options(path, getattr(args, "live_models", ())).get("full_view") is True
+
+
 def load_firstlight(path, args, catalog):
-    lead_tower_up = getattr(args, "lead_tower_up", False) or live_options(path, Path(__file__).resolve().parents[1]).get("lead_tower_up") is True
-    print(f"領先一塔時照常出牌：{'開' if lead_tower_up else '關'}", flush=True)
+    options = live_options(path, getattr(args, "live_models", ()))
+    lead_tower_up = getattr(args, "lead_tower_up", False) or options.get("lead_tower_up") is True
+    print(f"領先一塔時照常出牌：{'開' if lead_tower_up else '關'}；完整資訊：{'開' if sees_all(path, args) else '關'}", flush=True)
     return FirstLightPolicy.load(
         str(path), catalog=catalog, temperature=float(args.temperature),
         device=getattr(args, "policy_device", None), lead_tower_up=lead_tower_up,
@@ -957,7 +964,10 @@ def _run(args, mumu) -> int:
     general, special = getattr(args, "follow_training", None), getattr(args, "deck_training", None)
     deck = parse_deck(args.deck, catalog)
     last_deck = root / "runs" / "last_deck.json"
-    follow = training_for(deck or read_last_deck(last_deck), general, special) if general else None
+    args.live_models = live_models(root)
+    # 自動對戰指定訓練目錄或權重時沒有 --deck-training，照指定的打，不換成現用版本。
+    in_use = args.live_models if special else ()
+    follow = training_for(deck or read_last_deck(last_deck), general, special, in_use) if general else None
     trained = read_adopted(follow) if follow else None
     if trained is not None:
         args.firstlight_weights = str(trained.path)
@@ -1009,7 +1019,7 @@ def _run(args, mumu) -> int:
         pure_model=pure,
         own_deck=deck or hand_reader.deck,
         detector=load_detector(args.detector, args.detector_conf, args.extra_detector),
-        full_view=args.full_view,
+        full_view=sees_all(resolve_firstlight_path(root, args), args),
     )
     if decision_trace.path is not None:
         def trace_execution_failure(state, action, gesture, driver_called: bool, error: Exception) -> None:
@@ -1073,6 +1083,7 @@ def _run(args, mumu) -> int:
                     trained, firstlight = swapped
                     policy = replace_firstlight(engine, firstlight)
                     engine.card_level = trained.card_level
+                    engine.full_view = sees_all(trained.path, args)
                     if trace_policy is not None:
                         firstlight.trace_enabled = True
                         trace_policy = firstlight
@@ -1096,7 +1107,7 @@ def _run(args, mumu) -> int:
                         last_deck.parent.mkdir(parents=True, exist_ok=True)
                         last_deck.write_text(json.dumps(engine.own_deck), encoding="utf-8")
                         if follower is not None:
-                            follower.follow(training_for(engine.own_deck, general, special))
+                            follower.follow(training_for(engine.own_deck, general, special, in_use))
                 if not deck:
                     hand_reader.learning = engine.in_battle
                 result = tick_match(engine, match_clock, frame, time.perf_counter())
