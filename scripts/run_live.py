@@ -39,6 +39,7 @@ from cr_agent.policy.trained_model import (
     ModelFollower,
     describe_model,
     format_model,
+    live_options,
     read_adopted,
     read_last_deck,
     training_for,
@@ -401,9 +402,11 @@ def resolve_firstlight_path(root: Path, args) -> Path:
 
 
 def load_firstlight(path, args, catalog):
+    lead_tower_up = getattr(args, "lead_tower_up", False) or live_options(path, Path(__file__).resolve().parents[1]).get("lead_tower_up") is True
+    print(f"領先一塔時照常出牌：{'開' if lead_tower_up else '關'}", flush=True)
     return FirstLightPolicy.load(
         str(path), catalog=catalog, temperature=float(args.temperature),
-        device=getattr(args, "policy_device", None), lead_tower_up=getattr(args, "lead_tower_up", False),
+        device=getattr(args, "policy_device", None), lead_tower_up=lead_tower_up,
     )
 
 

@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 POLL_S = 5.0
+LIVE_OPTIONS = Path("runs") / "crforge" / "live_options.json"
 
 
 @dataclass(frozen=True)
@@ -68,6 +69,20 @@ def read_last_deck(path: str | Path) -> tuple[str, ...]:
     except (OSError, ValueError):
         return ()
     return tuple(deck) if isinstance(deck, list) and len(deck) == 8 else ()
+
+
+def live_options(path: str | Path, root: str | Path) -> dict:
+    """這一個模型實戰時要開的選項。寫在主資料夾的 LIVE_OPTIONS，工作樹和「啟動」讀同一份；用內容認模型，換了模型就自動不套用。
+
+    關掉：把該模型的 lead_tower_up 改成 false。檔案寫壞會直接報錯，不默默當成關。
+    """
+    root = Path(root).resolve()
+    main = root.parents[2] if root.parent.name == "worktrees" and root.parents[1].name == ".claude" else root
+    chosen = main / LIVE_OPTIONS
+    if not chosen.is_file() or not Path(path).is_file():
+        return {}
+    options = json.loads(chosen.read_text(encoding="utf-8"))
+    return options.get(hashlib.sha256(Path(path).read_bytes()).hexdigest()[:16], {})
 
 
 def describe_model(policy, path: str | Path, trained: TrainedModel | None = None) -> dict:

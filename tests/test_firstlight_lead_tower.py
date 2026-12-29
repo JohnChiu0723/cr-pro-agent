@@ -163,3 +163,24 @@ def test_trace_logs_override_only_when_enabled_and_inferred():
     for trace in ({}, {"inferred": False}):
         policy.last_trace = trace
         assert row()["lead_tower_up"] is None
+
+
+def test_shared_file_turns_the_switch_on_only_for_the_named_model(tmp_path):
+    import hashlib
+    import json
+
+    from cr_agent.policy.trained_model import LIVE_OPTIONS, live_options
+
+    tree = tmp_path / ".claude" / "worktrees" / "work"
+    tree.mkdir(parents=True)
+    named, other = tmp_path / "a.pt", tmp_path / "b.pt"
+    named.write_bytes(b"a")
+    other.write_bytes(b"b")
+    chosen = tmp_path / LIVE_OPTIONS
+    assert live_options(named, tmp_path) == {}
+    chosen.parent.mkdir(parents=True)
+    for value in (True, False):
+        chosen.write_text(json.dumps({hashlib.sha256(b"a").hexdigest()[:16]: {"lead_tower_up": value}}), encoding="utf-8")
+        for root in (tmp_path, tree):  # 主資料夾和工作樹讀同一份
+            assert live_options(named, root) == {"lead_tower_up": value}
+            assert live_options(other, root) == {}
