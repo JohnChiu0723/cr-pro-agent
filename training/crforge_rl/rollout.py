@@ -277,6 +277,8 @@ class Match:
         self.store = None  # a second battle that holds the kept moment
         self.kept = None
         self.late = False  # this battle was taken up at a kept moment
+        self.hold_until = None  # tick until which the learner cannot play; None before it is drawn
+        self.held = False
 
     def reset(self, kind, snapshot, seat, seed, own_deck, other_deck, settings, levels=None, reactions=None,
               focus=None):
@@ -318,7 +320,8 @@ class Match:
         self.ref = self.wrapper.net.initial_state(1)
         self.start, self.done = True, False
         self.pending = None
-        self.late = self.was_kept = self.taken_up = False
+        self.late = self.was_kept = self.taken_up = self.held = False
+        self.hold_until = None
         self.full = self.full_wait = self.steps = self.chosen = 0
         self.elixir_at_play_sum = 0.
         self.game_index += 1
@@ -333,6 +336,17 @@ class Match:
             return False
         down = [sum(s.field(own, f"{who}_{lane}_hp") == 0 for lane in ("left", "right")) for who in ("enemy", "own")]
         return down[0] - down[1] == 1
+
+    def hold(self, rng, share, shortest, longest) -> None:
+        """Once per late lead, maybe keep the learner from playing for a while."""
+        self.held = self.hold_until != 0 and self.leads_late()
+        if not self.held:
+            return
+        s = self.vector.schema
+        tick = int(s.field(self.vector.observations[0, self.seat], "tick"))
+        if self.hold_until is None:
+            self.hold_until = tick + round(20 * rng.uniform(shortest, longest)) if rng.random() < share else 0
+        self.held = tick < self.hold_until
 
     def keep(self) -> None:
         """Remember this moment; the battle itself goes on. The networks' memories stay with whoever runs them."""
@@ -353,6 +367,7 @@ class Match:
         self.start = self.done = False
         self.pending = None
         self.late = self.was_kept = self.taken_up = True
+        self.hold_until, self.held = None, False
         self.full = self.full_wait = self.steps = self.chosen = 0
         self.game_index += 1
 
@@ -448,7 +463,10 @@ def _commands(rows, step, stats):
             x, y = (cell % 18, cell // 18) if grid else (9, 12)
             proposed = (v.schema.first_ability + int(candidates.native_source_entity[0, c]) if ability
                         else encode_play(slot, x, y))
-        if ability:  # Offered only while its button works.
+        held = getattr(m, "held", False) and side == m.seat
+        if held:
+            action = WAIT
+        elif ability:  # Offered only while its button works.
             action = proposed if v.masks[0, side][proposed] else WAIT
         else:
             action = project_play(proposed, v.masks[0, side], stats)
@@ -463,7 +481,7 @@ def _commands(rows, step, stats):
                                     int(candidates.effective_form[0, c]), actual_cell)
         v.actions[0, side] = action
         locked = v.schema.field(v.observations[0, side], "play_open_in_ticks") > 0
-        valid.append(bool(legal) and not locked and action == proposed)
+        valid.append(bool(legal) and not locked and not held and action == proposed)
         has_legal.append(bool(legal))
     return valid, has_legal
 
@@ -546,6 +564,7 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
     # Absolute iteration blocks keep the seed namespace disjoint across resume.
     # One environment starts at most one game per decision of its own quota.
     late_share, late_rush = settings.get("late_lead") or (0., 0.)
+    late_hold = settings.get("late_hold")
     guest_share = (settings.get("guest") or (None, 0.))[1]
     slowest = extras["conditions"].delays[-1][0] if settings.get("live_delay") else 0
     games_per_rollout = max(limits) * (1 + slowest)
@@ -615,6 +634,8 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                 except Exception:
                     m.kept = None
                     counts["kept_refused"] += 1
+            if late_hold:
+                m.hold(rng, *late_hold)
             m.vector.actions.fill(WAIT)
             other = 1 - m.seat
             if not busy(m.reactions, m.seat):
@@ -717,12 +738,13 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
             own = vector.observations[0, side]
             elixir = schema.field(own, "elixir")
             if j is not None:
-                full = elixir >= vector.max_elixir * schema.scales["elixir_scale"]
+                full = not m.held and elixir >= vector.max_elixir * schema.scales["elixir_scale"]
                 wait = vector.actions[0, side] == WAIT
                 m.full += int(full)
                 m.full_wait += int(full and wait)
-                m.steps += 1
+                m.steps += int(not m.held)
                 m.chosen += int(not wait)
+                counts["held"] += int(m.held)
                 counts["full"] += int(full)
                 counts["full_wait"] += int(full and wait)
                 if full and learner_legal[j]:

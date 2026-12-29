@@ -139,17 +139,22 @@ def _categorical_kl(current, reference):
     return (current.exp() * (current - reference)).sum(dim=-1)
 
 
-def reference_kl(step, gate, candidate, location, behavior_candidate):
+def reference_kl(step, gate, candidate, location, behavior_candidate, *, forward=False):
     """Gate/candidate exact; Rao-Blackwellized location KL at behavior-sampled candidate.
 
     Importance weighting gives the current candidate expectation even after PPO
     updates. The auxiliary draw on waits uses the same proposal.
+
+    ``forward`` measures whether to play and which card from the reference's side. The other direction is weighted by
+    the learner's own chance, so it hardly pulls where the learner has all but given up a choice the reference would make.
     """
     chosen = step.candidate.gather(1, step.action[:, 1:2]).squeeze(1)
     location_kl = _categorical_kl(step.location, location)
-    action_kl = _categorical_kl(step.candidate, candidate) + torch.where(
-        step.grid, (chosen - behavior_candidate).exp() * location_kl, 0.,
-    )
+    tiles = torch.where(step.grid, (chosen - behavior_candidate).exp() * location_kl, 0.)
+    if forward:
+        return (_categorical_kl(gate, step.gate) + gate[:, GATE_ACT].exp() * _categorical_kl(candidate, step.candidate)
+                + step.gate[:, GATE_ACT].exp() * tiles)
+    action_kl = _categorical_kl(step.candidate, candidate) + tiles
     return _categorical_kl(step.gate, gate) + step.gate[:, GATE_ACT].exp() * action_kl
 
 

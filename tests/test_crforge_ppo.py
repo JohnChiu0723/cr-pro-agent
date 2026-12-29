@@ -703,7 +703,8 @@ def test_kl_stop_skips_update_and_lr_warmup(monkeypatch):
     assert opt.param_groups[0]["lr"] == pytest.approx(settings["policy_lr"] * 2 / 20)
 
 
-def test_chunked_policy_update_equals_whole_minibatch(monkeypatch):
+@pytest.mark.parametrize("held", [False, True])
+def test_chunked_policy_update_equals_whole_minibatch(monkeypatch, held):
     from torch import nn
     from training.crforge_rl import train_ppo
 
@@ -720,19 +721,22 @@ def test_chunked_policy_update_equals_whole_minibatch(monkeypatch):
                  "valid": torch.rand(4, generator=generator) > .3, "adv": torch.randn(4, generator=generator)}
                 for _ in range(5)]
     segments.append(dict(segments[0], valid=torch.zeros(4, dtype=torch.bool)))
+    if held:  # The last one is a battle in which the learner could not play: it teaches through the reference only.
+        segments = [dict(s, reference=None) for s in segments]
 
     def replay(net, chunk, settings, device):
         x, valid, adv = (torch.cat([s[k] for s in chunk]) for k in ("x", "valid", "adv"))
         n = len(valid)
-        return {"logp": x @ net.p, "old_logp": torch.zeros(n), "adv": adv, "valid": valid, "legal": valid,
+        return {"logp": x @ net.p, "old_logp": torch.zeros(n), "adv": adv, "valid": valid,
+                "legal": torch.ones_like(valid) if held else valid,
                 "entropy": (x @ net.p) ** 2, "gate": torch.zeros(n, 2), "candidate": torch.zeros(n, 6),
                 "location": torch.zeros(n, 576), "grid": torch.zeros(n, dtype=torch.bool),
                 "actions_flat": torch.zeros(n, 3, dtype=torch.long)}
 
     monkeypatch.setattr(train_ppo, "_replay_minibatch", replay)
-    monkeypatch.setattr(train_ppo, "_reference_kl_tensor", lambda *a, **k: None)
+    monkeypatch.setattr(train_ppo, "_reference_kl_tensor", lambda mb, outs, *a: (outs["logp"] - 1) ** 2 if held else None)
     monkeypatch.setattr(train_ppo, "_post_update_kl", lambda *a, **k: {})
-    settings = {"seed": 0, "epochs": 1, "minibatch_sequences": 6, "clip": .1, "kl_initial": 0., "kl_min": 0.,
+    settings = {"seed": 0, "epochs": 1, "minibatch_sequences": 6, "clip": .1, "kl_initial": .5 * held, "kl_min": .5 * held,
                 "kl_anneal": 1000, "target_kl": 1., "entropy_coef": .01, "bf16": False, "policy_lr": 1.}
     updated = []
     for size in (1, 4, 6):
@@ -742,6 +746,10 @@ def test_chunked_policy_update_equals_whole_minibatch(monkeypatch):
                                          torch.device("cpu"), 0)
         assert result["minibatches_run"] == 1
         updated.append((net.p.detach().clone(), result["approx_kl"], result["policy_loss"]))
+        if held:
+            x, n_valid = torch.cat([s["x"] for s in segments]), sum(int(s["valid"].sum()) for s in segments)
+            expected = ((x @ torch.tensor([.01, -.02]) - 1) ** 2).sum().item() / n_valid
+            assert result["reference_kl"] == pytest.approx(expected, rel=1e-5)
     for params, kl, loss in updated[1:]:
         assert torch.allclose(params, updated[0][0], atol=1e-6)
         assert kl == pytest.approx(updated[0][1], abs=1e-6) and loss == pytest.approx(updated[0][2], abs=1e-6)

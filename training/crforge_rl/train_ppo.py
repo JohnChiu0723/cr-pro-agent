@@ -174,6 +174,12 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--late-lead", nargs=2, type=float, metavar=("SHARE", "RUSH"),
                         help="start this share of the battles where the learner led by one tower with at most 35 s of regular "
                              "time left; in the share RUSH of those the opponent goes all in")
+    parser.add_argument("--late-hold", nargs=3, type=float, metavar=("SHARE", "SHORTEST", "LONGEST"),
+                        help="in this share of the late one-tower leads the learner cannot play for that many seconds, so that "
+                             "it also learns to start again after a long wait; those decisions teach through the KL weight only")
+    parser.add_argument("--anchor-forward", action="store_true",
+                        help="measure the divergence from the KL reference's side, as kickstarting does; it also pulls where "
+                             "the learner has given up a choice the reference would make")
     parser.add_argument("--opponent-noise", action="store_true", default=DEFAULTS["opponent_noise"])
     parser.add_argument("--kl-initial", type=float, default=DEFAULTS["kl_initial"])
     parser.add_argument("--kl-min", type=float, default=DEFAULTS["kl_min"])
@@ -237,6 +243,8 @@ def _build_settings(args: argparse.Namespace) -> dict:
         "see_levels": args.see_levels,
         "full_view": args.full_view,
         "late_lead": args.late_lead,
+        "late_hold": args.late_hold,
+        "anchor_forward": args.anchor_forward,
         "live_noise": args.live_noise,
         "vision_noise": args.vision_noise,
         "opponent_noise": args.opponent_noise,
@@ -581,7 +589,7 @@ def _replay_minibatch(net, mb: list[dict], settings: dict, device: torch.device)
     }
 
 
-def _reference_kl_tensor(mb: list[dict], outs: dict, device: torch.device) -> torch.Tensor | None:
+def _reference_kl_tensor(mb: list[dict], outs: dict, device: torch.device, forward: bool = False) -> torch.Tensor | None:
     if not all("reference" in seg for seg in mb):
         return None
     ref_dim = mb[0]["reference"].shape[1]
@@ -591,7 +599,8 @@ def _reference_kl_tensor(mb: list[dict], outs: dict, device: torch.device) -> to
     step = SimpleNamespace(candidate=outs["candidate"], action=outs["actions_flat"],
                            location=outs["location"], grid=outs["grid"], gate=outs["gate"])
     behavior = torch.stack([s["candidate_logp"] for s in mb], dim=1).reshape(-1).to(device)
-    return reference_kl(step, ref[:, 0:2], ref[:, 2:2 + n_c], ref[:, 2 + n_c:2 + n_c + n_l], behavior)
+    return reference_kl(step, ref[:, 0:2], ref[:, 2:2 + n_c], ref[:, 2 + n_c:2 + n_c + n_l], behavior,
+                        forward=forward)
 
 
 def _finite_or_none(value: float | None) -> float | None:
@@ -624,7 +633,7 @@ def _post_update_kl(net, segments: list[dict], settings: dict, device: torch.dev
         delta = torch.where(valid, outs["logp"] - outs["old_logp"], torch.zeros_like(outs["logp"]))
         approx_kl = ((torch.expm1(delta) - delta).sum() / n_valid).item()
         err = (delta[valid].exp() - 1.0).abs()
-        ref_values = _reference_kl_tensor(mb, outs, device)
+        ref_values = _reference_kl_tensor(mb, outs, device, bool(settings.get("anchor_forward")))
         ref_kl = None
         if ref_values is not None:
             legal = outs["legal"]
@@ -683,14 +692,14 @@ def _train_policy(net, policy_opt, segments: list[dict], settings: dict,
             ref_value = None
             for start in range(0, len(mb), replay_chunk):
                 chunk = mb[start:start + replay_chunk]
-                if not any(bool(s["valid"].any()) for s in chunk):
+                if not any(bool(s["valid"].any()) or "reference" in s for s in chunk):
                     continue
                 outs = _replay_minibatch(net, chunk, settings, device)
                 logp, old_logp, adv = outs["logp"], outs["old_logp"], outs["adv"]
                 valid, legal = outs["valid"], outs["legal"]
                 share = int(valid.sum().item()) / n_valid
 
-                if first:
+                if first and share:
                     delta = torch.where(valid, logp - old_logp, torch.zeros_like(logp))
                     ratio_err = (delta[valid].exp() - 1.0).abs()
                     ratio_max = ratio_err.max().item()
@@ -698,11 +707,12 @@ def _train_policy(net, policy_opt, segments: list[dict], settings: dict,
                     first = False
 
                 policy_loss, approx_kl = policy_objective(logp, old_logp, adv, valid, settings["clip"])
-                entropy_term = outs["entropy"][valid].mean()
+                entropy_term = outs["entropy"][valid].sum() / valid.sum().clamp_min(1)
                 loss = share * (policy_loss - settings["entropy_coef"] * entropy_term)
-                ref_values = _reference_kl_tensor(chunk, outs, device)
+                ref_values = _reference_kl_tensor(chunk, outs, device, bool(settings.get("anchor_forward")))
                 if ref_values is not None and legal.any():
-                    ref_kl = share * ref_values[legal].mean()
+                    # Decisions the learner was kept from still teach here, each with the weight of a valid one.
+                    ref_kl = ref_values[legal].sum() / n_valid
                     ref_value = (ref_value or 0.0) + ref_kl.item()
                     if kl_coef > 0:
                         loss = loss + kl_coef * ref_kl
@@ -836,6 +846,7 @@ def _aggregate_payloads(payloads: list[dict]) -> dict:
                            "without_a_play": sum(g[7] == 0 for g in late) / len(late)} if late_steps else None,
         "late_leads_kept": int(sum(p["full_counts"].get("kept", 0) for p in payloads)),
         "late_leads_refused": int(sum(p["full_counts"].get("kept_refused", 0) for p in payloads)),
+        "held_decisions": int(sum(p["full_counts"].get("held", 0) for p in payloads)),
         "full_elixir_wait_ratio": full_wait / full if full else None,
         "faults": int(sum(p["full_counts"].get("fault", 0) for p in payloads)),
         "fault_decks": fault_decks,
@@ -1135,6 +1146,7 @@ def run(settings: dict) -> int:
                 "late_lead_play": agg["late_lead_play"],
                 "late_leads_kept": agg["late_leads_kept"],
                 "late_leads_refused": agg["late_leads_refused"],
+                "held_decisions": agg["held_decisions"],
                 "full_elixir_wait_ratio": agg["full_elixir_wait_ratio"],
                 "mask_corrections": agg["mask_corrections"],
                 "mask_stats": agg["mask_stats"],
@@ -1216,6 +1228,10 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--late-lead needs a SHARE above 0 and at most 0.5, and a RUSH between 0 and 1")
         if rush and args.actor_device != "server":
             parser.error("--late-lead with a RUSH share needs --actor-device server")
+    if args.late_hold:
+        share, shortest, longest = args.late_hold
+        if not (0 < share <= 1 and 0 < shortest <= longest <= 35):
+            parser.error("--late-hold needs a SHARE above 0 and at most 1, and 0 < SHORTEST <= LONGEST <= 35")
     if {SCRIPTED, PAST} & parse_mix(args.opponent_styles).keys():
         parser.error("scripted and past opponents have their own weights in --league")
     if args.explore and min(args.explore) < 1:
