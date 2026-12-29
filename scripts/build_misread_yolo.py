@@ -212,6 +212,36 @@ def paste_flame(arena, lines, flame, side: str, class_of, rng):
     return [*lines, line]
 
 
+def paste_sticker(arena, lines, sticker, name: str, size, badge, class_of, rng):
+    """去背的敵方單位縮成實戰的大小，貼在沒有別的單位的地方，頭上放一塊實戰剪下的等級牌。找不到空位就回 None。"""
+    dx, dy, w, h = size
+    scale = min(w / sticker.shape[1], h / sticker.shape[0]) * rng.uniform(0.92, 1.08)
+    sprite = cv2.resize(sticker, None, fx=scale, fy=scale, interpolation=cv2.INTER_AREA)
+    if rng.random() < 0.5:
+        sprite = sprite[:, ::-1]
+    height, width = sprite.shape[:2]
+    high, wide = arena.shape[:2]
+    taken = []
+    for line in lines:
+        cx, cy, bw, bh = (float(v) for v in line.split()[1:5])
+        taken.append([(cx - bw / 2) * wide, (cy - bh / 2) * high, bw * wide, bh * high])
+    lift = int(max(dy, 0)) + badge.shape[0] // 2
+    for _try in range(40):
+        left, top = rng.randint(20, wide - width - 20), rng.randint(lift + 60, high - height - 60)
+        whole = [left, top - lift, width, height + lift]
+        if all(whole[0] + whole[2] <= b[0] or b[0] + b[2] <= whole[0] or whole[1] + whole[3] <= b[1]
+               or b[1] + b[3] <= whole[1] for b in taken):
+            break
+    else:
+        return None
+    share = cv2.GaussianBlur(sprite[..., 3], (0, 0), 0.8)[..., None].astype(np.float32) / 255
+    spot = arena[top:top + height, left:left + width]
+    spot[:] = (spot * (1 - share) + sprite[..., :3] * share).astype(np.uint8)
+    x = int(min(max(left + width / 2 - dx, badge.shape[1]), wide - badge.shape[1])) - badge.shape[1] // 2
+    arena[top - lift:top - lift + badge.shape[0], x:x + badge.shape[1]] = badge
+    return [*lines, synth._yolo_line(class_of[name], left, top, left + width, top + height, wide, high)]
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--work", type=Path, required=True, help="放 select.json、dets.jsonl 的資料夾。")
@@ -223,6 +253,8 @@ def main() -> int:
     parser.add_argument("--never", default="a^", help="兩邊都不用的場次。")
     parser.add_argument("--repeat", type=int, default=3, help="目標畫面在一輪裡出現幾次。")
     parser.add_argument("--flames", type=int, default=600, help="貼上飛行火球的訓練圖張數。")
+    parser.add_argument("--stickers", type=Path, help="去背敵方單位的資料夾，index.json 是 [{file, name}]。")
+    parser.add_argument("--sticker-count", type=int, default=0, help="貼上去背單位的訓練圖張數，各單位平均分。")
     parser.add_argument("--seed", type=int, default=6)
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
@@ -276,7 +308,7 @@ def main() -> int:
     labeller = Labeller(sizes)
     print("目標相對等級牌的框", labeller.sizes)
     counts, matches, enemies, decks = Counter(), defaultdict(set), {}, {}
-    index, flames, plain = [], [], []
+    index, flames, plain, badges = [], [], [], []
     for path, found, key in frames:
         folder = Path(path).parents[1]
         if folder not in enemies:
@@ -289,6 +321,10 @@ def main() -> int:
             for target in select["targets"].get(path, ()):
                 if target["name"] == "enemy_fireball":
                     flames.append(cut_flame(image, target["box"]))
+                if "badge" in target and target.get("bar") is not True:
+                    x, y = (int(v) for v in target["badge"])
+                    if 12 <= x < image.shape[1] - 12 and y >= 12:
+                        badges.append(image[y - 10:y + 11, x - 9:x + 10].copy())
         deck = decks[folder]
         own = {name for card in deck for name in (card, *SPAWNS.get(card, ()))}
         if "goblin_cage" in deck:
@@ -329,6 +365,24 @@ def main() -> int:
         cv2.imwrite(str(args.out / "images" / "train" / f"flame_{number:04d}.jpg"), arena, [cv2.IMWRITE_JPEG_QUALITY, 93])
         (args.out / "labels" / "train" / f"flame_{number:04d}.txt").write_text("\n".join(lines), encoding="utf-8")
     print("剪下的飛行火球", len(flames))
+    if args.stickers is not None:
+        groups, given = defaultdict(list), {}
+        for row in json.loads((args.stickers / "index.json").read_text(encoding="utf-8")):
+            if "size" in row:  # 實戰還沒見過的單位，沒有量到的大小
+                given[row["name"]] = tuple(row["size"])
+            groups[row["name"]].append(cv2.imread(str(args.stickers / row["file"]), cv2.IMREAD_UNCHANGED))
+        kinds, pasted = sorted(groups), Counter()
+        for number in range(args.sticker_count):
+            name = kinds[number % len(kinds)]
+            arena, lines = rng.choice(plain)
+            arena = arena.copy()
+            lines = paste_sticker(arena, lines, rng.choice(groups[name]), name, given.get(name) or sizes[name], rng.choice(badges), class_of, rng)
+            if lines is None:
+                continue
+            cv2.imwrite(str(args.out / "images" / "train" / f"stick_{number:04d}.jpg"), arena, [cv2.IMWRITE_JPEG_QUALITY, 93])
+            (args.out / "labels" / "train" / f"stick_{number:04d}.txt").write_text("\n".join(lines), encoding="utf-8")
+            pasted[name] += 1
+        print("貼上的去背單位", dict(pasted))
     body = [f"path: {args.out.resolve().as_posix()}", "train: images/train", "val: images/real_val"]
     names_yaml = ("names:\n" + "".join(f"  {number}: {name}\n" for number, name in enumerate(names))
                   if args.names is None else yaml.safe_dump({"names": dict(enumerate(names))}, allow_unicode=True))

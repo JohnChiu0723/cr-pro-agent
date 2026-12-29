@@ -163,3 +163,19 @@ def test_legacy_ignores_missing_size_for_excluded_target(dataset, excluded):
     out = dataset(*options, drop=excluded == "drop", absent=excluded == "absent", additional_targets=[target])
     index = json.loads((out / "index.json").read_text(encoding="utf-8"))
     assert [entry["targets"] for entry in index] == ([["enemy_fireball/flame"]] if excluded == "absent" else [])
+
+
+def test_sticker_avoids_units_and_labels_what_it_pasted():
+    import random
+
+    arena = np.full((900, 600, 3), 90, np.uint8)
+    taken = "0 0.5 0.25 1.0 0.5"  # 上半場已有單位
+    sticker = np.dstack([np.full((60, 60, 3), 200, np.uint8), np.full((60, 60), 255, np.uint8)])
+    badge = np.full((21, 19, 3), 10, np.uint8)
+    lines = builder.paste_sticker(arena, [taken], sticker, "enemy_x", (0, 20, 60, 60), badge, {"enemy_x": 3}, random.Random(1))
+    kind, cx, cy, w, h = lines[-1].split()
+    x, y = int(float(cx) * 600), int(float(cy) * 900)
+    assert kind == "3" and y > 450 and arena[y, x].tolist() == [200, 200, 200]
+    assert (arena[:450] == 90).all() and (arena == 10).all(axis=2).sum() == 21 * 19
+    full = builder.paste_sticker(arena, ["0 0.5 0.5 1 1"], sticker, "enemy_x", (0, 20, 60, 60), badge, {"enemy_x": 3}, random.Random(1))
+    assert full is None
