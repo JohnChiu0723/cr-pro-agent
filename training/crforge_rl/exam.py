@@ -26,7 +26,7 @@ from time import perf_counter
 
 import torch
 
-from . import duel
+from . import duel, live_check
 from .arena import MODELS, Game, _digest, gains, run, score, sees_levels, summarize
 from .evaluate import evaluation_schedule
 from .live_conditions import Conditions, Levels
@@ -245,6 +245,7 @@ def main(argv=None):
     p.add_argument("--workers", type=int, default=6)
     p.add_argument("--envs", type=int, default=48, help="battles per worker")
     p.add_argument("--device")
+    live_check.add_argument(p)
     args = p.parse_args(argv)
     if min(args.pairs, args.workers, args.envs) < 1 or args.pairs > BATTLES or (args.minutes or 1) <= 0:
         p.error(f"counts must be positive and --battles at most {BATTLES}")
@@ -267,6 +268,16 @@ def main(argv=None):
     if args.paper:
         args.noise_kind = "measured"
     exam, summary, first = paper_fingerprint(args.paper) if args.paper else fingerprint(), [], None
+    if args.paper == "hog":  # The other papers are for decks without live measurements.
+        _, cards, tower, king = PAPERS[args.paper]
+        fixed = [f"{item}=part of the paper, which stays the same so that versions can be compared"
+                 for item in ("play delay", "level lead of the opponent", "battles at our levels", "card levels")]
+        for path in versions:
+            for view in dict.fromkeys(args.views):
+                live_check.require("exam", args.paper, live_check.settings_of(
+                    noise="measured" if view == "measured" else False, conditions=CONDITIONS, full_view=path in args.full_view,
+                    see_levels=path in args.see_levels, focus=args.paper, at_our_levels=1.)
+                    | {"card levels": {"levels": list(cards), "tower": tower, "king": king}}, fixed + args.differs, args.out_dir / f"{_digest(path)[:12]}-{view}-live-check.json")
     for path, view in ((path, view) for path in versions for view in (dict.fromkeys(args.views) if args.paper else (None,))):
         rows = sit(path, args, exam, view)["rows"]
         first = first or rows

@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import random
+from collections import Counter
+from types import SimpleNamespace
 
 import pytest
 
@@ -10,6 +12,76 @@ from training.crforge_rl import duel
 from training.crforge_rl.decks import ACCOUNT_DECK, ACCOUNT_LEVELS, FOCUS_DECKS
 
 FOCUS = FOCUS_DECKS["skeleton_king"]
+
+
+@pytest.mark.parametrize("share", [0., .2])
+def test_guest_opponent_mix(share):
+    from training.crforge_rl import rollout
+    from training.crforge_rl.live_conditions import Conditions
+    from training.crforge_rl.styles import SELF
+
+    hog = FOCUS_DECKS["hog"]
+    settings = {"account_deck": True, "focus_deck": "hog", "deck_mix": (1, 0, 0),
+                "league": (4, 3, 1, 2), "opponent_styles": {"rush": 1}}
+    rng, old_rng = random.Random(23), random.Random(23)
+    counts, guest_levels, guests = Counter(), set(), 0
+    levels = SimpleNamespace(sample_account=lambda _rng, _own, other, **kw: (("own",), ("live", other, kw["gaps"])),
+                             sample=lambda _rng, *decks: (("wide", decks[0]), ("wide", decks[1])))
+    match = SimpleNamespace(deck_cache=tuple)
+
+    def reset(kind, _snapshot, seat, _seed, own, other, _settings, *, levels, **_):
+        match.deck = own, other
+        match.seat, match.levels = seat, levels
+
+    match.reset = reset
+    extras = {"conditions": Conditions(live_levels=1.), "levels": levels}
+    for seed in range(500):
+        kind = rollout._opponent_kind(rng, settings["league"], [], share)
+        rollout._new_game(match, kind, None, seed, rng, settings, counts, extras)
+        assert match.deck[0] == hog.cards
+        if not share:
+            # The pre-guest path: the league draw, focus levels, deck draw, seat and style.
+            expected = old_rng.choices(("current", "everlight", "everlight", "scripted"),
+                                       weights=(4, 3, 1, 2))[0]
+            if old_rng.random() < hog.share:
+                old_rng.random()
+            else:
+                old_rng.choices(range(3), weights=(1, 0, 0))
+            assert (kind, match.deck, match.seat) == (expected, (hog.cards, hog.cards), old_rng.randrange(2))
+            if expected != "scripted":
+                old_rng.choices(("rush",), weights=(1,))
+            assert rng.getstate() == old_rng.getstate()
+        if kind == "guest":
+            guests += 1
+            guest_levels.add(match.levels[match.seat][0])
+            assert match.deck[1] == ACCOUNT_DECK and match.style == SELF
+            assert match.levels[1 - match.seat] == (("live", ACCOUNT_DECK, hog.gaps)
+                                                   if match.levels[match.seat][0] == "own" else ("wide", ACCOUNT_DECK))
+    if share:
+        assert .15 < guests / 500 < .25
+        assert guest_levels == {"own", "wide"}
+
+
+@pytest.mark.parametrize("extra, policy, share", [
+    (["--account-deck", "--focus-deck", "hog"], "missing", ".2"),
+    (["--account-deck", "--focus-deck", "hog"], "present", "0"),
+    (["--account-deck", "--focus-deck", "hog"], "present", "1"),
+    (["--account-deck", "--focus-deck", "hog"], "present", "nan"),
+    (["--account-deck", "--focus-deck", "hog"], "present", "bad"),
+    (["--focus-deck", "hog"], "present", ".2"),
+    (["--account-deck"], "present", ".2"),
+    (["--account-deck", "--focus-deck", "hog", "--actor-device", "cpu"], "present", ".2"),
+    (["--account-deck", "--focus-deck", "hog", "--pool", "missing"], "present", ".2"),
+])
+def test_invalid_guest_flags(tmp_path, capsys, extra, policy, share):
+    from training.crforge_rl import train_ppo
+
+    base = tmp_path / "present"
+    base.touch()
+    with pytest.raises(SystemExit) as exc:
+        train_ppo.main(["--base", str(base), "--actor-device", "server", "--live-levels", "1",
+                        "--guest", str(tmp_path / policy), share, *extra])
+    assert exc.value.code == 2 and "error: --guest" in capsys.readouterr().err
 
 
 @pytest.fixture(scope="module")

@@ -8,7 +8,6 @@ Use option_mask before policy training and valid before comparing outcomes.
 import argparse
 from collections import Counter
 from contextlib import ExitStack
-from copy import copy, deepcopy
 from dataclasses import asdict, fields
 import math
 import multiprocessing as mp
@@ -30,7 +29,7 @@ from .decks import sample_matchup
 from .duel import DECISION_TICKS, INSTALL, ROOT, TABLES, DeckRowCache, _engine_module
 from .live_conditions import Conditions, LevelSampler, busy, give
 from .ppo_core import Critic, atomic_save, first_distribution
-from .rollout import CleanFeatures, Match, _commands, _infer, autocast, training_seed
+from .rollout import CleanFeatures, Match, _clone_seat, _commands, _infer, autocast, training_seed
 from .sim_policy import BatchedFirstLight, MaskStats, WAIT, encode_play, project_play
 from .sim_state import convert_observation
 from .styles import PAST, SCRIPTED, SELF, draw, parse_mix, restyle
@@ -64,20 +63,6 @@ def restore_obs(data):
         return cls(**{name: restore(t, value[name]) for name, t in get_type_hints(cls).items()})
 
     return restore(UniversalSemanticBatchV4, data)
-
-
-def _clone_seat(memory, seat_state):
-    adapter = copy(memory.adapter)
-    for attr in ("previous", "_tower_hurt", "_tower_down", "_tower_ratios", "_own_row"):
-        if hasattr(adapter, attr):
-            setattr(adapter, attr, copy(getattr(adapter, attr)))
-    # The templates themselves are read-only (encode clones every tensor).
-    if hasattr(adapter, "_group_templates"):
-        adapter._group_templates = adapter._group_templates.copy()
-    cloned = copy(memory)
-    cloned.adapter = adapter
-    cloned.recurrent = RecurrentPolicyStateV4(memory.recurrent.hidden.clone(), memory.recurrent.cell.clone())
-    return cloned, deepcopy(seat_state)
 
 
 def _fork(vector, source, targets, seeds=None):

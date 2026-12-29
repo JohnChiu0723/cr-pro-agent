@@ -2,7 +2,7 @@
 
 import time
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass
+from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 
 import torch
@@ -105,8 +105,12 @@ def replay_sequence(net, rows, initial, starts, actions):
         yield step
 
 
-def replay_packed(net, observations, initial, starts, actions, *, encode_block=32, freeze_core=False, heat=None):
-    """Encode in bounded chunks, then unroll time-major observations via the V4 core."""
+def replay_packed(net, observations, initial, starts, actions, *, encode_block=32, freeze_core=False, heat=None,
+                  taken_up=None):
+    """Encode in bounded chunks, then unroll time-major observations via the V4 core.
+
+    ``taken_up`` maps a step to (columns, their memory before it), for battles that go on from a kept moment.
+    """
     length, width = starts.shape
     states = initial
     blocks = []
@@ -117,6 +121,10 @@ def replay_packed(net, observations, initial, starts, actions, *, encode_block=3
             encoded = net.encode_observation(batch, validate=False)
             contexts = []
             for j in range(rows):
+                if taken_up and t + j in taken_up:
+                    columns, memory = taken_up[t + j]
+                    states = replace(states, hidden=states.hidden.index_copy(0, columns, memory.hidden.to(states.hidden)),
+                                     cell=states.cell.index_copy(0, columns, memory.cell.to(states.cell)))
                 ctx = net.advance_core(encoded.narrow_batch(j * width, width), states, episode_start=starts[t + j])
                 states = ctx.next_state
                 contexts.append(ctx)
@@ -131,17 +139,22 @@ def _categorical_kl(current, reference):
     return (current.exp() * (current - reference)).sum(dim=-1)
 
 
-def reference_kl(step, gate, candidate, location, behavior_candidate):
+def reference_kl(step, gate, candidate, location, behavior_candidate, *, forward=False):
     """Gate/candidate exact; Rao-Blackwellized location KL at behavior-sampled candidate.
 
     Importance weighting gives the current candidate expectation even after PPO
     updates. The auxiliary draw on waits uses the same proposal.
+
+    ``forward`` measures whether to play and which card from the reference's side. The other direction is weighted by
+    the learner's own chance, so it hardly pulls where the learner has all but given up a choice the reference would make.
     """
     chosen = step.candidate.gather(1, step.action[:, 1:2]).squeeze(1)
     location_kl = _categorical_kl(step.location, location)
-    action_kl = _categorical_kl(step.candidate, candidate) + torch.where(
-        step.grid, (chosen - behavior_candidate).exp() * location_kl, 0.,
-    )
+    tiles = torch.where(step.grid, (chosen - behavior_candidate).exp() * location_kl, 0.)
+    if forward:
+        return (_categorical_kl(gate, step.gate) + gate[:, GATE_ACT].exp() * _categorical_kl(candidate, step.candidate)
+                + step.gate[:, GATE_ACT].exp() * tiles)
+    action_kl = _categorical_kl(step.candidate, candidate) + tiles
     return _categorical_kl(step.gate, gate) + step.gate[:, GATE_ACT].exp() * action_kl
 
 
@@ -279,20 +292,27 @@ def export_policy(net, target):
 
 
 def save_training(path, net, critic, policy_opt, critic_opt, iteration, settings, *, export=None,
-                  policy_step=0, kl_coef=None):
-    atomic_save({
+                  policy_step=0, kl_coef=None, drift_stop=None):
+    payload = {
         "version": 1, "model_state_dict": cpu_state(net), "critic": cpu_state(critic),
         "policy_optimizer": policy_opt.state_dict(), "critic_optimizer": critic_opt.state_dict(),
         "iteration": iteration, "settings": settings, "policy_step": int(policy_step), "kl_coef": kl_coef,
         "torch_rng": torch.get_rng_state(),
-    }, path)
+    }
+    if drift_stop is not None:
+        payload["drift_stop"] = drift_stop
+    atomic_save(payload, path)
     if export is not None:
         export_policy(net, export)
 
 
-def save_critic(path, critic, critic_opt, iteration):
+def save_critic(path, critic, critic_opt, iteration, *, drift_stop=None):
     """Update the critic and the counter in a training checkpoint. Its policy stays."""
     payload = torch.load(path, map_location="cpu", weights_only=True)
+    if drift_stop is not None:
+        payload["drift_stop"] = drift_stop
+    else:
+        payload.pop("drift_stop", None)
     atomic_save(payload | {"critic": cpu_state(critic), "critic_optimizer": critic_opt.state_dict(),
                            "iteration": iteration, "torch_rng": torch.get_rng_state()}, path)
 

@@ -2,6 +2,7 @@
 
 from collections import Counter, defaultdict
 from contextlib import ExitStack, nullcontext
+from copy import copy, deepcopy
 import ctypes
 from dataclasses import dataclass, fields, replace
 from functools import lru_cache
@@ -23,6 +24,7 @@ from cr_agent.policy.firstlight_v4.tensors import (
 )
 from cr_agent.state.tables import load_catalog
 from .decks import (
+    ACCOUNT_DECK,
     DEFAULT_DECK_MIX,
     DEFAULT_POOL,
     FOCUS_DECKS,
@@ -49,6 +51,9 @@ EVERLIGHT = ROOT / "models/firstlight/everlight.pt"
 OPPONENTS = ("current", "everlight", "snapshot", "scripted")
 TRAIN_SEED_LIMIT = 2**30
 KING_HP_11 = 4824
+# A battle worth replaying: the learner leads by one tower with at most 35 s of regular time left.
+LATE_FROM, LATE_UNTIL = 145 * 20, 180 * 20
+MOST_TAKE_UPS = 2  # per kept moment, so that no board is practised over and over
 
 
 def training_seed(seed, game_id):
@@ -197,6 +202,20 @@ class Decision:
     valid: bool
 
 
+def _clone_seat(memory, seat_state):
+    adapter = copy(memory.adapter)
+    for attr in ("previous", "_tower_hurt", "_tower_down", "_tower_ratios", "_own_row"):
+        if hasattr(adapter, attr):
+            setattr(adapter, attr, copy(getattr(adapter, attr)))
+    # The templates themselves are read-only (encode clones every tensor).
+    if hasattr(adapter, "_group_templates"):
+        adapter._group_templates = adapter._group_templates.copy()
+    cloned = copy(memory)
+    cloned.adapter = adapter
+    cloned.recurrent = RecurrentPolicyStateV4(memory.recurrent.hidden.clone(), memory.recurrent.cell.clone())
+    return cloned, deepcopy(seat_state)
+
+
 def _segment(rows):
     data = {name: torch.stack([getattr(r, name) for r in rows]) for name in
             ("action", "logp", "gate", "entropy", "candidate_logp", "features")}
@@ -205,6 +224,10 @@ def _segment(rows):
     if rows[0].obs is not None:
         data["obs"] = concatenate_padded_tensor_records(tuple(r.obs for r in rows))
         data["initial"] = rows[0].initial
+        # Battles taken up again halfway start from the memory they were left with.
+        taken_up = {t: r.initial for t, r in enumerate(rows) if t and r.initial is not None}
+        if taken_up:
+            data["taken_up"] = taken_up
         if rows[0].reference is not None:
             data["reference"] = torch.stack([r.reference for r in rows])
     return data
@@ -251,6 +274,11 @@ class Match:
         self.own_deck = None
         self.other_deck = None
         self.done = True
+        self.store = None  # a second battle that holds the kept moment
+        self.kept = None
+        self.late = False  # this battle was taken up at a kept moment
+        self.hold_until = None  # tick until which the learner cannot play; None before it is drawn
+        self.held = False
 
     def reset(self, kind, snapshot, seat, seed, own_deck, other_deck, settings, levels=None, reactions=None,
               focus=None):
@@ -292,8 +320,67 @@ class Match:
         self.ref = self.wrapper.net.initial_state(1)
         self.start, self.done = True, False
         self.pending = None
-        self.full = self.full_wait = 0
+        self.late = self.was_kept = self.taken_up = self.held = False
+        self.hold_until = None
+        self.full = self.full_wait = self.steps = self.chosen = 0
+        self.elixir_at_play_sum = 0.
         self.game_index += 1
+
+    KEPT = ("kind", "snapshot", "seat", "levels", "tower_scales", "full_view", "own_deck", "other_deck",
+            "buttons", "style", "elixir_at_play_sum")
+
+    def leads_late(self) -> bool:
+        """Whether the learner is one side tower ahead near the end of regular time."""
+        s, own = self.vector.schema, self.vector.observations[0, self.seat]
+        if not LATE_FROM <= int(s.field(own, "tick")) < LATE_UNTIL:
+            return False
+        down = [sum(s.field(own, f"{who}_{lane}_hp") == 0 for lane in ("left", "right")) for who in ("enemy", "own")]
+        return down[0] - down[1] == 1
+
+    def hold(self, rng, share, shortest, longest) -> None:
+        """Once per late lead, maybe keep the learner from playing for a while."""
+        self.held = self.hold_until != 0 and self.leads_late()
+        if not self.held:
+            return
+        s = self.vector.schema
+        tick = int(s.field(self.vector.observations[0, self.seat], "tick"))
+        if self.hold_until is None:
+            self.hold_until = tick + round(20 * rng.uniform(shortest, longest)) if rng.random() < share else 0
+        self.held = tick < self.hold_until
+
+    def keep(self) -> None:
+        """Remember this moment; the battle itself goes on. The networks' memories stay with whoever runs them."""
+        self.store.fork_from(self.vector, 0, seat=-1, targets=[0], seeds=[self.game_seed])
+        self.kept = {name: getattr(self, name) for name in self.KEPT} | self._minds(self.game_seed)
+        self.take_ups = 0
+
+    def take_up(self, seed) -> None:
+        """Play on from the kept moment, with new chances."""
+        self.vector.fork_from(self.store, 0, seat=-1, targets=[0], seeds=[seed])
+        self.vector.actions.fill(WAIT)
+        self.__dict__.update(self.kept)
+        self.__dict__.update(self._minds(seed))
+        self.game_seed, self.rng = seed, np.random.default_rng(seed)
+        self.take_ups += 1
+        if self.take_ups == MOST_TAKE_UPS:
+            self.kept = None
+        self.start = self.done = False
+        self.pending = None
+        self.late = self.was_kept = self.taken_up = True
+        self.hold_until, self.held = None, False
+        self.full = self.full_wait = self.steps = self.chosen = 0
+        self.game_index += 1
+
+    def _minds(self, seed) -> dict:
+        """Copies of everything the two seats remember."""
+        memory, seat_state = zip(*(_clone_seat(*pair) for pair in zip(self.memory, self.seat_state, strict=True)))
+        noise = deepcopy(self.noise)
+        for side, one in enumerate(noise):
+            if one is not None:
+                one._rng = random.Random(f"kept-{seed}-{side}")
+        return {"memory": list(memory), "seat_state": list(seat_state), "noise": noise,
+                "ref": RecurrentPolicyStateV4(self.ref.hidden.clone(), self.ref.cell.clone()),
+                "reactions": self.reactions and [r.fork(f"kept-{seed}-{side}") for side, r in enumerate(self.reactions)]}
 
     def encode(self, side, names):
         v = self.vector
@@ -376,7 +463,10 @@ def _commands(rows, step, stats):
             x, y = (cell % 18, cell // 18) if grid else (9, 12)
             proposed = (v.schema.first_ability + int(candidates.native_source_entity[0, c]) if ability
                         else encode_play(slot, x, y))
-        if ability:  # Offered only while its button works.
+        held = getattr(m, "held", False) and side == m.seat
+        if held:
+            action = WAIT
+        elif ability:  # Offered only while its button works.
             action = proposed if v.masks[0, side][proposed] else WAIT
         else:
             action = project_play(proposed, v.masks[0, side], stats)
@@ -391,9 +481,16 @@ def _commands(rows, step, stats):
                                     int(candidates.effective_form[0, c]), actual_cell)
         v.actions[0, side] = action
         locked = v.schema.field(v.observations[0, side], "play_open_in_ticks") > 0
-        valid.append(bool(legal) and not locked and action == proposed)
+        valid.append(bool(legal) and not locked and not held and action == proposed)
         has_legal.append(bool(legal))
     return valid, has_legal
+
+
+def _opponent_kind(rng, league, snapshots, guest_share=0.):
+    if guest_share and rng.random() < guest_share:
+        return "guest"
+    kind = rng.choices(OPPONENTS, weights=league, k=1)[0]
+    return "everlight" if kind == "snapshot" and not snapshots else kind
 
 
 def _new_game(match, kind, snapshot, seed, rng, settings, deck_counts, extras):
@@ -409,7 +506,9 @@ def _new_game(match, kind, snapshot, seed, rng, settings, deck_counts, extras):
         # that low can appear; the rest cover every card and level.
         account = rng.random() < focus.share
         own, live = focus.cards, False
-        if account and rng.random() >= deck_mix[0] / sum(deck_mix):
+        if kind == "guest":
+            other, live = ACCOUNT_DECK, True
+        elif account and rng.random() >= deck_mix[0] / sum(deck_mix):
             share = extras["conditions"].live_decks
             live = bool(share) and rng.random() < share
             other = (DEFAULT_POOL if not focus.low_arena else extras["live_pool" if live else "low_pool"]).sample(
@@ -432,7 +531,7 @@ def _new_game(match, kind, snapshot, seed, rng, settings, deck_counts, extras):
             levels = conditions.levels(extras["levels"], seed, *rows)
     match.reset(kind, snapshot, seat, seed, own, other, settings, levels=levels, reactions=reactions,
                 focus=focus)
-    match.style = SELF if kind == "scripted" else draw(rng, settings.get("opponent_styles"))
+    match.style = SELF if kind in ("scripted", "guest") else draw(rng, settings.get("opponent_styles"))
 
 
 def collect(matches, names, pools, settings, models, paths, rng, actor, iteration, pipe, record_policy,
@@ -453,6 +552,7 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
     rows_by_stream = [[] for _ in matches]
     segments = [[] for _ in matches]
     games, fault_decks, timing = [], [], defaultdict(float)
+    elixir_at_play_sum, elixir_at_play_count = 0., 0
     if deck_counts is None:
         deck_counts = Counter()
     resolver = {"plain": CleanFeatures, "units": UnitFeatures}[settings.get("critic", "plain")](matches[0].vector)
@@ -463,6 +563,9 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
     max_games = TRAIN_SEED_LIMIT // (settings["actors"] * settings["envs"])
     # Absolute iteration blocks keep the seed namespace disjoint across resume.
     # One environment starts at most one game per decision of its own quota.
+    late_share, late_rush = settings.get("late_lead") or (0., 0.)
+    late_hold = settings.get("late_hold")
+    guest_share = (settings.get("guest") or (None, 0.))[1]
     slowest = extras["conditions"].delays[-1][0] if settings.get("live_delay") else 0
     games_per_rollout = max(limits) * (1 + slowest)
     completed = [0] * len(matches)
@@ -480,11 +583,11 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
         active = [(i, m) for i, m in enumerate(matches) if completed[i] < limits[i]]
         groups = defaultdict(list)
         learned, first_rows, new_games = [], [], set()
+        keep, take_up = [], []
         for i, m in active:
             if m.done:
-                kind = rng.choices(OPPONENTS, weights=settings["league"], k=1)[0]
-                if kind == "snapshot" and not snapshots:
-                    kind = "everlight"
+                # Without a guest, keep the league draw before the take-up draw for old seeds.
+                kind = None if guest_share else _opponent_kind(rng, settings["league"], snapshots)
                 if kind == "snapshot" and not served and not any(other.snapshot and not other.done for other in matches):
                     picked = rng.choice(snapshots)
                     if picked != active_snapshot:
@@ -505,15 +608,41 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                     raise RuntimeError("training seed namespace exhausted")
                 seed = training_seed(settings["seed"], episode_id * settings["actors"] * len(matches)
                                      + actor * len(matches) + i)
-                _new_game(m, kind, active_snapshot if kind == "snapshot" else None, seed, rng, settings,
-                          deck_counts, extras)
-                new_games.update((id(m), side) for side in range(2))
+                go_on = bool(m.kept) and rng.random() < late_share
+                if go_on:
+                    try:
+                        m.take_up(seed)
+                    except Exception:  # The engine refuses to copy some boards.
+                        m.kept, go_on = None, False
+                        counts["kept_refused"] += 1
+                if go_on:
+                    if rng.random() < late_rush and m.kind != "guest":
+                        m.style = "rush"
+                    take_up.append(i)
+                else:
+                    if kind is None:
+                        kind = _opponent_kind(rng, settings["league"], snapshots, guest_share)
+                    _new_game(m, kind, active_snapshot if kind == "snapshot" else None, seed, rng, settings,
+                              deck_counts, extras)
+                    new_games.update((id(m), side) for side in range(2))
+            if late_share and not m.was_kept and m.kind != "scripted" and not busy(m.reactions, m.seat) and m.leads_late():
+                m.was_kept = True
+                try:
+                    m.keep()
+                    keep.append(i)
+                    counts["kept"] += 1
+                except Exception:
+                    m.kept = None
+                    counts["kept_refused"] += 1
+            if late_hold:
+                m.hold(rng, *late_hold)
             m.vector.actions.fill(WAIT)
             other = 1 - m.seat
             if not busy(m.reactions, m.seat):
                 learner = (m, m.seat, m.encode(m.seat, names))
-                if not rows_by_stream[i]:
+                if not rows_by_stream[i] or m.taken_up:
                     first_rows.append(m)
+                    m.taken_up = False
                 learned.append(learner)
                 groups["current"].append(learner)
             if busy(m.reactions, other):
@@ -530,7 +659,7 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
             learner_keys = {(id(m), side) for m, side, _ in learned}
             wanted = {(id(m), m.seat) for m in first_rows} if record_policy else set()
             if rows:
-                reply = ask(pipe, rows, envs=env_of, learners=learner_keys, fresh=new_games, want=wanted,
+                reply = ask(pipe, rows, envs=env_of, learners=learner_keys, fresh=new_games, want=wanted, keep=keep, take_up=take_up,
                             reference=need_ref)
                 valid, has_legal = _commands([row[:3] for row in rows], reply.packed.tolist(), mask_stats)
                 keys = [(id(m), side) for m, side, _, _ in rows]
@@ -605,12 +734,17 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
             vector, side = m.vector, m.seat
             features, phi = resolver(vector, side, vector.info(0), settings)
             rows = rows_by_stream[i]
+            schema = vector.schema
+            own = vector.observations[0, side]
+            elixir = schema.field(own, "elixir")
             if j is not None:
-                own = vector.observations[0, side]
-                full = vector.schema.field(own, "elixir") >= vector.max_elixir * vector.schema.scales["elixir_scale"]
+                full = not m.held and elixir >= vector.max_elixir * schema.scales["elixir_scale"]
                 wait = vector.actions[0, side] == WAIT
                 m.full += int(full)
                 m.full_wait += int(full and wait)
+                m.steps += int(not m.held)
+                m.chosen += int(not wait)
+                counts["held"] += int(m.held)
                 counts["full"] += int(full)
                 counts["full_wait"] += int(full and wait)
                 if full and learner_legal[j]:
@@ -624,10 +758,17 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                 m.start = False
             decision = m.pending
             give(vector, m.reactions)
+            # Queued cards can execute on WAIT. Use the pre-cost gauge for the
+            # step in which the opposite seat's accepted-play counter advances.
+            before_plays = schema.field(vector.observations[0, 1 - side], "enemy_play_count")
             vector.step()
             info = vector.info(0)
             broken = bool(info["fault"] or info["truncated"])
             m.done = broken or bool(vector.dones[0])
+            if not broken:
+                plays = schema.field(vector.observations[0, 1 - side], "enemy_play_count")
+                if plays > before_plays:
+                    m.elixir_at_play_sum += float(elixir) * int(plays - before_plays) / schema.scales["elixir_scale"]
             if view and i == 0:
                 view.send(m, iteration)
             terminal = None
@@ -635,6 +776,8 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                 # One refused battle must not end an overnight run. It has no result:
                 # close the stream with zero reward and keep the row out of the policy loss.
                 counts["fault"] += 1
+                if m.late:
+                    m.kept = None
                 if info["fault"]:
                     fault_decks.append({
                         "learner": list(m.own_deck),
@@ -648,15 +791,20 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                 after = 0.
                 decision.valid = False
             elif m.done:
-                # The other seat's enemy_play_count counts accepted, executed plays.
-                plays = vector.schema.field(vector.observations[0, 1 - side], "enemy_play_count")
                 winner = info["winner"]
                 if winner not in (side, 1 - side, vector.schema.winner_draw):
                     raise RuntimeError(f"unrecognized terminal result {info}")
                 won = winner == side
                 draw = winner == vector.schema.winner_draw
                 terminal = 1. if won else settings["draw_reward"] if draw else -1.
-                games.append((m.kind if m.style == SELF else m.style, "win" if won else "draw" if draw else "loss", plays, m.full, m.full_wait))
+                answers = vector.schema.field(vector.observations[0, side], "enemy_play_count")
+                games.append(("late_lead" if m.late else m.kind if m.style == SELF else m.style,
+                              "win" if won else "draw" if draw else "loss", plays, m.full, m.full_wait, answers,
+                              m.steps, m.chosen))
+                # Like plays_per_game, count only completed games, including
+                # the inherited prefix when a kept battle is taken up again.
+                elixir_at_play_sum += m.elixir_at_play_sum
+                elixir_at_play_count += int(plays)
                 after = 0.
             else:
                 _, after = resolver(vector, side, info, settings)
@@ -675,6 +823,7 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                 resolver(m.vector, m.seat, m.vector.info(0), settings)[0]}
                for m, seq in zip(matches, segments, strict=True)]
     return {"streams": streams, "games": games, "fault_decks": fault_decks,
+            "elixir_at_play_sum": elixir_at_play_sum, "elixir_at_play_count": elixir_at_play_count,
             "timing": dict(timing),
             "decisions": sum(limits), "full_counts": dict(counts), "mask_stats": vars(mask_stats),
             "seconds": perf_counter() - start, "rss_bytes": process_rss(),
@@ -706,15 +855,20 @@ def actor_main(pipe, actor, settings, scratch):
         wrapper = BatchedFirstLight(model, bundle, load_catalog(str(ROOT / "configs/cards.yaml")))
         snapshot = None
         with ExitStack() as stack, torch.no_grad():
-            matches = []
-            for _ in range(settings["envs"]):
+            def battle():
                 # The Python vector API cannot replace the decks of one live
                 # slot. Independent 1-wide vectors share this actor's one JVM.
-                v = stack.enter_context(engine.VectorBattle(
+                return stack.enter_context(engine.VectorBattle(
                     1, 1, install=INSTALL, tables=TABLES, config=config, fields=True,
                     jvm_args=("-Xmx1500m", "-XX:ActiveProcessorCount=2"),
                 ))
+
+            matches = []
+            for _ in range(settings["envs"]):
+                v = battle()
                 matches.append(Match(v, engine.ScriptedBot().bind(v), wrapper, DeckRowCache(v)))
+                if settings.get("late_lead"):
+                    matches[-1].store = battle()
             names = NameMap(v.metadata)
             view = LiveView(v) if actor == 0 else None  # The launcher can watch one battle.
             pools = [USER_DECK, *TRAIN_DECKS]

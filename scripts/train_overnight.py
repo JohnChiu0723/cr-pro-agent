@@ -124,6 +124,9 @@ def main() -> int:
             out / "train.log", silence=900, limit=max(60.0, deadline - time.monotonic()))
         after = last_iteration(out)
         say(out, f"training block ended code={code} iterations {before} -> {after}")
+        if code == 3:
+            say(out, "the trainer stopped on drift; not restarting")
+            return 3
         if after > before:
             failures = 0
         if code != 0 and time.monotonic() < deadline:

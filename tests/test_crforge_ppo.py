@@ -1,9 +1,222 @@
+import json
 import math
-from dataclasses import fields, is_dataclass, replace
+import shutil
+from dataclasses import dataclass, fields, is_dataclass, replace
+from itertools import count
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 import torch
+
+
+DRIFT_LIMITS = (.25, .75, 1., .125)
+
+
+def _drift_row(gate=.5, elixir=6., kl=.0625):
+    return dict(gate_prob_mean=gate, elixir_at_play_mean=elixir, reference_kl=kl)
+
+
+@pytest.mark.parametrize("gate,kl,reason", [
+    (.24, .0625, "gate_prob_mean"), (.76, .0625, "gate_prob_mean"),
+    (.25, .125, None), (.75, .125, None),
+    (.5, .126, "reference_kl"), (None, .126, "reference_kl"),
+    (.24, None, "gate_prob_mean"), (None, None, None),
+])
+def test_drift_stop_round_twenty_gate_and_kl_boundaries(gate, kl, reason):
+    from training.crforge_rl.train_ppo import _drift_stop_reason
+
+    # Pre-baseline extremes do not leak into the first window.
+    history = [_drift_row(.99, 10., 1.)] * 15 + [_drift_row(gate, None, kl)] * 5
+    assert _drift_stop_reason(history[:19], DRIFT_LIMITS) is None
+    actual = _drift_stop_reason(history, DRIFT_LIMITS)
+    assert actual is None if reason is None else actual is not None and reason in actual
+    assert _drift_stop_reason(history, None) is None
+
+
+def test_drift_stop_uses_frozen_baseline_and_requires_complete_windows():
+    from training.crforge_rl.train_ppo import _drift_stop_reason
+
+    first = [_drift_row(elixir=10.)] * 15
+    baseline = [_drift_row(elixir=8.)] + [_drift_row(elixir=5.5)] * 4  # mean 6
+    equal = [_drift_row(elixir=5.)] * 5
+    low = [_drift_row(elixir=4.5)] * 5
+    assert _drift_stop_reason(first + baseline + equal, DRIFT_LIMITS) is None
+    # Enough modest rounds to catch an accidentally rolling baseline.
+    history = first + baseline + equal * 3 + low
+    assert "elixir_at_play_mean" in _drift_stop_reason(history, DRIFT_LIMITS)
+    assert _drift_stop_reason(first + baseline[:-1] + [_drift_row(elixir=None)] + low, DRIFT_LIMITS) is None
+    assert _drift_stop_reason(history[:-1] + [_drift_row(elixir=None)], DRIFT_LIMITS) is None
+    assert _drift_stop_reason(first + baseline + [_drift_row(.1, None, 1.)] * 4
+                              + [_drift_row(None, None, None)], DRIFT_LIMITS) is None
+
+
+def _actor_payload(**telemetry):
+    return dict(decisions=1, timing={}, games=[], full_counts={}, mask_stats={},
+                rss_bytes=0, allocated=None, reserved=None, streams=[], **telemetry)
+
+
+def test_drift_stop_elixir_payload_aggregation():
+    from training.crforge_rl.train_ppo import _aggregate_payloads
+
+    old = _actor_payload()
+    first = _actor_payload(elixir_at_play_sum=8., elixir_at_play_count=1)
+    second = _actor_payload(elixir_at_play_sum=12., elixir_at_play_count=3)
+    assert _aggregate_payloads([old])["elixir_at_play_mean"] is None
+    assert _aggregate_payloads([old, first, second])["elixir_at_play_mean"] == 5.
+
+
+@pytest.mark.parametrize("limits", [
+    (".5", ".5", "1", "1"), (".5", ".4", "1", "1"),
+    (".2", ".8", "0", "1"), (".2", ".8", "1", "-1"),
+    (".2", ".8", "1", "inf"), (".2", ".8", "nan", "1"),
+    ("nan", "0", "1", "1"), (".2", ".8", "1"),
+])
+def test_drift_stop_cli_rejects_invalid_limits(tmp_path, monkeypatch, capsys, limits):
+    from training.crforge_rl import train_ppo
+
+    base = tmp_path / "base.pt"
+    base.touch()
+    monkeypatch.setattr(train_ppo, "full_speed", lambda: None)
+    monkeypatch.setattr(train_ppo, "engine_unavailable_reason", lambda: None)
+    monkeypatch.setattr(train_ppo, "run", lambda _: pytest.fail("invalid limits reached training"))
+    with pytest.raises(SystemExit) as exc:
+        train_ppo.main(["--base", str(base), "--drift-stop", *limits])
+    assert exc.value.code == 2
+    expected = "--drift-stop needs" if len(limits) == 4 else "expected 4 arguments"
+    assert expected in capsys.readouterr().err
+
+
+@pytest.fixture
+def drift_trainer(monkeypatch, tmp_path):
+    from training.crforge_rl import train_ppo
+
+    class Policy(torch.nn.Linear):
+        config = _MinimalPolicyConfig()
+        play_adapter = None
+
+    def update_policy(net, *_, policy_step, **__):
+        with torch.no_grad():
+            net.weight.add_(1)
+        return {"policy_step": policy_step + 1, "ratio_mean": None}
+
+    actor = SimpleNamespace(idx=0, conn=SimpleNamespace(send=lambda _: None))
+    last = SimpleNamespace(elixir=6., gate=.5, collections=0, interrupt=False, shutdowns=0)
+    artifact = tmp_path / "actor.pt"
+
+    def collect(*_):
+        if last.interrupt:
+            raise KeyboardInterrupt
+        last.collections += 1
+        torch.save(_actor_payload(elixir_at_play_sum=last.elixir, elixir_at_play_count=1), artifact)
+        return {0: (artifact, 0., 0.)}
+
+    def shutdown(_):
+        last.shutdowns += 1
+
+    monkeypatch.setattr(train_ppo, "load_catalog_bundle", lambda: None)
+    monkeypatch.setattr(train_ppo, "time", SimpleNamespace(monotonic=count().__next__))
+    monkeypatch.setattr(train_ppo, "load_firstlight_model", lambda *_, **__: Policy(1, 1))
+    monkeypatch.setitem(train_ppo.CRITICS, "plain", lambda: torch.nn.Linear(1, 1))
+    monkeypatch.setattr(train_ppo, "_spawn_actors", lambda *_: [actor])
+    monkeypatch.setattr(train_ppo, "_wait_ready", lambda *_: None)
+    monkeypatch.setattr(train_ppo, "_recv_results", collect)
+    recorder = SimpleNamespace(deck=torch.zeros(1), take=lambda: [])
+    monkeypatch.setattr(train_ppo, "_policy_server",
+                        lambda *_: SimpleNamespace(recorder=recorder, start_iteration=lambda *_: None,
+                                                   serve=collect, rows=0, batches=0, busy=0.))
+    monkeypatch.setattr(train_ppo, "round_record", lambda *_: {})
+    monkeypatch.setattr(train_ppo.live_check, "require", lambda *_: None)
+    monkeypatch.setattr(train_ppo, "_shutdown", shutdown)
+    monkeypatch.setattr(train_ppo, "_compute_values_gae", lambda *_: (
+        [], None, torch.tensor([0., 1.]), torch.tensor([0., 1.]),
+        0., 0., 0., 0., last.gate, 0.,
+    ))
+    monkeypatch.setattr(train_ppo, "_train_critic", lambda *_: 0.)
+    monkeypatch.setattr(train_ppo, "_train_policy", update_policy)
+    monkeypatch.setattr(train_ppo, "full_speed", lambda: None)
+    monkeypatch.setattr(train_ppo, "engine_unavailable_reason", lambda: None)
+    base = tmp_path / "base.pt"
+    base.touch()
+
+    def execute(out, rounds, *, resume=False, enabled=True, pool=False):
+        return train_ppo.main(["--base", str(base), "--out", str(out), "--actor-device",
+                               "server" if pool else "cpu", "--actors", "1",
+                               "--critic-warmup", "0", "--snapshot-every", "0",
+                               "--start-iteration", "100", "--iterations", str(rounds)]
+                              + (["--resume"] if resume else [])
+                              + (["--pool", str(base), "--account-deck", "--live-levels", "1"] if pool else [])
+                              + (["--drift-stop", *map(str, DRIFT_LIMITS)] if enabled else []))
+
+    return execute, last
+
+
+@dataclass
+class _MinimalPolicyConfig:
+    pass
+
+
+def test_drift_stop_resume_uses_checkpoint_history_and_exits_after_saving(
+    drift_trainer, tmp_path, capsys,
+):
+    execute, last = drift_trainer
+    out = tmp_path / "training"
+    assert execute(out, 20) == 0
+    last.interrupt = True
+    assert execute(out, 1, resume=True) == 130
+    last.interrupt = False
+    last.elixir = 4.
+    (out / "policy.pt").unlink()
+    (out / "metrics.jsonl").unlink()  # history must come from latest.pt only
+    assert execute(out, 10, resume=True) == 3
+    assert last.collections == 23
+    assert last.shutdowns == 3
+    lines = [json.loads(line) for line in (out / "metrics.jsonl").read_text().splitlines()]
+    assert [line["drift_stop"] for line in lines[:-1]] == [None, None]
+    assert "elixir_at_play_mean" in lines[-1]["drift_stop"]
+    assert lines[-1]["elixir_at_play_mean"] == 4.
+    assert f"[train] drift stop: {lines[-1]['drift_stop']}" in capsys.readouterr().err
+    checkpoint = torch.load(out / "latest.pt", weights_only=True)
+    exported = torch.load(out / "policy.pt", weights_only=True)
+    assert checkpoint["iteration"] == lines[-1]["iteration"]
+    assert checkpoint["policy_step"] == 23
+    for key in exported["model_state_dict"]:
+        torch.testing.assert_close(exported["model_state_dict"][key], checkpoint["model_state_dict"][key])
+
+
+@pytest.mark.parametrize("mode", ["copied", "legacy", "disabled", "never_enabled"])
+def test_drift_stop_without_same_run_enabled_history(drift_trainer, tmp_path, mode):
+    execute, last = drift_trainer
+    out = tmp_path / "training"
+    assert execute(out, 19, enabled=mode != "legacy") == 0
+    if mode == "copied":
+        copy = tmp_path / "copied"
+        copy.mkdir()
+        shutil.copyfile(out / "latest.pt", copy / "latest.pt")
+        out = copy
+    if mode == "never_enabled":
+        out = tmp_path / "fresh"
+    last.gate = .99
+    # Long enough to hit a bad window with carried history, but not from scratch.
+    rounds = 24 if mode == "never_enabled" else 8
+    assert execute(out, rounds, resume=True, enabled=mode not in {"disabled", "never_enabled"}) == 0
+    lines = [json.loads(line) for line in (out / "metrics.jsonl").read_text().splitlines()]
+    assert all(line["drift_stop"] is None for line in lines)
+
+
+def test_drift_stop_pool_exports_the_fixed_policy_when_stopping(drift_trainer, tmp_path):
+    execute, last = drift_trainer
+    out = tmp_path / "training"
+    assert execute(out, 19) == 0
+    old = torch.load(out / "latest.pt", weights_only=True)
+    (out / "policy.pt").unlink()
+    last.gate = .99
+    assert execute(out, 8, resume=True, pool=True) == 3
+    latest = torch.load(out / "latest.pt", weights_only=True)
+    assert latest["policy_step"] == old["policy_step"]
+    torch.testing.assert_close(latest["model_state_dict"]["weight"], old["model_state_dict"]["weight"])
+    exported = torch.load(out / "policy.pt", weights_only=True)
+    assert not torch.equal(exported["model_state_dict"]["weight"], latest["model_state_dict"]["weight"])
 
 
 def test_shaping_telescopes_and_ignores_terminal_board():
@@ -490,7 +703,8 @@ def test_kl_stop_skips_update_and_lr_warmup(monkeypatch):
     assert opt.param_groups[0]["lr"] == pytest.approx(settings["policy_lr"] * 2 / 20)
 
 
-def test_chunked_policy_update_equals_whole_minibatch(monkeypatch):
+@pytest.mark.parametrize("held", [False, True])
+def test_chunked_policy_update_equals_whole_minibatch(monkeypatch, held):
     from torch import nn
     from training.crforge_rl import train_ppo
 
@@ -507,19 +721,22 @@ def test_chunked_policy_update_equals_whole_minibatch(monkeypatch):
                  "valid": torch.rand(4, generator=generator) > .3, "adv": torch.randn(4, generator=generator)}
                 for _ in range(5)]
     segments.append(dict(segments[0], valid=torch.zeros(4, dtype=torch.bool)))
+    if held:  # The last one is a battle in which the learner could not play: it teaches through the reference only.
+        segments = [dict(s, reference=None) for s in segments]
 
     def replay(net, chunk, settings, device):
         x, valid, adv = (torch.cat([s[k] for s in chunk]) for k in ("x", "valid", "adv"))
         n = len(valid)
-        return {"logp": x @ net.p, "old_logp": torch.zeros(n), "adv": adv, "valid": valid, "legal": valid,
+        return {"logp": x @ net.p, "old_logp": torch.zeros(n), "adv": adv, "valid": valid,
+                "legal": torch.ones_like(valid) if held else valid,
                 "entropy": (x @ net.p) ** 2, "gate": torch.zeros(n, 2), "candidate": torch.zeros(n, 6),
                 "location": torch.zeros(n, 576), "grid": torch.zeros(n, dtype=torch.bool),
                 "actions_flat": torch.zeros(n, 3, dtype=torch.long)}
 
     monkeypatch.setattr(train_ppo, "_replay_minibatch", replay)
-    monkeypatch.setattr(train_ppo, "_reference_kl_tensor", lambda *a, **k: None)
+    monkeypatch.setattr(train_ppo, "_reference_kl_tensor", lambda mb, outs, *a: (outs["logp"] - 1) ** 2 if held else None)
     monkeypatch.setattr(train_ppo, "_post_update_kl", lambda *a, **k: {})
-    settings = {"seed": 0, "epochs": 1, "minibatch_sequences": 6, "clip": .1, "kl_initial": 0., "kl_min": 0.,
+    settings = {"seed": 0, "epochs": 1, "minibatch_sequences": 6, "clip": .1, "kl_initial": .5 * held, "kl_min": .5 * held,
                 "kl_anneal": 1000, "target_kl": 1., "entropy_coef": .01, "bf16": False, "policy_lr": 1.}
     updated = []
     for size in (1, 4, 6):
@@ -529,6 +746,10 @@ def test_chunked_policy_update_equals_whole_minibatch(monkeypatch):
                                          torch.device("cpu"), 0)
         assert result["minibatches_run"] == 1
         updated.append((net.p.detach().clone(), result["approx_kl"], result["policy_loss"]))
+        if held:
+            x, n_valid = torch.cat([s["x"] for s in segments]), sum(int(s["valid"].sum()) for s in segments)
+            expected = ((x @ torch.tensor([.01, -.02]) - 1) ** 2).sum().item() / n_valid
+            assert result["reference_kl"] == pytest.approx(expected, rel=1e-5)
     for params, kl, loss in updated[1:]:
         assert torch.allclose(params, updated[0][0], atol=1e-6)
         assert kl == pytest.approx(updated[0][1], abs=1e-6) and loss == pytest.approx(updated[0][2], abs=1e-6)
@@ -623,6 +844,85 @@ def test_t1_batched_inference_and_seeded_reproducibility(everlight):
     assert calls_a == 1 and steps_a == 2
     assert calls_b == 1 and steps_b == 2
     assert actions_a == actions_b
+
+
+def test_server_routes_guest_rows_and_keeps_their_memory(monkeypatch):
+    from contextlib import nullcontext
+    from dataclasses import dataclass
+    from types import SimpleNamespace
+
+    import numpy as np
+
+    from cr_agent.policy.firstlight_v4.tensors import RecurrentPolicyStateV4, TensorRecordV4
+    from training.crforge_rl import inference_server as server
+    from training.crforge_rl.styles import SELF
+
+    @dataclass
+    class Obs(TensorRecordV4):
+        row: torch.Tensor
+
+        def index_select(self, rows):
+            return Obs(self.row[rows])
+
+    class Net:
+        def __init__(self, tag, width=1):
+            self.tag, self.width = tag, width
+            self.inputs = None
+
+        def initial_state(self, n, *, device):
+            return RecurrentPolicyStateV4(hidden=torch.zeros(n, self.width, device=device),
+                                          cell=torch.zeros(n, self.width, device=device))
+
+        def __call__(self, obs, state, *, validate):
+            assert state.hidden.shape == state.cell.shape == (len(obs.row), self.width)
+            self.inputs = state
+            return SimpleNamespace(encoded=None, state=state)
+
+    calls = []
+
+    def distribution(net, obs, context, *, action, sample_rows, heat):
+        calls.append((net.tag, obs.row.tolist(), None if heat is None else heat[0].flatten().tolist()))
+        change = obs.row[:, None] * torch.arange(1, net.width + 1)
+        state = RecurrentPolicyStateV4(hidden=context.state.hidden + change,
+                                       cell=context.state.cell - change)
+        zeros = torch.zeros(len(obs.row))
+        return SimpleNamespace(state=state, action=obs.row.new_full((len(obs.row), 3), net.tag),
+                               grid=zeros.bool(), legal=zeros.bool(), log_prob=zeros, entropy=zeros,
+                               gate=zeros[:, None].expand(-1, 2), candidate=zeros[:, None].expand(-1, 5),
+                               location=zeros[:, None])
+
+    monkeypatch.setattr(server, "first_distribution", distribution)
+    guest_net = Net(4, width=2)
+    policy = server.PolicyServer(Net(1), Net(2), {"actors": 2, "envs": 2, "bf16": False, "explore": (2., 3.)},
+                                 "cpu", lambda *_: nullcontext(), None, guest=guest_net)
+    policy.snapshot = Net(3)
+    guest = server.KINDS["guest"]
+
+    def request(rows, envs, sides, kinds, *, fresh=False, keep=(), take_up=()):
+        return server.Request(Obs(np.array(rows)), np.array(envs), np.array(sides), np.array(kinds),
+                              np.full(len(rows), fresh), np.array(kinds) == server.LEARNER, [SELF] * len(rows), True,
+                              np.array(keep, dtype=np.int64), np.array(take_up, dtype=np.int64))
+
+    a = request([7, 1, 2], [0, 0, 1], [1, 0, 0], [guest, server.LEARNER, server.CURRENT], fresh=True)
+    b = request([3, 11, 4], [0, 1, 1], [0, 1, 0], [server.SNAPSHOT, guest, server.EVERLIGHT], fresh=True)
+    first, second = policy.answer([(0, a), (1, b)])
+    assert calls == [(1, [1, 2], [2., 1.]), (3, [3], None), (2, [4, 1], [1., 2.]), (4, [7, 11], None)]
+    assert first.packed[:, 0].tolist() == [4, 1, 1]
+    assert second.packed[:, 0].tolist() == [3, 4, 2]
+    assert first.numbers.shape == (1, 4) and first.reference.shape == (1, 8)
+    assert first.hidden.shape == first.cell.shape == (1, 1)
+    assert second.numbers.shape[0] == second.reference.shape[0] == 0
+
+    def again(*, fresh=False, keep=(), take_up=()):
+        policy.answer([(0, request([5], [0], [1], [guest], fresh=fresh, keep=keep, take_up=take_up)),
+                       (1, request([9], [1], [1], [guest]))])
+
+    for kwargs, expected in (({"keep": [0]}, (7., 11.)), ({}, (12., 20.)),
+                             ({"take_up": [0]}, (7., 29.)), ({"fresh": True}, (0., 38.))):
+        again(**kwargs)
+        hidden = torch.tensor([[v, 2 * v] for v in expected])
+        torch.testing.assert_close(guest_net.inputs.hidden, hidden)
+        torch.testing.assert_close(guest_net.inputs.cell, -hidden)
 
 
 def test_snapshot_prune_defers_locked_file(tmp_path, monkeypatch):

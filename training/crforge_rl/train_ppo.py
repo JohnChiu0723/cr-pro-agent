@@ -23,6 +23,7 @@ from collections import defaultdict
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
+from statistics import mean
 from types import SimpleNamespace
 from multiprocessing import get_context
 
@@ -37,6 +38,7 @@ from cr_agent.policy.firstlight_v4.tensors import (
 
 from .decks import FOCUS_DECKS
 from .duel import ROOT, engine_unavailable_reason
+from . import live_check
 from .inference_server import PolicyServer
 from .live_conditions import Conditions
 from .pool import Recorder, round_record
@@ -123,9 +125,14 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--base", type=Path, default=DEFAULTS["base"])
     parser.add_argument("--anchor", type=Path,
                         help="policy the KL weight holds the learner to, if not --base (server mode only)")
+    parser.add_argument("--anchor-lead-tower-up", action="store_true",
+                        help="show the anchor the fallen enemy tower at full health while it is one tower ahead in the "
+                             "last 35 s of regular time, so that the learner is pulled to play those leads (needs --anchor)")
     parser.add_argument("--pool", type=Path, metavar="POLICY",
                         help="do not train a policy: play this one, record every iteration in out/pool for "
                              "advise.py and train only the critic (server mode, account deck and --resume only)")
+    parser.add_argument("--guest", nargs=2, metavar=("POLICY", "SHARE"),
+                        help="play a fixed policy on the account deck for this share of new battles")
     parser.add_argument("--explore", nargs=2, type=float, metavar=("CARD", "TILE"),
                         help="flatten the learner's choice of card and tile while training; "
                              "the saved policy is not flattened (server mode only)")
@@ -163,6 +170,16 @@ def _parser() -> argparse.ArgumentParser:
                         help="give each side the towers' health at their levels, relative to its own cards")
     parser.add_argument("--full-view", action="store_true",
                         help="show the learner spells in flight and on the ground, and units left out until 2026-12-26")
+    live_check.add_argument(parser)
+    parser.add_argument("--late-lead", nargs=2, type=float, metavar=("SHARE", "RUSH"),
+                        help="start this share of the battles where the learner led by one tower with at most 35 s of regular "
+                             "time left; in the share RUSH of those the opponent goes all in")
+    parser.add_argument("--late-hold", nargs=3, type=float, metavar=("SHARE", "SHORTEST", "LONGEST"),
+                        help="in this share of the late one-tower leads the learner cannot play for that many seconds, so that "
+                             "it also learns to start again after a long wait; those decisions teach through the KL weight only")
+    parser.add_argument("--anchor-forward", action="store_true",
+                        help="measure the divergence from the KL reference's side, as kickstarting does; it also pulls where "
+                             "the learner has given up a choice the reference would make")
     parser.add_argument("--opponent-noise", action="store_true", default=DEFAULTS["opponent_noise"])
     parser.add_argument("--kl-initial", type=float, default=DEFAULTS["kl_initial"])
     parser.add_argument("--kl-min", type=float, default=DEFAULTS["kl_min"])
@@ -170,6 +187,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--kl-target", type=float, default=DEFAULTS["kl_target"],
                         help="hold the divergence from --base near this value by adjusting the KL weight every "
                              "iteration, from --kl-initial and never under --kl-min (0: follow the schedule)")
+    parser.add_argument("--drift-stop", nargs=4, type=float, metavar=("GATE_LOW", "GATE_HIGH", "ELIXIR_DROP", "KL_MAX"),
+                        help="stop on five-round metric drift from round 20 onward (default: off)")
     parser.add_argument("--decisions-per-actor", type=int, default=DEFAULTS["decisions_per_actor"])
     parser.add_argument("--sequence-length", type=int, default=DEFAULTS["sequence_length"])
     parser.add_argument("--gamma", type=float, default=DEFAULTS["gamma"])
@@ -198,7 +217,9 @@ def _build_settings(args: argparse.Namespace) -> dict:
     settings = {
         "base": str(args.base.resolve()),
         "anchor": str(args.anchor.resolve()) if args.anchor else None,
+        "anchor_lead_tower_up": args.anchor_lead_tower_up,
         "pool": str(args.pool.resolve()) if args.pool else None,
+        "guest": (str(Path(args.guest[0]).resolve()), float(args.guest[1])) if args.guest else None,
         "explore": args.explore,
         "opponent_styles": parse_mix(args.opponent_styles),
         "trainable": args.trainable,
@@ -221,6 +242,9 @@ def _build_settings(args: argparse.Namespace) -> dict:
         "live_decks": args.live_decks,
         "see_levels": args.see_levels,
         "full_view": args.full_view,
+        "late_lead": args.late_lead,
+        "late_hold": args.late_hold,
+        "anchor_forward": args.anchor_forward,
         "live_noise": args.live_noise,
         "vision_noise": args.vision_noise,
         "opponent_noise": args.opponent_noise,
@@ -249,6 +273,8 @@ def _build_settings(args: argparse.Namespace) -> dict:
         "resume": args.resume,
         "out": str(args.out.resolve()) if args.out is not None else None,
     }
+    if args.drift_stop is not None:
+        settings["drift_stop"] = args.drift_stop
     return settings
 
 
@@ -330,13 +356,14 @@ def _policy_server(net, settings: dict, bundle, device: torch.device) -> PolicyS
             model.refresh_rollout_static_memory()
         return model
 
-    anchor = settings.get("anchor")
+    anchor, guest = settings.get("anchor"), settings.get("guest")
     recorder = None
     if settings["pool"]:
         anchor, names = None, bundle["name_to_vocab"]
         recorder = Recorder(settings["actors"] * settings["envs"], [int(names[card]) for card in FOCUS_DECKS[settings["focus_deck"]].cards], device)
     return PolicyServer(net, fixed(settings["base"]), settings, device, autocast, load_snapshot,
-                        anchor=fixed(anchor) if anchor else None, recorder=recorder)
+                        anchor=fixed(anchor) if anchor else None, recorder=recorder,
+                        guest=fixed(guest[0]) if guest else None)
 
 
 def _wait_ready(actors: list[_Actor], timeout: float) -> None:
@@ -412,6 +439,17 @@ def _interleave_minibatch(segments: list[dict], device: torch.device):
     starts = torch.stack([seg["start"] for seg in segments], dim=1).to(device)
     actions = torch.stack([seg["action"] for seg in segments], dim=1).to(device)
     return obs, initial, starts, actions
+
+
+def _taken_up(segments: list[dict], device: torch.device) -> dict:
+    """Step -> (columns, memories) of the battles in this minibatch that go on from a kept moment."""
+    found = defaultdict(list)
+    for column, seg in enumerate(segments):
+        for step, memory in seg.get("taken_up", {}).items():
+            found[step].append((column, memory))
+    return {step: (torch.tensor([column for column, _ in rows], device=device),
+                   concatenate_padded_tensor_records(tuple(memory for _, memory in rows)).to(device))
+            for step, rows in found.items()}
 
 
 def _compute_values_gae(streams: list[dict], critic: Critic, device: torch.device, settings: dict):
@@ -528,7 +566,7 @@ def _replay_minibatch(net, mb: list[dict], settings: dict, device: torch.device)
     old_logp = torch.stack([s["logp"] for s in mb], dim=1).reshape(-1).to(device)
     with autocast(device, settings["bf16"]):
         blocks = replay_packed(net, obs, initial, starts, actions, freeze_core=settings["trainable"] == "heads",
-                               heat=settings.get("explore"))
+                               heat=settings.get("explore"), taken_up=_taken_up(mb, device))
     logp = torch.cat([b.log_prob for b in blocks]).float()
     gate_logits = torch.cat([b.gate for b in blocks]).float()
     cand_logits = torch.cat([b.candidate for b in blocks]).float()
@@ -551,7 +589,7 @@ def _replay_minibatch(net, mb: list[dict], settings: dict, device: torch.device)
     }
 
 
-def _reference_kl_tensor(mb: list[dict], outs: dict, device: torch.device) -> torch.Tensor | None:
+def _reference_kl_tensor(mb: list[dict], outs: dict, device: torch.device, forward: bool = False) -> torch.Tensor | None:
     if not all("reference" in seg for seg in mb):
         return None
     ref_dim = mb[0]["reference"].shape[1]
@@ -561,7 +599,8 @@ def _reference_kl_tensor(mb: list[dict], outs: dict, device: torch.device) -> to
     step = SimpleNamespace(candidate=outs["candidate"], action=outs["actions_flat"],
                            location=outs["location"], grid=outs["grid"], gate=outs["gate"])
     behavior = torch.stack([s["candidate_logp"] for s in mb], dim=1).reshape(-1).to(device)
-    return reference_kl(step, ref[:, 0:2], ref[:, 2:2 + n_c], ref[:, 2 + n_c:2 + n_c + n_l], behavior)
+    return reference_kl(step, ref[:, 0:2], ref[:, 2:2 + n_c], ref[:, 2 + n_c:2 + n_c + n_l], behavior,
+                        forward=forward)
 
 
 def _finite_or_none(value: float | None) -> float | None:
@@ -594,7 +633,7 @@ def _post_update_kl(net, segments: list[dict], settings: dict, device: torch.dev
         delta = torch.where(valid, outs["logp"] - outs["old_logp"], torch.zeros_like(outs["logp"]))
         approx_kl = ((torch.expm1(delta) - delta).sum() / n_valid).item()
         err = (delta[valid].exp() - 1.0).abs()
-        ref_values = _reference_kl_tensor(mb, outs, device)
+        ref_values = _reference_kl_tensor(mb, outs, device, bool(settings.get("anchor_forward")))
         ref_kl = None
         if ref_values is not None:
             legal = outs["legal"]
@@ -653,14 +692,14 @@ def _train_policy(net, policy_opt, segments: list[dict], settings: dict,
             ref_value = None
             for start in range(0, len(mb), replay_chunk):
                 chunk = mb[start:start + replay_chunk]
-                if not any(bool(s["valid"].any()) for s in chunk):
+                if not any(bool(s["valid"].any()) or "reference" in s for s in chunk):
                     continue
                 outs = _replay_minibatch(net, chunk, settings, device)
                 logp, old_logp, adv = outs["logp"], outs["old_logp"], outs["adv"]
                 valid, legal = outs["valid"], outs["legal"]
                 share = int(valid.sum().item()) / n_valid
 
-                if first:
+                if first and share:
                     delta = torch.where(valid, logp - old_logp, torch.zeros_like(logp))
                     ratio_err = (delta[valid].exp() - 1.0).abs()
                     ratio_max = ratio_err.max().item()
@@ -668,11 +707,12 @@ def _train_policy(net, policy_opt, segments: list[dict], settings: dict,
                     first = False
 
                 policy_loss, approx_kl = policy_objective(logp, old_logp, adv, valid, settings["clip"])
-                entropy_term = outs["entropy"][valid].mean()
+                entropy_term = outs["entropy"][valid].sum() / valid.sum().clamp_min(1)
                 loss = share * (policy_loss - settings["entropy_coef"] * entropy_term)
-                ref_values = _reference_kl_tensor(chunk, outs, device)
+                ref_values = _reference_kl_tensor(chunk, outs, device, bool(settings.get("anchor_forward")))
                 if ref_values is not None and legal.any():
-                    ref_kl = share * ref_values[legal].mean()
+                    # Decisions the learner was kept from still teach here, each with the weight of a valid one.
+                    ref_kl = ref_values[legal].sum() / n_valid
                     ref_value = (ref_value or 0.0) + ref_kl.item()
                     if kl_coef > 0:
                         loss = loss + kl_coef * ref_kl
@@ -738,6 +778,8 @@ def _train_policy(net, policy_opt, segments: list[dict], settings: dict,
 
 def _aggregate_payloads(payloads: list[dict]) -> dict:
     total_decisions = sum(p["decisions"] for p in payloads)
+    elixir_sum = sum(p.get("elixir_at_play_sum", 0.0) for p in payloads)
+    elixir_count = sum(p.get("elixir_at_play_count", 0) for p in payloads)
     timing = {}
     games = []
     full = full_wait = full_legal = full_legal_gate_sum = 0.0
@@ -772,7 +814,14 @@ def _aggregate_payloads(payloads: list[dict]) -> dict:
                     fault_cards[card] += 1
     opponent = defaultdict(lambda: defaultdict(int))
     total_plays = 0
-    for kind, result, plays, _, _ in games:
+    waits = {}
+    for name, rows in (("late_lead", [g for g in games if g[0] == "late_lead"]), ("whole", [g for g in games if g[0] != "late_lead"])):
+        held = sum(g[3] for g in rows)
+        waits[name] = sum(g[4] for g in rows) / held if held else None
+    late = [g for g in games if g[0] == "late_lead"]
+    late_steps = sum(g[6] for g in late)
+    answers = sorted(g[5] for g in games if g[0] != "late_lead")
+    for kind, result, plays, *_ in games:
         opponent[kind][result] += 1
         total_plays += plays
     wins = sum(opponent[k]["win"] for k in opponent)
@@ -786,6 +835,18 @@ def _aggregate_payloads(payloads: list[dict]) -> dict:
         "draws": draws,
         "opponent_results": {k: dict(v) for k, v in sorted(opponent.items())},
         "plays_per_game": total_plays / len(games) if games else None,
+        "elixir_at_play_mean": elixir_sum / elixir_count if elixir_count else None,
+        # The opponent must play too, or the learner practises against nobody.
+        "opponent_plays_per_game": sum(answers) / len(answers) if answers else None,
+        "opponent_fewest_plays": answers[0] if answers else None,
+        "full_elixir_wait_by_start": waits,
+        # Battles taken up at a late lead: does the learner still try cards, and does it stop holding a full bar?
+        "late_lead_play": {"battles": len(late), "decisions": late_steps, "plays_per_battle": sum(g[7] for g in late) / len(late),
+                           "play_share": sum(g[7] for g in late) / late_steps, "full_wait_share": sum(g[4] for g in late) / late_steps,
+                           "without_a_play": sum(g[7] == 0 for g in late) / len(late)} if late_steps else None,
+        "late_leads_kept": int(sum(p["full_counts"].get("kept", 0) for p in payloads)),
+        "late_leads_refused": int(sum(p["full_counts"].get("kept_refused", 0) for p in payloads)),
+        "held_decisions": int(sum(p["full_counts"].get("held", 0) for p in payloads)),
         "full_elixir_wait_ratio": full_wait / full if full else None,
         "faults": int(sum(p["full_counts"].get("fault", 0) for p in payloads)),
         "fault_decks": fault_decks,
@@ -801,6 +862,31 @@ def _aggregate_payloads(payloads: list[dict]) -> dict:
         "vram_allocated_max": max((v for v in allocated if v is not None), default=None),
         "vram_reserved_max": max((v for v in reserved if v is not None), default=None),
     }
+
+
+def _drift_stop_reason(rounds: list[dict[str, float | None]], limits: list[float] | None) -> str | None:
+    """Evaluate completed rounds of this run, including same-run resumed rounds."""
+    if limits is None or len(rounds) < 20:
+        return None
+
+    def average(window, key):
+        values = [row.get(key) for row in window]
+        return None if any(value is None or not math.isfinite(value) for value in values) else mean(values)
+
+    gate_low, gate_high, elixir_drop, kl_max = limits
+    recent = rounds[-5:]
+    gate = average(recent, "gate_prob_mean")
+    if gate is not None and not gate_low <= gate <= gate_high:
+        return f"gate_prob_mean five-round mean {gate:.6g} outside [{gate_low:.6g}, {gate_high:.6g}]"
+    elixir = average(recent, "elixir_at_play_mean")
+    baseline = average(rounds[15:20], "elixir_at_play_mean")
+    if elixir is not None and baseline is not None and elixir < baseline - elixir_drop:
+        return (f"elixir_at_play_mean five-round mean {elixir:.6g} fell more than {elixir_drop:.6g} "
+                f"below baseline {baseline:.6g}")
+    kl = average(recent, "reference_kl")
+    if kl is not None and kl > kl_max:
+        return f"reference_kl five-round mean {kl:.6g} exceeds {kl_max:.6g}"
+    return None
 
 
 def _snapshot_list(out: Path) -> list[Path]:
@@ -855,6 +941,10 @@ def run(settings: dict) -> int:
     start_iteration = settings["start_iteration"]
     policy_step = 0
     kl_coef = settings["kl_initial"] if settings["kl_target"] > 0 else None
+    drift_limits = settings.get("drift_stop")
+    drift_rounds = []
+    if drift_limits is not None:
+        drift_out = str(out.resolve())
     if settings["resume"] and (out / "latest.pt").is_file():
         payload = load_training(out / "latest.pt", None if pool else net, critic, None if pool else policy_opt, critic_opt,
                                 expected_base=settings["base"], expected_trainable=settings["trainable"])
@@ -862,6 +952,11 @@ def run(settings: dict) -> int:
         policy_step = int(payload.get("policy_step", 0))
         if kl_coef is not None and payload.get("kl_coef") is not None:
             kl_coef = payload["kl_coef"]
+        if drift_limits is not None:
+            drift_state = payload.get("drift_stop", {})
+            if (drift_state.get("started") and drift_state.get("out") == drift_out
+                    and drift_state.get("iteration") == payload["iteration"]):
+                drift_rounds = drift_state["rounds"]
         for group in policy_opt.param_groups:
             group["eps"] = ADAM_EPS
             group["lr"] = policy_lr_at(settings["policy_lr"], policy_step)
@@ -883,6 +978,13 @@ def run(settings: dict) -> int:
     current_path = out / "current.pt"
     interrupted = False
     iteration = start_iteration - 1
+
+    def drift_checkpoint():
+        if drift_limits is None:
+            return {}
+        return {"drift_stop": {"out": drift_out, "started": bool(drift_rounds),
+                               "iteration": iteration, "rounds": drift_rounds}}
+
     try:
         _wait_ready(actors, READY_TIMEOUT)
         print(f"[train] {settings['actors']} actor(s) ready", file=sys.stderr, flush=True)
@@ -958,13 +1060,26 @@ def run(settings: dict) -> int:
                           f"{policy['ratio_mean']:.4f} exceeds 0.02 (bf16 batch-size error?)",
                           file=sys.stderr, flush=True)
 
+            drift_reason = None
+            if drift_limits is not None:
+                drift_rounds.append({
+                    "gate_prob_mean": gate_prob,
+                    "elixir_at_play_mean": agg["elixir_at_play_mean"],
+                    "reference_kl": policy.get("reference_kl"),
+                })
+                drift_reason = _drift_stop_reason(drift_rounds, drift_limits)
+
             started = time.monotonic()
             if pool:
-                save_critic(out / "latest.pt", critic, critic_opt, iteration)
+                save_critic(out / "latest.pt", critic, critic_opt, iteration, **drift_checkpoint())
+                if drift_reason is not None:
+                    # Export the fixed policy actually played; the resumable PPO
+                    # policy and optimizer in latest.pt remain untouched.
+                    export_policy(net, out / "policy.pt")
             else:
                 save_training(out / "latest.pt", net, critic, policy_opt, critic_opt,
                               iteration, settings, export=out / "policy.pt", policy_step=policy_step,
-                              kl_coef=kl_coef)
+                              kl_coef=kl_coef, **drift_checkpoint())
             stage["save"] = time.monotonic() - started
 
             started = time.monotonic()
@@ -1023,6 +1138,15 @@ def run(settings: dict) -> int:
                 "fault_cards": agg["fault_cards"],
                 "opponent_results": agg["opponent_results"],
                 "plays_per_game": agg["plays_per_game"],
+                "elixir_at_play_mean": agg["elixir_at_play_mean"],
+                "drift_stop": drift_reason,
+                "opponent_plays_per_game": agg["opponent_plays_per_game"],
+                "opponent_fewest_plays": agg["opponent_fewest_plays"],
+                "full_elixir_wait_by_start": agg["full_elixir_wait_by_start"],
+                "late_lead_play": agg["late_lead_play"],
+                "late_leads_kept": agg["late_leads_kept"],
+                "late_leads_refused": agg["late_leads_refused"],
+                "held_decisions": agg["held_decisions"],
                 "full_elixir_wait_ratio": agg["full_elixir_wait_ratio"],
                 "mask_corrections": agg["mask_corrections"],
                 "mask_stats": agg["mask_stats"],
@@ -1043,9 +1167,12 @@ def run(settings: dict) -> int:
             print(f"[train] iteration {iteration}: {agg['decisions']} decisions, "
                   f"{agg['decisions'] / wall_seconds:.1f} dec/s, "
                   f"critic_loss={critic_loss:.4f}"
-                  + (f", approx_kl={policy.get('approx_kl')}, post_update_kl="
-                     f"{post.get('approx_kl')}" if record_policy else ""),
+                   + (f", approx_kl={policy.get('approx_kl')}, post_update_kl="
+                      f"{post.get('approx_kl')}" if record_policy else ""),
                   file=sys.stderr, flush=True)
+            if drift_reason is not None:
+                print(f"[train] drift stop: {drift_reason}", file=sys.stderr, flush=True)
+                return 3
     except KeyboardInterrupt:
         interrupted = True
         print("[train] interrupted; saving checkpoint before exit", file=sys.stderr, flush=True)
@@ -1053,7 +1180,7 @@ def run(settings: dict) -> int:
             if not pool:
                 save_training(out / "latest.pt", net, critic, policy_opt, critic_opt,
                               iteration, settings, export=out / "policy.pt", policy_step=policy_step,
-                              kl_coef=kl_coef)
+                              kl_coef=kl_coef, **drift_checkpoint())
         except Exception as exc:  # noqa: BLE001
             print(f"[train] checkpoint on interrupt failed: {exc}", file=sys.stderr, flush=True)
     finally:
@@ -1068,15 +1195,43 @@ def main(argv: list[str] | None = None) -> int:
     full_speed()
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.drift_stop is not None:
+        low, high, drop, kl_max = args.drift_stop
+        if not all(map(math.isfinite, args.drift_stop)) or not (low < high and drop > 0 and kl_max > 0):
+            parser.error("--drift-stop needs four finite numbers with GATE_LOW < GATE_HIGH, ELIXIR_DROP > 0 and KL_MAX > 0")
     if not args.base.is_file():
         parser.error(f"--base must be a local file: {args.base}")
+    if args.anchor_lead_tower_up and not args.anchor:
+        parser.error("--anchor-lead-tower-up needs --anchor")
     if args.anchor and (not args.anchor.is_file() or args.actor_device != "server"):
         parser.error("--anchor must be a local file and needs --actor-device server")
+    if args.guest:
+        policy, share = args.guest
+        try:
+            share = float(share)
+        except ValueError:
+            parser.error("--guest needs a numeric SHARE")
+        if not 0 < share < 1:
+            parser.error("--guest needs a SHARE strictly between 0 and 1")
+        if not Path(policy).is_file():
+            parser.error("--guest POLICY must be a local file")
+        if not args.account_deck or args.focus_deck == "account" or args.actor_device != "server" or args.pool:
+            parser.error("--guest needs --account-deck, a non-account --focus-deck and --actor-device server, without --pool")
     if args.pool and not (args.pool.is_file() and args.resume and args.account_deck and args.actor_device == "server"
                           and args.out and (args.out / "latest.pt").is_file()):
         parser.error("--pool needs a local file, --resume with a checkpoint, --account-deck and --actor-device server")
     if (args.explore or args.opponent_styles) and args.actor_device != "server":
         parser.error("--explore and --opponent-styles need --actor-device server")
+    if args.late_lead:
+        share, rush = args.late_lead
+        if not (0 < share <= .5 and 0 <= rush <= 1):
+            parser.error("--late-lead needs a SHARE above 0 and at most 0.5, and a RUSH between 0 and 1")
+        if rush and args.actor_device != "server":
+            parser.error("--late-lead with a RUSH share needs --actor-device server")
+    if args.late_hold:
+        share, shortest, longest = args.late_hold
+        if not (0 < share <= 1 and 0 < shortest <= longest <= 35):
+            parser.error("--late-hold needs a SHARE above 0 and at most 1, and 0 < SHORTEST <= LONGEST <= 35")
     if {SCRIPTED, PAST} & parse_mix(args.opponent_styles).keys():
         parser.error("scripted and past opponents have their own weights in --league")
     if args.explore and min(args.explore) < 1:
@@ -1108,6 +1263,11 @@ def main(argv: list[str] | None = None) -> int:
         print(f"[train] engine unavailable: {missing}", file=sys.stderr, flush=True)
         return 2
     settings = _build_settings(args)
+    if args.account_deck:
+        live_check.require("training", args.focus_deck, live_check.settings_of(
+            noise=args.vision_noise and (args.live_noise or "default"), conditions=conditions, full_view=args.full_view,
+            see_levels=args.see_levels, focus=args.focus_deck,
+            at_our_levels=FOCUS_DECKS[args.focus_deck].share, guest=settings["guest"]), args.differs, args.out / "live-check.json")
     try:
         return run(settings)
     except Exception:  # noqa: BLE001

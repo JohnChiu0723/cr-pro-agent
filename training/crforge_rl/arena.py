@@ -29,7 +29,7 @@ import signal
 from time import perf_counter
 import traceback
 
-from . import duel
+from . import duel, live_check
 from .decks import DEFAULT_POOL, FOCUS_DECKS, LivePool, low_arena_pool, sample_deck
 from .evaluate import _random_deck_pairs, evaluation_schedule
 from .live_conditions import GAPS, LIVE_GAPS, Conditions, LevelSampler, busy, give
@@ -223,6 +223,26 @@ def verdict(values, criterion=HEAD_TO_HEAD, *, final=False) -> bool | None:
     return enough if final else None
 
 
+STAGE, STAGES = 350, 7
+STAGED_ERRORS, STAGED_GOAL = 2.5, .03
+
+
+def staged_verdict(values, floor=0., *, final=False) -> bool | None:
+    """The exam rule of 2026-12-27, looked at every ``STAGE`` battles and at most ``STAGES`` times.
+
+    Passed once the mean gain is 2.5 standard errors above ``floor``, on the last look too; that keeps the chance
+    that a version without any gain passes at 2.4%, as in one look at 1.96. Failed once the upper end of the 95%
+    range is below ``floor`` + 3 points. A last look that proves neither is a fail.
+    """
+    if len(values) < 2:
+        return False if final else None
+    mean = sum(values) / len(values)
+    error = math.sqrt(sum((x - mean) ** 2 for x in values) / (len(values) - 1) / len(values))
+    if error and mean - STAGED_ERRORS * error > floor:
+        return True
+    return False if final or mean + 1.96 * error < floor + STAGED_GOAL else None
+
+
 def _load(paths, device) -> dict:
     """Map every checkpoint to (wrapper, version). Those on one base share a wrapper and its forward."""
     import torch
@@ -301,7 +321,7 @@ def _play(args, name, games, results, stop, stack):
             levels = order(*sampler.sample_account(random.Random(f"levels-{game.seed}"), focus.levels, cache(other),
                                                    tower=focus.tower, king=focus.king,
                                                    gaps=focus.gaps or (LIVE_GAPS if game.live else GAPS)))
-        view = {"vision_noise": any(game.noise), "opponent_noise": game.noise[1], "live_noise": getattr(args, "noise_kind", args.live_noise or True), "see_levels": True}
+        view = {"vision_noise": any(game.noise), "opponent_noise": game.noise[1], "live_noise": getattr(args, "noise_kind", None) or getattr(args, "live_noise", None) or True, "see_levels": True}
         match.reset("arena", None, game.seat, game.seed, game.deck, other, view,
                     levels=levels, reactions=args.conditions.reactions(game.seed), focus=focus)
         for side, path in enumerate(order(game.a, game.b)):
@@ -309,7 +329,7 @@ def _play(args, name, games, results, stop, stack):
                 match.tower_scales[side] = (1., 1.)  # This version learned with every tower at level 11.
             match.full_view[side] = path in getattr(args, "full_view", ())
         match.game = game
-        match.tally = [{"plays": 0, "elixir_at_play": 0.} for _ in range(2)]
+        match.tally = [{"plays": 0, "elixir_at_play": 0., "full_waits": 0, "early_full_waits": 0} for _ in range(2)]
         match.players = order(_Player(*loaded[game.a], SELF, heats.get(game.a, 1.)),
                               None if game.b is None else _Player(*loaded[game.b], game.style, heats.get(game.b, 1.)))
         for side, player in enumerate(match.players):
@@ -374,6 +394,13 @@ def _play(args, name, games, results, stop, stack):
         for match in matches:
             view, schema = match.vector, match.vector.schema
             for side in range(2):
+                # Decisions that waited on a full bar with something to play, all and in the first two minutes.
+                own = view.observations[0, side]
+                if (view.actions[0, side] == WAIT and not busy(match.reactions, side) and
+                        schema.field(own, "elixir") >= view.max_elixir * schema.scales["elixir_scale"] and
+                        view.masks[0, side, 1:schema.first_ability].any()):
+                    match.tally[side]["full_waits"] += 1
+                    match.tally[side]["early_full_waits"] += int(schema.field(own, "tick") < 2 * TICKS_PER_MINUTE)
                 if 0 < view.actions[0, side] < schema.first_ability:
                     match.tally[side]["plays"] += 1
                     match.tally[side]["elixir_at_play"] += (
@@ -519,6 +546,9 @@ def summarize(rows, seed) -> dict:
             # Wins over an opponent that hardly plays prove nothing.
             "plays_per_minute": plays / minutes if minutes else None,
             "elixir_at_play": sum(row[side]["elixir_at_play"] for row in valid) / plays if plays else None,
+            "fewest_plays": min((row[side]["plays"] for row in valid), default=None),
+            "full_wait_share": sum(row[side].get("full_waits", 0) for row in valid) * duel.DECISION_TICKS
+                               / (minutes * TICKS_PER_MINUTE) if minutes else None,
         }
     return {
         "games": len(rows), "valid_games": len(valid), "wins": counts["win"], "losses": counts["loss"],
@@ -599,6 +629,8 @@ def main(argv=None):
     p.add_argument("--out", type=Path, required=True, help="JSON report")
     p.add_argument("--pairs", type=int, help="most pairs to play (default: 1200, account 1500, gauntlet 60 per opponent)")
     p.add_argument("--sequential", action="store_true", help="stop as soon as the result is clear (not for a gauntlet)")
+    p.add_argument("--staged", type=float, nargs="?", const=0., metavar="FLOOR",
+                   help="with --account: stop by staged_verdict, against FLOOR (default 0; -0.05 to rule out a loss)")
     p.add_argument("--first-look", type=int, default=80)
     p.add_argument("--look-every", type=int, default=40)
     p.add_argument("--seed", type=int, default=0, help="offset in the evaluation seed namespace")
@@ -617,8 +649,14 @@ def main(argv=None):
                    help="temperature of this player's card and tile choice; when to play is not changed. To compare "
                         "values for one checkpoint, give copies of it")
     Conditions.add_arguments(p)
+    live_check.add_argument(p)
     args = p.parse_args(argv)
     args.conditions = Conditions.from_args(p, args)
+    if args.staged is not None:
+        if not args.account or args.sequential or not -.5 < args.staged < .5:
+            p.error("--staged needs --account, a floor between -0.5 and 0.5 and no --sequential")
+        args.first_look = args.look_every = STAGE
+        args.pairs = min(args.pairs or STAGE * STAGES, STAGE * STAGES)
     if args.pairs is None:
         args.pairs = 1200 if args.versus else 1500 if args.account else 60
     if min(args.pairs, args.workers, args.envs, args.first_look, args.look_every) < 1 or args.seed < 0:
@@ -657,6 +695,13 @@ def main(argv=None):
     if reason := duel.engine_unavailable_reason():
         p.error(reason)
 
+    if args.account:
+        live_check.require("exam", args.focus_deck, live_check.settings_of(
+            noise=args.live_noise, conditions=args.conditions, full_view=args.weights in args.full_view,
+            see_levels=args.weights in args.see_levels, focus=args.focus_deck,
+            at_our_levels=.5), args.differs,
+            args.out.with_name(f"{args.out.stem}-live-check.json"))
+
     start, legs = perf_counter(), 2 + len(args.also)
     if args.account:
         schedules = {"account": account_schedule(args.weights, needed[0], needed[1:], args.pairs, args.seed,
@@ -671,9 +716,11 @@ def main(argv=None):
         schedules = {name: [replace(game, noise=noise) for game in games] for name, games in schedules.items()}
 
     def decide(rows, *, final=False):
+        if args.staged is not None:
+            return staged_verdict(values(rows), args.staged, final=final)
         return verdict(values(rows), criterion, final=final)
 
-    rows, accepted = run(schedules, args, decide=decide if args.sequential else None, legs=legs)
+    rows, accepted = run(schedules, args, decide=decide if args.sequential or args.staged is not None else None, legs=legs)
     results = []
     for opponent in opponents:
         results.append({"opponent": opponent.name, "opponent_weights": opponent.weights and str(opponent.weights),
@@ -690,6 +737,11 @@ def main(argv=None):
                        "unfinished": decide(*rows.values()) is None and len(*rows.values()) < legs * args.pairs,
                        "test": asdict(criterion) | {"error_rate": ERROR_RATE, "first_look": args.first_look,
                                                     "look_every": args.look_every}}
+    if args.staged is not None:
+        unfinished = decide(rows["account"]) is None and len(rows["account"]) < legs * args.pairs
+        results[0] |= {"accepted": accepted, "unfinished": unfinished, "test": {
+            "rule": "staged", "floor": args.staged, "look_every": STAGE, "most_pairs": args.pairs,
+            "standard_errors": STAGED_ERRORS, "goal": STAGED_GOAL}}
     report = {
         "weights": str(args.weights), "weights_sha256": _digest(args.weights), "pairs_per_cell": args.pairs,
         "seed_offset": args.seed, "workers": args.workers, "envs_per_worker": args.envs, "level": LEVEL,
@@ -717,6 +769,8 @@ def main(argv=None):
         if (gain := cell.get("gain", {}).get("all")) and gain["pairs"]:
             print(f"[arena] gain of {Path(cell['player']).name} {gain['mean']:+.1%} +- {gain['margin_95']:.1%} "
                   f"in {gain['pairs']} battles", flush=True)
+    if args.staged is not None:
+        print(f"[arena] staged exam {'passed' if accepted else 'unfinished, not accepted' if unfinished else 'failed'}", flush=True)
     print(f"[arena] {report['seconds']:.0f}s", flush=True)
     if not complete:
         print("[arena] the gauntlet ran out of time; the report is partial", flush=True)

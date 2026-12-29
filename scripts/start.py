@@ -23,7 +23,6 @@ for _stream in (sys.stdout, sys.stderr):
             pass
 
 WINDOW_TITLE = "Android Device"
-# 第 8 版起 270 類全在同一份，不再另外配補充權重。
 # 現用的辨識版本寫在主資料夾的這個檔，自動對戰（工作樹）和「啟動」都讀它；換版只改這裡。
 DETECTOR_IN_USE = Path("runs") / "detector_real" / "current.json"
 DETECTOR_REL = Path("runs") / "detector_real" / "detector_v8.pt"

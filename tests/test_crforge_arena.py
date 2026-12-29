@@ -189,7 +189,8 @@ def _report(shift=0, fingerprint="same"):
 def test_summary_shows_how_active_each_side_was():
     report = arena.summarize([_row(1, 0, "win"), _row(1, 1, "draw")], 0)
     assert (report["games"], report["wins"], report["draws"], report["win_rate"]) == (2, 1, 1, .5)
-    assert report["stats_by_side"]["b"] == {"plays_per_minute": 1., "elixir_at_play": 5.}
+    assert report["stats_by_side"]["b"] == {
+        "plays_per_minute": 1., "elixir_at_play": 5., "fewest_plays": 2, "full_wait_share": 0.}
 
 
 def test_gauntlet_reports_compare_game_by_game():
@@ -263,3 +264,66 @@ def test_router_gives_every_row_its_own_version():
     torch.testing.assert_close(out[1:2], a.redistribute(logp[1:2], delta[1:2]))
     torch.testing.assert_close(out[::2], b.redistribute(logp[::2], delta[::2]))
     assert not torch.allclose(out[0], out[1])
+
+
+def test_staged_verdict_passes_on_evidence_only():
+    flat = [0.] * 260 + [1.] * 45 + [-1.] * 45
+    assert arena.staged_verdict([], final=True) is False and arena.staged_verdict([]) is None
+    assert arena.staged_verdict(flat) is None and arena.staged_verdict(flat, final=True) is False
+    assert arena.staged_verdict([0.] * 250 + [1.] * 70 + [-1.] * 30) is True
+    assert arena.staged_verdict([0.] * 250 + [1.] * 40 + [-1.] * 60) is False
+    # 2.2 standard errors do not pass, on the last look either.
+    close = [0.] * 260 + [1.] * 55 + [-1.] * 35
+    assert arena.staged_verdict(close) is None and arena.staged_verdict(close, final=True) is False
+    # Ruling out a loss of five points needs no gain.
+    assert arena.staged_verdict(flat * 3, -.05) is True and arena.staged_verdict(flat * 3) is None
+
+
+def test_staged_exam_rarely_passes_an_equal_version():
+    rng, passed, looks = Random(3), 0, 0
+    for _ in range(1500):
+        wins = losses = 0
+        for look in range(1, arena.STAGES + 1):
+            for _ in range(arena.STAGE):
+                draw = rng.random()
+                wins, losses = wins + (draw < .13), losses + (.13 <= draw < .26)
+            n = look * arena.STAGE
+            mean = (wins - losses) / n
+            error = (((wins + losses) / n - mean ** 2) / (n - 1)) ** .5
+            done = mean > 2.5 * error, mean + 1.96 * error < .03  # the rule, from counts to be quick
+            if any(done):
+                break
+        passed, looks = passed + done[0], looks + look
+    assert .01 < passed / 1500 < .04 and looks / 1500 < 4
+
+
+def test_staged_exam_through_the_command_line(monkeypatch, tmp_path):
+    weights, rival, other, out = (tmp_path / name for name in ("new.pt", "old.pt", "other.pt", "report.json"))
+    for path in (weights, rival, other):
+        path.write_bytes(path.name.encode())
+
+    def worker(args, name, games, seed, results, stop):
+        for game in games:
+            if stop.is_set():
+                break
+            results.put(_row(game.pair, game.leg, "win" if game.leg == 0 and game.pair % 5 else "loss", name))
+        results.put(None)
+
+    monkeypatch.setattr(arena, "_worker", worker)
+    monkeypatch.setattr(arena.mp, "get_context", lambda kind: SimpleNamespace(Queue=Queue, Event=Event, Process=_Child))
+    monkeypatch.setattr(arena.duel, "engine_unavailable_reason", lambda: None)
+    command = ["--account", str(rival), "--opponents", str(other), "--weights", str(weights), "--out", str(out)]
+    assert arena.main([*command, "--staged"]) == 0
+    cell = json.loads(out.read_text(encoding="utf-8"))["results"][0]
+    assert cell["accepted"] is True and cell["gain"]["all"]["pairs"] == arena.STAGE
+    assert arena.main([*command, "--staged", "-0.05", "--pairs", "700"]) == 0
+    test = json.loads(out.read_text(encoding="utf-8"))["results"][0]["test"]
+    assert test["floor"] == -.05 and test["most_pairs"] == 700
+    with pytest.raises(SystemExit):
+        arena.main([*command, "--staged", "--sequential"])
+    # Out of time without an answer is not the same as a fail.
+    some = [_row(pair, leg, "win" if (pair + leg) % 2 else "loss") for pair in range(1, 101) for leg in range(2)]
+    monkeypatch.setattr(arena, "run", lambda schedules, args, decide, legs: ({"account": some}, False))
+    arena.main([*command, "--staged"])
+    cell = json.loads(out.read_text(encoding="utf-8"))["results"][0]
+    assert cell["accepted"] is False and cell["unfinished"] is True
