@@ -532,6 +532,10 @@ class LiveCardClassifier(CardClassifier):
         return None
 
 
+# 實戰量到：真的分得出來時差 0.44 以上，沒裝進化的小骷髏誤判都在 0.07 以內。
+EVO_LEAD_MIN = 0.2
+
+
 @lru_cache(maxsize=None)
 def _evolution_looks(name: str):
     """這張牌普通版和進化版卡面的紋路；缺一種就回傳 None。"""
@@ -545,7 +549,7 @@ def _evolution_looks(name: str):
 
 
 def shows_evolution(image, name: str) -> bool | None:
-    """這格的 name 是不是進化版卡面：充滿之後，遊戲才會換成進化版的圖。沒有兩種樣板可比時回傳 None。"""
+    """這格的 name 是不是進化版卡面：充滿之後，遊戲才會換成進化版的圖。沒有兩種樣板可比，或分不出來時回傳 None。"""
     import cv2
 
     looks, rgb = _evolution_looks(name), as_rgb_array(image)
@@ -553,7 +557,8 @@ def shows_evolution(image, name: str) -> bool | None:
         return None
     view = _relief(cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), LiveCardClassifier.SIZE, interpolation=cv2.INTER_AREA))
     plain, evolved = (float(cv2.matchTemplate(view, look, cv2.TM_CCOEFF_NORMED).max()) for look in looks)
-    return evolved > plain
+    # 牌剛補上或正要出時，兩種圖都不像，分數幾乎一樣，這時不判斷。
+    return None if abs(evolved - plain) < EVO_LEAD_MIN else evolved > plain
 
 
 def _relief(gray):

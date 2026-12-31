@@ -6,7 +6,7 @@ V4 LSTM 每步代表 5 個原生 tick（250 ms，4 Hz）。感知仍逐幀更新
 
 from __future__ import annotations
 
-from dataclasses import fields, is_dataclass
+from dataclasses import fields, is_dataclass, replace
 from pathlib import Path
 
 from cr_agent.policy.firstlight_adapter import FirstLightAdapter
@@ -41,6 +41,8 @@ class FirstLightPolicy:
         self.policy_steps = 0
         self.last_decision: dict[str, float | int | str | None] = {}
         self.rollout_sink: list | None = None
+        # 訓練時沒有進化卡的模型，看到自己手上標成進化的牌會一直留著不出。開了就當普通版給它看。
+        self.plain_own_hand = False
         # 預設關閉的逐幀決策追蹤。只有 trace_enabled 時才填 last_trace。
         self.trace_enabled = False
         self.last_trace: dict = {}
@@ -56,6 +58,7 @@ class FirstLightPolicy:
         bundle_path: str | None = None,
         temperature: float = 0.0,
         lead_tower_up: bool = False,
+        plain_own_hand: bool = False,
     ):
         from cr_agent.policy.firstlight_v4.build import load_catalog_bundle, load_firstlight_model
 
@@ -63,6 +66,7 @@ class FirstLightPolicy:
         net = load_firstlight_model(path, bundle=bundle, device=device)
         policy = cls(net, bundle, catalog, temperature=temperature)
         policy.adapter.lead_tower_up = lead_tower_up
+        policy.plain_own_hand = plain_own_hand
         policy._warmup()
         return policy
 
@@ -122,7 +126,7 @@ class FirstLightPolicy:
             return ActionCommand("wait", reason="policy_clock")
         import torch
 
-        batch, plan = self.adapter.encode(state)
+        batch, plan = self.adapter.encode(_plain_hand(state) if self.plain_own_hand else state)
         prior = None
         if self.rollout_sink is not None:
             prior = RecurrentPolicyStateV4(
@@ -363,6 +367,14 @@ class FirstLightPolicy:
         slot = {"graph": graph, "batch": static_batch, "state": static_state, "output": output}
         self._graphs[key] = slot
         return slot
+
+
+def _plain_hand(state: GameState) -> GameState:
+    """手上和下一張牌都當普通版；場上的單位不動。"""
+    return replace(
+        state, hand=tuple(replace(card, evolution_ready=False) for card in state.hand),
+        next_card=None if state.next_card is None else replace(state.next_card, evolution_ready=False),
+    )
 
 
 def _shape_key(batch) -> tuple:

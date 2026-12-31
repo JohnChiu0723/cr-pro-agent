@@ -379,7 +379,8 @@ class Launcher:
         deck = config["deck"] or read_last_deck(self.root / "runs/last_deck.json")
         out = training_for(deck, self.base, self.root / start.DECK_TRAIN_OUT, live_models(self.root))
         if out != self.base:
-            return {**config, "policy_weights": read_adopted(out).path.relative_to(self.root).as_posix()}
+            path = read_adopted(out).path  # 從工作樹開啟時，現用版本在主資料夾，不在 self.root 底下。
+            return {**config, "policy_weights": (path.relative_to(self.root) if path.is_relative_to(self.root) else path).as_posix()}
         if adopted := read_adopted(self.base):
             return {**config, "policy_weights": adopted.path.relative_to(self.root).as_posix()}
         base_exists = (self.root / start.TRAIN_BASE).is_file()

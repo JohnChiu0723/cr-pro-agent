@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import floor, hypot
 
 from cr_agent.perception.detector import Detection
@@ -40,9 +40,8 @@ BUILDING_GONE_S = 1.0
 BUILT = {"goblin_cage": ((-18.6, -70.6), (81, 96))}
 FRONT_PX = 32
 BADGE_FROM_S = 0.7
-# 自己放下的進化單位，這段時間內在落點附近看到的同名單位就是它；最久在場這麼多秒。
-# 放下後 0.7 秒左右才看得到，更早就在場的不是它。
-APPEARS_S, EVOLVED_BY_S, EVOLVED_LASTS_S = 0.5, 4.0, 60.0
+# 自己放下的進化單位，這段時間內在落點附近新出現的同名單位就是它；最久在場這麼多秒。
+EVOLVED_BY_S, EVOLVED_LASTS_S = 4.0, 60.0
 ON_GRID_PX, SAME_BADGE_PX = 5.0, 6.0
 # 牌偶爾被別的牌名或特效遮住；看過這麼多次才算確定是它的牌。
 BADGE_HIDDEN_S, BADGE_GONE_S, SURE_BADGES = 0.65, 1.5, 3
@@ -67,8 +66,8 @@ class _Evolved:
     at: float
     units: tuple[UnitState, ...]
     tracks: set[int]
-    others: set[int]  # 落地前就在場的同名單位，不是這張牌
-    open: bool = True  # 還能不能認新的單位
+    others: set[int]  # 出牌前就在場的單位，不是這張牌
+    later: list[UnitState] = field(default_factory=list)  # 之後又放的同名牌，落點在這些地方
 
     def owns(self, now: float, unit: UnitState) -> bool:
         mine = self.units[0]
@@ -76,13 +75,12 @@ class _Evolved:
             return False
         if unit.track_id is not None and unit.track_id in self.tracks:
             return True
-        if now - self.at < APPEARS_S:
-            self.others.add(unit.track_id)
-        if not self.open or now - self.at < APPEARS_S or (unit.track_id is not None and unit.track_id in self.others):
+        if unit.track_id is not None and unit.track_id in self.others:
             return False
         if mine.category != "building" and now - self.at > EVOLVED_BY_S:
             return False
-        if min(hypot(unit.x - spot.x, unit.y - spot.y) for spot in self.units) > SAME_SPOT:
+        near = min(hypot(unit.x - spot.x, unit.y - spot.y) for spot in self.units)
+        if near > SAME_SPOT or any(hypot(unit.x - spot.x, unit.y - spot.y) <= near for spot in self.later):
             return False
         if unit.track_id is not None:
             self.tracks.add(unit.track_id)
@@ -112,6 +110,7 @@ class JustPlayed:
         self._buildings: list[_Placed] = []
         self._casts: list[_Cast] = []
         self._evolved: list[_Evolved] = []
+        self._present: set[int] = set()  # 上一張畫面在場的單位編號
         self._next_cast = -1_000_000  # 不會和偵測到的法術撞號
 
     def clear(self) -> None:
@@ -121,6 +120,7 @@ class JustPlayed:
         self._buildings.clear()
         self._casts.clear()
         self._evolved.clear()
+        self._present.clear()
 
     def note(self, now: float, card: CardSlot, elixir: float, units: tuple[UnitState, ...] = ()) -> None:
         """牌在 now 放下。elixir 是放下那一刻、還沒扣的聖水，units 是落地時會站在場上的單位。"""
@@ -128,14 +128,15 @@ class JustPlayed:
         if card.name:
             self._slots[card.index] = (card.name, now)
         if units:
-            # 同一處又放了同名的牌：新出現的是新的那張，之前的只跟著已經認得的編號。
+            # 又放了同名的牌：新出現的離誰的落點近就是誰的。追蹤器會把消失的編號給新的那張，
+            # 所以現在看不到的編號不再算數。
             for play in self._evolved:
-                if play.units[0].name == units[0].name and min(
-                        hypot(a.x - b.x, a.y - b.y) for a in play.units for b in units) <= SAME_SPOT:
-                    play.open = False
+                if play.units[0].name == units[0].name:
+                    play.tracks &= self._present
+                    play.later += units
         if units and card.evolution_ready:
             units = tuple(replace(unit, evolved=True) for unit in units)
-            self._evolved.append(_Evolved(now, units, set(), set()))
+            self._evolved.append(_Evolved(now, units, set(), set(self._present)))
         if units:
             self._placed.append(_Placed(now, card, units))
             if units[0].category == "building":
@@ -143,6 +144,7 @@ class JustPlayed:
 
     def mark_evolved(self, now: float, units: tuple[UnitState, ...]) -> tuple[UnitState, ...]:
         """偵測器分不出普通版和進化版；自己放下的進化版在這裡標上。"""
+        self._present = {unit.track_id for unit in units if unit.track_id is not None}
         self._evolved = [play for play in self._evolved if now - play.at <= EVOLVED_LASTS_S]
         if not self._evolved:
             return units

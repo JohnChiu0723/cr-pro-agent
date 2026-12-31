@@ -400,7 +400,7 @@ def test_waits_until_nobody_uses_the_game(tmp_path):
     runner = _runner(world, tmp_path, 1)
     runner.idle_s = 60
     read, tap, tapped_at = world.page, world.tap, []
-    world.page = lambda image: "chest" if world.now < 100 and int(world.now) % 30 < 5 else read(image)
+    world.page = lambda image: "chest" if world.now < 100 and int(world.now) % 30 >= 5 and int(world.now) % 30 < 10 else read(image)
     runner.tap = lambda name: (tapped_at.append(world.now), tap(name))
     assert runner.run() == "已打完指定場數"
     assert tapped_at[0] >= 95 + 60
@@ -420,7 +420,66 @@ def test_resting_on_the_trophy_road_also_counts_as_nobody_there(tmp_path):
 
     runner.tap = tap_road_first
     assert runner.run() == "已打完指定場數"
-    assert tapped_at[0][1] == "trophy_road_ok" and 60 <= tapped_at[0][0] < 120
+    assert tapped_at[0][1] == "trophy_road_ok" and 8 <= tapped_at[0][0] < 20
+
+
+def test_leftover_result_page_does_not_block_the_next_run(tmp_path):
+    """上一批結束時停在結算頁，沒人動就要接著打，不能一直等大廳。"""
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    read, tap, tapped_at = world.page, world.tap, []
+    world.page = lambda image: read(image) if tapped_at else "battle_result"
+
+    def tap_result_first(name):
+        tapped_at.append(world.now)
+        if name != "result_ok":
+            tap(name)
+
+    runner.tap = tap_result_first
+    assert runner.run() == "已打完指定場數"
+    assert 8 <= tapped_at[0] < 60
+
+
+def test_quiet_lobby_starts_the_next_match_within_seconds(tmp_path):
+    """使用者兩次以為卡住：打完後在大廳空等 1 分鐘。"""
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    tap, tapped_at = world.tap, []
+    runner.tap = lambda name: (tapped_at.append(world.now), tap(name))
+    assert runner.run() == "已打完指定場數"
+    assert tapped_at[0] <= 12
+
+
+@pytest.mark.parametrize("page", ["unknown", "news", "chest", "shop"])
+def test_any_other_page_left_open_is_rescued_without_tapping_it(tmp_path, page):
+    world = _World(["victory"])
+    world.page_name = page
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    rescued_at = []
+
+    def recover():
+        assert world.taps == []
+        rescued_at.append(world.now)
+        world.page_name = "lobby"
+
+    runner.recover = recover
+    assert runner.run() == "已打完指定場數"
+    assert len(rescued_at) == 1 and 170 <= rescued_at[0] <= 200
+
+
+def test_a_page_somebody_is_using_is_left_alone(tmp_path):
+    world = _World(["victory"])
+    world.page_name = "chest"
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    runner.player_active = lambda: world.now < 1000
+    rescued_at = []
+    runner.recover = lambda: (rescued_at.append(world.now), setattr(world, "page_name", "lobby"))
+    assert runner.run() == "已打完指定場數"
+    assert 1170 <= rescued_at[0] <= 1200
 
 
 def test_cancelled_search_means_somebody_is_there(tmp_path):
@@ -472,3 +531,41 @@ def test_a_one_second_press_stops_the_memory_wait():
     with pytest.raises(auto_battle.StopRun, match="緊急停止"):
         runner.wait_for_memory()
     assert now[0] < 4
+
+
+def _adopted(main, deck):
+    """主資料夾裡一個寫進 live_models.json 的現用版本。"""
+    from cr_agent.policy.trained_model import LIVE_MODELS, file_id
+
+    folder = main / "runs/crforge/deck_x/live"
+    weights = folder / "round-0/policy.pt"
+    weights.parent.mkdir(parents=True)
+    weights.write_bytes(b"model")
+    (folder / "state.json").write_text(json.dumps({"best_round": 0, "deck": deck}), encoding="utf-8")
+    (main / LIVE_MODELS).parent.mkdir(parents=True, exist_ok=True)
+    (main / LIVE_MODELS).write_text(json.dumps({"models": [
+        {"folder": "runs/crforge/deck_x/live", "sha256": file_id(weights), "full_view": True}]}), encoding="utf-8")
+    return weights
+
+
+def test_the_check_before_a_match_uses_the_view_the_match_will_have(tmp_path):
+    weights = _adopted(tmp_path, [f"card{i}" for i in range(8)])
+    other = tmp_path / "other.pt"
+    other.write_bytes(b"other")
+    assert auto_battle.plays_full_view(weights, False, tmp_path)
+    assert auto_battle.plays_full_view(other, True, tmp_path)
+    assert not auto_battle.plays_full_view(other, False, tmp_path)
+
+
+def test_the_launcher_page_loads_from_a_worktree_when_the_model_is_in_the_main_folder(tmp_path):
+    import launcher_ui
+
+    deck = [f"card{i}" for i in range(8)]
+    weights = _adopted(tmp_path, deck)
+    root = tmp_path / ".claude/worktrees/copy"
+    app = SimpleNamespace(root=root, base=root / "runs/crforge/ppo_v3")
+    config = launcher_ui.Launcher.play_config(app, {"policy_weights": "best", "deck": deck, "temperature": 0.0})
+    assert Path(config["policy_weights"]) == weights
+    app = SimpleNamespace(root=tmp_path, base=tmp_path / "runs/crforge/ppo_v3")
+    config = launcher_ui.Launcher.play_config(app, {"policy_weights": "best", "deck": deck, "temperature": 0.0})
+    assert config["policy_weights"] == "runs/crforge/deck_x/live/round-0/policy.pt"

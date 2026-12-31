@@ -4,7 +4,7 @@
 就把裁片留作模板；湊滿 8 張後改用 LiveCardClassifier，灰階也能照模板認。
 
 看過 8 張要等 25 到 75 秒，但模型訓練時一開局就知道自己的整副牌。所以先當作和上次同一副，
-穩定看到牌組外的卡才推翻。
+穩定看到牌組外的卡才推翻。這段時間灰的牌也照上次那副比對；通用分類器認不出灰的英雄火槍手。
 """
 
 from __future__ import annotations
@@ -38,6 +38,7 @@ class AutoDeckClassifier(CardClassifier):
         self.learning = True
         self.deck: tuple[str, ...] = tuple(sorted(last_deck))
         self._locked: LiveCardClassifier | None = None
+        self._assumed = LiveCardClassifier(self.deck, CardClassifier(), folder)
         self._votes: Counter[str] = Counter()
         self._outsiders: Counter[str] = Counter()
         self._crops: dict[str, object] = {}
@@ -67,6 +68,9 @@ class AutoDeckClassifier(CardClassifier):
         best = max(scores, key=scores.get, default=None)
         if best is not None and scores[best] >= SURE_SCORE:
             return best
+        # 8 張都有模板才用；看到牌組外的卡之後 deck 會清空，就回到通用分類器。
+        if self._locked is None and self.deck and len(self._assumed.templates) == 8 and not is_ready(image):
+            return self._assumed.identify(image)
         name = self.fallback.identify(image)
         if name in (None, "unknown", "empty"):
             return None

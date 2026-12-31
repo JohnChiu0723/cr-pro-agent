@@ -69,10 +69,41 @@ def valkyrie(track, x=5.0):
 
 def test_units_already_there_are_not_the_new_evolved_one():
     played = JustPlayed()
+    played.mark_evolved(9.8, (valkyrie(1),))
     played.note(10.0, replace(CARD, name="valkyrie"), 7.0, (valkyrie(None),))
     assert not played.mark_evolved(10.3, (valkyrie(1),))[0].evolved
     seen = played.mark_evolved(11.5, (valkyrie(1), valkyrie(2)))
     assert [unit.evolved for unit in seen] == [False, True]
+
+
+def test_a_building_seen_right_after_the_play_is_marked():
+    """實戰 168 次加農砲有 98% 在放下 0.5 秒內就看到，不能因為太早看到就當成舊的。"""
+    played = JustPlayed()
+    played.mark_evolved(9.8, ())
+    played.note(10.0, CARD, 7.0, (cannon(),))
+    assert played.mark_evolved(10.1, (cannon(track=58),))[0].evolved
+    assert played.mark_evolved(35.0, (cannon(track=58),))[0].evolved
+
+
+def test_a_new_plain_building_does_not_inherit_the_mark():
+    """實戰第 24、25 場：編號被新的那座沿用，或新的離舊落點不到 2 格，都被標成進化。"""
+    played = JustPlayed()
+    played.mark_evolved(145.2, ())
+    played.note(145.5, CARD, 7.0, (cannon(11.5, 8.5),))
+    assert played.mark_evolved(150.0, (cannon(11.6, 8.8, 135),))[0].evolved
+    played.mark_evolved(176.0, ())
+    played.note(176.4, replace(CARD, evolution_ready=False), 7.0, (cannon(10.5, 9.5),))
+    assert not played.mark_evolved(177.0, (cannon(10.4, 9.7, 135),))[0].evolved
+
+    played = JustPlayed()
+    played.mark_evolved(115.2, ())
+    played.note(115.5, CARD, 7.0, (cannon(6.5, 8.5),))
+    assert played.mark_evolved(120.0, (cannon(6.6, 8.6, 130),))[0].evolved
+    played.note(121.0, replace(CARD, evolution_ready=False), 7.0, (cannon(7.5, 6.5),))
+    seen = played.mark_evolved(122.0, (cannon(6.6, 8.6, 130), cannon(7.5, 6.8, 214)))
+    assert [unit.evolved for unit in seen] == [True, False]
+    # 舊的那座被擋住一下、換了編號，還是進化的。
+    assert played.mark_evolved(123.0, (cannon(6.4, 8.6, 131),))[0].evolved
 
 
 def test_a_later_plain_card_does_not_unmark_the_living_evolved_one():
@@ -83,3 +114,13 @@ def test_a_later_plain_card_does_not_unmark_the_living_evolved_one():
     played.note(13.0, replace(card, evolution_ready=False), 7.0, (valkyrie(None),))
     seen = played.mark_evolved(14.5, (valkyrie(1, x=9.0), valkyrie(2)))
     assert [unit.evolved for unit in seen] == [True, False]
+
+
+def test_blurred_card_is_not_called_evolved():
+    """牌還沒亮清楚時兩種圖都不像，不能猜成進化。"""
+    import numpy as np
+    from cr_agent.perception.hud_reader import shows_evolution
+
+    rng = np.random.default_rng(0)
+    for _ in range(20):
+        assert shows_evolution(rng.integers(90, 130, (132, 108, 3), dtype=np.uint8), "skeletons") is None
