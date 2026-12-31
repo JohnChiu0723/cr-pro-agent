@@ -532,6 +532,30 @@ class LiveCardClassifier(CardClassifier):
         return None
 
 
+@lru_cache(maxsize=None)
+def _evolution_looks(name: str):
+    """這張牌普通版和進化版卡面的紋路；缺一種就回傳 None。"""
+    import cv2
+
+    root = Path(__file__).resolve().parents[3] / "assets" / "live_cards"
+    looks = [cv2.imread(str(root / f"{name}{form}.png")) for form in ("", "__evo")]
+    if any(bgr is None for bgr in looks):
+        return None
+    return [_relief(LiveCardClassifier.template(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))) for bgr in looks]
+
+
+def shows_evolution(image, name: str) -> bool | None:
+    """這格的 name 是不是進化版卡面：充滿之後，遊戲才會換成進化版的圖。沒有兩種樣板可比時回傳 None。"""
+    import cv2
+
+    looks, rgb = _evolution_looks(name), as_rgb_array(image)
+    if looks is None or rgb is None or rgb.shape[0] < 8 or rgb.shape[1] < 8:
+        return None
+    view = _relief(cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), LiveCardClassifier.SIZE, interpolation=cv2.INTER_AREA))
+    plain, evolved = (float(cv2.matchTemplate(view, look, cv2.TM_CCOEFF_NORMED).max()) for look in looks)
+    return evolved > plain
+
+
 def _relief(gray):
     """每一小塊都減掉平均、除以對比，只留下紋路。"""
     import cv2
@@ -580,6 +604,10 @@ class HudReader:
             charges = self.evolution.charges.get(name, 0)
             if required is not None:
                 evo_ready = charges >= required
+            # 卡面看得出來就以卡面為準；自己數出牌次數會漏，也要先知道哪張放在進化格。
+            shown = shows_evolution(image, name)
+            if shown is not None:
+                evo_ready = shown
         if name in (None, "unknown", "empty"):
             name = None
         return CardSlot(

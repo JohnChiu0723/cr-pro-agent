@@ -40,6 +40,8 @@ BUILDING_GONE_S = 1.0
 BUILT = {"goblin_cage": ((-18.6, -70.6), (81, 96))}
 FRONT_PX = 32
 BADGE_FROM_S = 0.7
+# 自己放下的進化單位，這段時間內在落點附近看到的同名單位就是它；最久在場這麼多秒。
+EVOLVED_BY_S, EVOLVED_LASTS_S = 4.0, 60.0
 ON_GRID_PX, SAME_BADGE_PX = 5.0, 6.0
 # 牌偶爾被別的牌名或特效遮住；看過這麼多次才算確定是它的牌。
 BADGE_HIDDEN_S, BADGE_GONE_S, SURE_BADGES = 0.65, 1.5, 3
@@ -57,6 +59,27 @@ class _Placed:
     badge: tuple[float, float] | None = None
     badge_at: float = 0.0
     badges: int = 0
+
+
+@dataclass
+class _Evolved:
+    at: float
+    units: tuple[UnitState, ...]
+    tracks: set[int]
+
+    def owns(self, now: float, unit: UnitState) -> bool:
+        mine = self.units[0]
+        if unit.side != "ally" or unit.name != mine.name:
+            return False
+        if unit.track_id is not None and unit.track_id in self.tracks:
+            return True
+        if mine.category != "building" and now - self.at > EVOLVED_BY_S:
+            return False
+        if min(hypot(unit.x - spot.x, unit.y - spot.y) for spot in self.units) > SAME_SPOT:
+            return False
+        if unit.track_id is not None:
+            self.tracks.add(unit.track_id)
+        return True
 
 
 @dataclass
@@ -81,6 +104,7 @@ class JustPlayed:
         self._placed: list[_Placed] = []
         self._buildings: list[_Placed] = []
         self._casts: list[_Cast] = []
+        self._evolved: list[_Evolved] = []
         self._next_cast = -1_000_000  # 不會和偵測到的法術撞號
 
     def clear(self) -> None:
@@ -89,6 +113,7 @@ class JustPlayed:
         self._placed.clear()
         self._buildings.clear()
         self._casts.clear()
+        self._evolved.clear()
 
     def note(self, now: float, card: CardSlot, elixir: float, units: tuple[UnitState, ...] = ()) -> None:
         """牌在 now 放下。elixir 是放下那一刻、還沒扣的聖水，units 是落地時會站在場上的單位。"""
@@ -96,9 +121,29 @@ class JustPlayed:
         if card.name:
             self._slots[card.index] = (card.name, now)
         if units:
+            # 同一處又放了同名的牌，之前那個就不在了。
+            self._evolved = [play for play in self._evolved if play.units[0].name != units[0].name or
+                             min(hypot(a.x - b.x, a.y - b.y) for a in play.units for b in units) > SAME_SPOT]
+        if units and card.evolution_ready:
+            units = tuple(replace(unit, evolved=True) for unit in units)
+            self._evolved.append(_Evolved(now, units, set()))
+        if units:
             self._placed.append(_Placed(now, card, units))
             if units[0].category == "building":
                 self._buildings = [play for play in self._buildings if now - play.at < 60.0] + [self._placed[-1]]
+
+    def mark_evolved(self, now: float, units: tuple[UnitState, ...]) -> tuple[UnitState, ...]:
+        """偵測器分不出普通版和進化版；自己放下的進化版在這裡標上。"""
+        self._evolved = [play for play in self._evolved if now - play.at <= EVOLVED_LASTS_S]
+        if not self._evolved:
+            return units
+        return tuple(
+            replace(unit, evolved=True) if any(play.owns(now, unit) for play in self._evolved) else unit
+            for unit in units)
+
+    def spend(self, now: float, cost: float, elixir: float) -> None:
+        """在 now 按了技能。畫面扣聖水之前，先照扣過的算。"""
+        self._left, self._at = max(0.0, elixir - cost), now
 
     def cast(self, now: float, card: CardSlot, x: float, y: float) -> None:
         """這張法術在 now 放下，打向 (x, y)。"""

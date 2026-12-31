@@ -27,6 +27,7 @@ from cr_agent.perception.side import PlayClaims
 from cr_agent.perception.tower_bar import TowerBarTracker
 from cr_agent.perception.tower_level import TowerLevels
 from cr_agent.perception.tracks import DeploymentTracker
+from cr_agent.perception.ability_button import CENTRE as ABILITY_BUTTON, ability_ready
 from cr_agent.perception.deploy_clock import find_enemy_clocks
 from cr_agent.perception.opponent_plays import FLYING_SPELLS, NO_CLOCK, OpponentPlays
 from cr_agent.perception.own_units import (
@@ -42,6 +43,8 @@ from cr_agent.policy.rule_policy import MIN_DEPLOY_Y
 from cr_agent.loop.just_played import JustPlayed
 from cr_agent.estimator.opponent_elixir import collapse_swarm_plays
 from cr_agent.state.schemas import (
+    CHAMPION_ABILITIES,
+    AbilityState,
     ActionCommand,
     CardSlot,
     DamageEvent,
@@ -80,6 +83,10 @@ OWN_FOOT_LOW = {"hog_rider": 0.77}
 LANDING_SPOTS = {1: ((0.0, 0.0),), 3: ((0.0, 0.58), (-0.5, -0.29), (0.5, -0.29))}
 # 同一張法術要再輪回手上才能再放，這段時間內重複看到算同一發。
 SAME_SPELL_S = 6.0
+# 按了技能之後，按鈕還會亮著一小段，這段時間不再按。過了還亮著就是沒按到，模型可以再選一次。
+ABILITY_SHOWS_BY_S = 1.0
+# 牌組裡哪張牌是英雄型：有技能按鈕樣板的才算。骷髏王的樣板還沒有。
+ABILITY_HEROES = ("musketeer",)
 
 
 @dataclass
@@ -99,6 +106,7 @@ class Observation:
     damages: tuple[DamageEvent, ...] = ()
     own_plays: tuple[tuple[str, bool | None], ...] = ()
     complexity: float = 0.0
+    ability: str | None = None  # 畫面上亮著誰的技能按鈕
 
 
 @dataclass
@@ -168,6 +176,7 @@ class Engine:
         self.opponent_plays = OpponentPlays()
         self._side_pool = ThreadPoolExecutor(1, thread_name_prefix="side-reads")
         self._deploy_attempts: list[dict] = []
+        self._ability_hold_until = 0.0
         self._reject_until: dict[tuple, float] = {}
         self.just_played = JustPlayed()
         self._seen_at: float | None = None  # 目前這張畫面是什麼時候擷取的
@@ -192,6 +201,7 @@ class Engine:
         self.field_spells.reset()
         self._deploy_attempts.clear()
         self._reject_until.clear()
+        self._ability_hold_until = 0.0
         self.just_played.clear()
         self._spell_at.clear()
         self.outcome = None
@@ -261,7 +271,7 @@ class Engine:
         if (
             self.humanizer is not None
             and self.calibration is not None
-            and action.kind == "play"
+            and action.kind in ("play", "ability")
             and state.screen == "battle"
         ):
             began = time.perf_counter()
@@ -272,16 +282,8 @@ class Engine:
                     driver_called = True
                     gesture = after_waiting(gesture, time.perf_counter() - seen_at)
                     self.driver.send(gesture, pace=self.pace)
-                    card, waited = state.hand[int(action.card_slot)], time.perf_counter() - seen_at
-                    self.just_played.note(
-                        obs.elapsed_s + waited,
-                        card,
-                        min(10.0, state.own_elixir + regen * waited),
-                        self._landing(card.name, float(action.target_x), float(action.target_y)),
-                    )
-                    if card.name and self._is_spell(card.name):
-                        self.just_played.cast(
-                            obs.elapsed_s + waited, card, float(action.target_x), float(action.target_y))
+                    waited = time.perf_counter() - seen_at
+                    self._note_sent(state, action, obs.elapsed_s + waited, min(10.0, state.own_elixir + regen * waited))
             except Exception as error:
                 if self.on_execution_failure is not None:
                     try:
@@ -296,6 +298,28 @@ class Engine:
             gesture,
             {"ingest": ingest_ms, "decide": decide_ms, "execute": exec_ms},
         )
+
+    def _note_sent(self, state: GameState, action: ActionCommand, now: float, elixir: float) -> None:
+        """手勢在 now 送出。畫面跟上之前，先照遊戲會扣的算。"""
+        if action.kind == "ability":
+            self.just_played.spend(now, CHAMPION_ABILITIES[action.ability][1], elixir)
+            self._ability_hold_until = now + ABILITY_SHOWS_BY_S
+            return
+        card = state.hand[int(action.card_slot)]
+        x, y = float(action.target_x), float(action.target_y)
+        self.just_played.note(now, card, elixir, self._landing(card.name, x, y))
+        if card.name and self._is_spell(card.name):
+            self.just_played.cast(now, card, x, y)
+
+    def _abilities(self, obs: Observation) -> tuple[AbilityState, ...]:
+        """按得下去的技能。按鈕亮著，而且剛花掉的聖水扣掉之後仍然夠。"""
+        name = obs.ability
+        if name is None or obs.elapsed_s < self._ability_hold_until:
+            return ()
+        if obs.own_elixir + 0.15 < CHAMPION_ABILITIES[name][1]:
+            return ()
+        body = next((unit.track_id for unit in obs.units if unit.side == "ally" and unit.name == name), None)
+        return (AbilityState(name, 0, True, body),)
 
     def _hold_battle(self, detected: str, *, settlement: bool = False) -> str:
         """進 battle 立刻算。已經在 battle 時，要連續多幀 non_battle 才離開。
@@ -469,6 +493,7 @@ class Engine:
             projectiles=() if screen != "battle" else tuple(projectiles),
             enemy_plays=tuple(enemy_plays),
             own_plays=tuple(own_plays),
+            ability=self._lit_ability(image) if screen == "battle" else None,
         )
         result = self.tick_observation(obs)
         result.timings_ms["detect"] = detect_ms
@@ -485,7 +510,7 @@ class Engine:
 
         和訓練時同一套標法：飛行中的法術不算單位，覺醒的自成一類。
         """
-        units = self._not_gone(tracked)
+        units = self.just_played.mark_evolved(elapsed_s, self._not_gone(tracked))
         to_screen = None if self.calibration is None else self.calibration.arena_to_screen
         units += self.just_played.unseen(elapsed_s, units, image, to_screen)
         return tuple(
@@ -597,6 +622,9 @@ class Engine:
         self._spell_at[spell] = elapsed_s
         self.belief.observe_card(elapsed_s, spell)
 
+    def _lit_ability(self, image) -> str | None:
+        return next((name for name in ABILITY_HEROES if name in self.own_deck and ability_ready(image, name)), None)
+
     def _state_from(self, obs: Observation) -> GameState:
         return GameState(
             elapsed_s=self.belief.elapsed,
@@ -612,11 +640,14 @@ class Engine:
             towers=dict(obs.towers),
             screen=obs.screen,
             own_deck=self.own_deck,
+            abilities=self._abilities(obs),
             full_view=self.full_view,
         )
 
     def _gesture(self, state: GameState, action: ActionCommand, obs: Observation) -> Gesture | None:
         assert self.humanizer is not None and self.calibration is not None
+        if action.kind == "ability":
+            return self.humanizer.tap(ABILITY_BUTTON, complexity=obs.complexity)
         assert action.card_slot is not None and action.target_x is not None and action.target_y is not None
         slot_xy = self.calibration.slots[action.card_slot]
         target_xy = self.calibration.arena_to_screen(action.target_x, action.target_y)
