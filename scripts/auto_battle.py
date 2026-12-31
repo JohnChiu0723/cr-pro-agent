@@ -39,6 +39,7 @@ CHILD_BOOT = (
 
 # 停在這幾頁就能接著打。
 RESTING = ("lobby", "trophy_road", "battle_result")
+CLOSABLE = ("chest", "news")
 SETTLED_S, RESCUE_S = 8.0, 180.0
 
 
@@ -324,7 +325,7 @@ class AutoBattle:
         """有人在用遊戲時不搶，沒人用就馬上接著打。
 
         停在大廳、獎盃之路或上一場的結算頁 SETTLED_S 秒沒換過畫面就開打。等待中有人換過頁，
-        才改等滿 idle_s 秒。寶箱頁沒人在操作也一樣。停在其他任何畫面超過 RESCUE_S 秒、又沒人在操作模擬器，就重開遊戲回大廳，
+        才改等滿 idle_s 秒。寶箱和公告沒人在操作也一樣。停在其他任何畫面超過 RESCUE_S 秒、又沒人在操作模擬器，就重開遊戲回大廳，
         不用認得那是什麼畫面，也不點它。"""
         if not self.idle_s:
             return
@@ -338,8 +339,8 @@ class AutoBattle:
             if (self.out / "STOP").exists():
                 raise StopRun("收到 STOP 檔")
             now, page = self.clock(), self.read_page(self.grab())
-            # 贏的寶箱有時晚一步才蓋上大廳。這頁認得，沒人在操作就照平常打開，不用等到重開遊戲。
-            if page in RESTING or page == "chest" and not self.player_active():
+            # 寶箱會晚一步蓋上大廳，公告在重開遊戲後跳出來，重開救不掉。都認得，沒人在操作就照平常收掉。
+            if page in RESTING or page in CLOSABLE and not self.player_active():
                 lost = None
                 if since is None or page != resting:
                     since, resting = now, page

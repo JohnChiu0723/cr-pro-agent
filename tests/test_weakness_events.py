@@ -58,3 +58,28 @@ def test_ranking_separates_a_real_gap_from_too_few_matches():
     rows = {r["id"]: r for r in table.rank(games, {}, {})}
     assert rows["deck.a"]["confidence"] == "確定有關" and rows["deck.a"]["loses"] > .25
     assert "loses" not in rows["deck.b"]
+
+
+def cast(card, target, enemies):
+    """enemies: {秒: 位置}，法術在第 0 秒放下。"""
+    looks = [{"elapsed_s": i * .25, "units": [enemy("knight", *enemies(i * .25))]} for i in range(24)]
+    return events._spell_effect(looks, {"i": 0, "t": 0.0, "card": card, "target": target})
+
+
+def test_spells_are_judged_when_they_arrive():
+    # 滾木從橋頭滾到 5 格外的敵人；火球要飛約 2.5 秒，瞄走過來的兵的前面。
+    assert cast("the_log", (3.5, 15.0), lambda t: (3.5, 20.0)) == "unit"
+    assert cast("fireball", (9.0, 21.0), lambda t: (9.0, 27.0 - 2.4 * t)) == "unit"
+    assert cast("fireball", (9.0, 21.0), lambda t: (9.0, 21.0 - 4 * t)) == "nothing"
+    assert cast("the_log", (9.0, 12.0), lambda t: (15.0, 12.0)) == "nothing"
+
+
+@pytest.mark.parametrize("after,failed", [("cannon", True), ("zap", False), (None, False)])
+def test_a_play_failed_only_if_the_card_stayed_in_hand(after, failed):
+    looks = [{"elapsed_s": i * .25, "engine": {"slot": 0}, "hand": [{"name": "cannon" if i < 3 else after}]} for i in range(12)]
+    assert events._still_in_hand(looks, [{"i": 0, "t": 0.0, "card": "cannon"}], "cannon", .1) is failed
+
+
+def test_opponent_with_no_elixir_at_all_is_low():
+    assert events._opponent_high({"opponent_elixir": {"high": 0.0}}) == 0
+    assert events._opponent_high({"opponent_elixir": None}) == 10

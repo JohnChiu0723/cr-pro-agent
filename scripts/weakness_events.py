@@ -12,6 +12,7 @@ import itertools
 import json
 import math
 import statistics
+import sys
 from collections import Counter, defaultdict
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -24,6 +25,8 @@ else:
     from analyze_live_match import _rows
 
 ROOT = Path(__file__).resolve().parents[1]
+sys.path.insert(0, str(ROOT / "src"))
+from cr_agent.perception.spell_flight import KING, LAUNCH_S, ROLL_S, ROLLS, SPEED  # noqa: E402
 
 RIVER_Y = 16.0
 OWN_TOWERS = {"ally_left": (3.5, 6.5), "ally_right": (14.5, 6.5), "ally_king": (9.0, 3.0)}
@@ -224,15 +227,42 @@ def _two_lanes(frames: list[dict], drops: list[dict], until: float) -> tuple[int
 
 
 def _spell_effect(frames, play) -> str:
-    """法術落點附近有沒有東西。只看位置，沒有量實際傷害。"""
+    """法術到達時，落點附近（會滾的看整條路）有沒有東西。只看位置，沒有量實際傷害。"""
     x, y = play["target"]
-    for frame in frames[play["i"]:play["i"] + 12]:
-        if frame["elapsed_s"] - play["t"] > 1.5:
+    name, reach, first = play["card"], 0.0, 0.0
+    if name in ROLLS:
+        reach, speed = ROLLS[name]
+        first, last = ROLL_S, ROLL_S + reach / speed
+    elif name in SPEED:
+        lands = LAUNCH_S + math.dist(KING["ally"], (x, y)) / SPEED[name]
+        first, last = lands - .5, lands + .5
+    else:
+        last = 1.5
+    for frame in frames[play["i"]:]:
+        age = frame["elapsed_s"] - play["t"]
+        if age > last:
             break
-        if any(u["side"] == "enemy" and u.get("category") != "spell_projectile"
-               and math.dist((u["x"], u["y"]), (x, y)) <= 3 for u in frame["units"]):
+        if age >= first and any(u["side"] == "enemy" and u.get("category") != "spell_projectile"
+                                and math.dist((u["x"], u["y"]), (x, min(max(u["y"], y), y + reach))) <= 3 for u in frame["units"]):
             return "unit"
-    return "tower" if any(math.dist(xy, (x, y)) <= 3 for xy in ENEMY_TOWERS.values()) else "nothing"
+    path = [(x, y + step * reach / 10) for step in range(11)]
+    return "tower" if any(math.dist(xy, spot) <= 3 for xy in ENEMY_TOWERS.values() for spot in path) else "nothing"
+
+
+def _still_in_hand(frames, plays, card: str, t: float) -> bool:
+    """沒看到單位時，牌是不是還留在同一格。留著才是沒按成；牌不見了只是沒認出單位。"""
+    play = min((p for p in plays if p["card"] == card and abs(p["t"] - t) <= 1), key=lambda p: abs(p["t"] - t), default=None)
+    if play is None:
+        return False
+    slot = frames[play["i"]]["engine"]["slot"]
+    names = [f["hand"][slot]["name"] for f in frames[play["i"]:play["i"] + 40] if 1 <= f["elapsed_s"] - play["t"] <= 2.4]
+    return bool(names) and all(name == card for name in names)
+
+
+def _opponent_high(frame) -> float:
+    """對手最多有多少聖水。沒讀到當成滿的；0 是真的 0。"""
+    high = (frame.get("opponent_elixir") or {}).get("high")
+    return 10.0 if high is None else high
 
 
 def _share(part: float, whole: float) -> float | None:
@@ -286,7 +316,7 @@ def read_live(folder: Path, cards: dict) -> Match | None:
         if kind == "match":
             outcome, finished, react = row.get("outcome"), True, row.get("react_ms_p50")
         elif kind == "spawn_miss":
-            missed.append(row["t"] - MISS_AFTER_S)
+            missed.append((row.get("card"), row["t"] - MISS_AFTER_S))
         elif kind == "ability":
             abilities[row.get("card")] += 1
         elif kind == "model":
@@ -300,6 +330,7 @@ def read_live(folder: Path, cards: dict) -> Match | None:
     seen, facts = match.seen, match.facts
     first, end = frames[0]["elapsed_s"], frames[-1]["elapsed_s"]
     plays, opponent = _plays(frames), _opponent_plays(frames)
+    missed = [t for card, t in missed if _still_in_hand(frames, plays, card, t)]
     failed = [f["elapsed_s"] for f in frames if f.get("execution_error")]
     own_drops, enemy_drops = _drops(frames, OWN_TOWERS), _drops(frames, ENEMY_TOWERS)
     spells = [t for t, name in opponent if cards.get(name, {}).get("kind") == "spell"]
@@ -366,7 +397,7 @@ def read_live(folder: Path, cards: dict) -> Match | None:
 
     # 進攻：主攻手是自己牌組裡主要用來打塔的牌
     attackers = MAIN_ATTACK & set(deck)
-    attacks = [dict(p, dealt=0.0, low=((frames[p["i"]].get("opponent_elixir") or {}).get("high") or 10) <= EMPTY)
+    attacks = [dict(p, dealt=0.0, low=_opponent_high(frames[p["i"]]) <= EMPTY)
                for p in plays if p["card"] in attackers]
     for event in enemy_drops:
         near = _near(frames, event["i"], ENEMY_TOWERS[event["tower"]], "ally", HOG_TILES, LOOKBACK_S)

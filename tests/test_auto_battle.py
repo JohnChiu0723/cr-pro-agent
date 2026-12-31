@@ -465,7 +465,7 @@ def test_quiet_lobby_starts_the_next_match_within_seconds(tmp_path):
     assert tapped_at[0] <= 12
 
 
-@pytest.mark.parametrize("page", ["unknown", "news", "shop"])
+@pytest.mark.parametrize("page", ["unknown", "shop"])
 def test_any_other_page_left_open_is_rescued_without_tapping_it(tmp_path, page):
     world = _World(["victory"])
     world.page_name = page
@@ -483,25 +483,26 @@ def test_any_other_page_left_open_is_rescued_without_tapping_it(tmp_path, page):
     assert len(rescued_at) == 1 and 170 <= rescued_at[0] <= 200
 
 
+@pytest.mark.parametrize("page,target", [("chest", "chest"), ("news", "news_close")])
 @pytest.mark.parametrize("busy_until,opens", [(0, (8, 20)), (500, (508, 520))])
-def test_chest_that_covers_the_lobby_late_is_opened_when_nobody_is_there(tmp_path, busy_until, opens):
+def test_known_page_over_the_lobby_is_closed_when_nobody_is_there(tmp_path, busy_until, opens, page, target):
     """2027-01-01 第 125 場：寶箱在兩場交接時才跳出來，空等 3 分鐘才重開遊戲。"""
     world = _World(["victory"])
     runner = _runner(world, tmp_path, 1)
     runner.idle_s = 60
     runner.player_active = lambda: world.now < busy_until
     read, tap, tapped_at = world.page, world.tap, []
-    world.page = lambda image: read(image) if tapped_at else "chest"
+    world.page = lambda image: read(image) if tapped_at else page
 
     def open_chest_first(name):
         tapped_at.append((world.now, name))
-        if name != "chest":
+        if name != target:
             tap(name)
 
     runner.tap = open_chest_first
     runner.recover = lambda: pytest.fail("不該重開遊戲")
     assert runner.run() == "已打完指定場數"
-    assert tapped_at[0][1] == "chest" and opens[0] <= tapped_at[0][0] < opens[1]
+    assert tapped_at[0][1] == target and opens[0] <= tapped_at[0][0] < opens[1]
 
 
 def test_a_page_somebody_is_using_is_left_alone(tmp_path):
