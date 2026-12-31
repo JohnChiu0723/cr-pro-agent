@@ -76,3 +76,21 @@
 - 只讀了別人的說明文件，沒讀他們的程式碼。依 AGENTS.md 第 11 條，改練法前還要補讀。
 
 來源：github.com/Jaasssoooonnnnn/FirstLight-Zero 的 `docs/training_history.md`、`docs/architecture.md`；github.com/Jaasssoooonnnnn/FirstLight_CR 的 `docs/training_history.md`；github.com/ethan-mcgee/clash-ai 的 `README.md`、`docs/PLAN.md`、`docs/SETUP.md`。
+
+## 讀別人的程式和紀錄（2027-01-01，AGENTS 第 11 條）
+
+讀的是文字，沒有執行，放在 `external/refs/`（不進 Git）。目前讀了 2 個，第 3 個還沒讀，改「雙方都學」之前要補。
+
+- ethan-mcgee/clash-ai（7de6dbb）：`docs/PLAN.md` 第 127 到 262 行、`league.py`、`anchor.py` 開頭。
+- Jaasssoooonnnnn/FirstLight-Zero（4fc9ebe）：`docs/training_history.md`、`training.py`、`opponent.py`。
+
+他們說的：
+- clash-ai 的 ppo3 練 639 輪、13.6 小時，留出考試多 28.5 個百分點。ppo7 練 800 輪、21.2 小時，自己的成績表只多 8 個百分點，留出考試多 2.5 個。第 80 輪那次還先退步 5 個百分點，第 120 輪才回來。
+- clash-ai 只對一個固定對手練時，有一半以上的進步只是學會剋那個對手。後來改成三種對手加所有過去版本。
+- FirstLight-Zero 一半的對局打現在的自己，兩邊都學；另一半打過去的版本，用 (1-勝率)^2 挑，另有一成平均挑。勝率只算最近的對局。第 280 輪才第一次贏固定對手，約第 540 輪過半。
+
+我們量到的：速豬 120 輪約 1,100 萬個決策，對固定對手 everlight 的訓練勝率每 30 輪是 29.1、29.1、30.8、29.0%，沒有上升。
+
+推測：
+- 120 輪太短，中途退步也不一定代表失敗，所以長訓練不能在第一次考試沒過就停。
+- 我們的勝率紀錄會一直累加，不像 FirstLight-Zero 只看最近。練幾天後舊成績會蓋過新成績，開練前要改成只看最近的對局。
