@@ -45,3 +45,11 @@ def test_moving_the_mouse_into_the_corner_stops_until_it_leaves():
 def test_a_jump_does_not_block_a_later_real_stop():
     held, _ = _watch([(0.0, (900, 600)), (5.0, (0, 0)), (9.0, (60, 50)), (9.01, (30, 20)), (9.02, (0, 0))])
     assert held
+
+
+def test_emergency_stop_is_off_unless_asked_for(monkeypatch):
+    monkeypatch.setattr(input_driver, "_emergency_stop", lambda: True)
+    monkeypatch.delenv("CR_EMERGENCY_STOP", raising=False)
+    assert input_driver.emergency_stop_requested() is False
+    monkeypatch.setenv("CR_EMERGENCY_STOP", "1")
+    assert input_driver.emergency_stop_requested() is True

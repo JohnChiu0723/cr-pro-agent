@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import ctypes
+import os
 import glob
 import re
 import shutil
@@ -960,8 +961,12 @@ _emergency_stop = EmergencyStop(_stop_signal)
 
 
 def emergency_stop_requested() -> bool:
-    """使用者按住 F12，或把滑鼠移到主螢幕左上角 (0, 0) 停約 1 秒。"""
-    return _emergency_stop()
+    """按住 F12，或把滑鼠移到主螢幕左上角 (0, 0) 停約 1 秒。
+
+    2027-01-01 使用者要求拿掉：平常用電腦就會碰到，每次都是誤停。預設關閉；
+    要用回來就設環境變數 CR_EMERGENCY_STOP=1。連打改用輸出資料夾裡的 STOP 檔停。
+    """
+    return os.environ.get("CR_EMERGENCY_STOP") == "1" and _emergency_stop()
 
 
 def _send_mouse(user32, dx: int, dy: int, flags: int) -> None:

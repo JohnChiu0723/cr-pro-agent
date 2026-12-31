@@ -1,4 +1,4 @@
-"""實機迴圈。dry-run 只畫辨識結果，live 才送點擊，F12 或游標到 (0, 0) 會停。"""
+"""實機迴圈。dry-run 只畫辨識結果，live 才送點擊，CR_EMERGENCY_STOP=1 時 F12 或游標到 (0, 0) 會停。"""
 
 from __future__ import annotations
 
