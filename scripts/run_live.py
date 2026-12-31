@@ -410,10 +410,13 @@ def sees_all(path, args) -> bool:
 def load_firstlight(path, args, catalog):
     options = live_options(path, getattr(args, "live_models", ()))
     lead_tower_up = getattr(args, "lead_tower_up", False) or options.get("lead_tower_up") is True
+    plain_own_hand = getattr(args, "plain_own_hand", False) or options.get("plain_own_hand") is True
+    print(f"手上的進化卡當普通版給模型看：{'開' if plain_own_hand else '關'}", flush=True)
     print(f"領先一塔時照常出牌：{'開' if lead_tower_up else '關'}；完整資訊：{'開' if sees_all(path, args) else '關'}", flush=True)
     return FirstLightPolicy.load(
         str(path), catalog=catalog, temperature=float(args.temperature),
         device=getattr(args, "policy_device", None), lead_tower_up=lead_tower_up,
+        plain_own_hand=plain_own_hand,
     )
 
 
@@ -1324,6 +1327,8 @@ def build_parser() -> argparse.ArgumentParser:
     )
     parser.add_argument("--full-view", action="store_true",
                         help="也讓模型看到飛行中的法術、場上的滾木、國王塔是否啟動、對手的牌多久回手。只給練過這些的版本用。")
+    parser.add_argument("--plain-own-hand", action="store_true",
+                        help="模型訓練時沒有進化卡：手上的進化卡當普通版給它看。live_models.json 也能寫 plain_own_hand。")
     parser.add_argument("--lead-tower-up", action="store_true",
                         help="領先一塔、正規時間最後 35 秒，把倒掉的那座塔當成還有血交給模型，讓它照常出牌。")
     parser.add_argument("--temperature", type=float, default=0.0, help="0 為確定性 argmax；大於 0 才做溫度採樣。")

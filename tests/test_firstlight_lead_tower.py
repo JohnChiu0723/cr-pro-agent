@@ -163,3 +163,30 @@ def test_trace_logs_override_only_when_enabled_and_inferred():
     for trace in ({}, {"inferred": False}):
         policy.last_trace = trace
         assert row()["lead_tower_up"] is None
+
+
+def test_a_model_that_never_saw_evolved_cards_is_shown_the_plain_card(monkeypatch):
+    """實戰 6 次進化加農砲有 3 次在手上留了 100 秒以上：沒學過進化的模型不會出它。"""
+    from dataclasses import replace
+
+    from cr_agent.policy.firstlight_policy import FirstLightPolicy
+    from cr_agent.state.schemas import CardSlot
+
+    live = _load_run_live()
+    seen = {}
+    monkeypatch.setattr(live.FirstLightPolicy, "load", lambda path, **kw: seen.update(kw))
+    for command, wanted in (([], False), (["--plain-own-hand"], True)):
+        live.load_firstlight("unused", live.build_parser().parse_args(command), None)
+        assert seen["plain_own_hand"] is wanted
+
+    card = CardSlot(0, "knight", 3, True, evolution_ready=True)
+    state = replace(_battle(), hand=(card, *_battle().hand[1:]), next_card=replace(card, index=-1))
+    policy = FirstLightPolicy(_FakeNet(), {"name_to_vocab": {"knight": 4}, "raw_card_ids": tuple(range(30))})
+    given = []
+    encode = policy.adapter.encode
+    monkeypatch.setattr(policy.adapter, "encode", lambda state: given.append(state) or encode(state))
+    for policy.plain_own_hand in (False, True):
+        policy.reset_match()
+        policy.choose(state)
+    assert [(s.hand[0].evolution_ready, s.next_card.evolution_ready) for s in given] == [(True, True), (False, False)]
+    assert given[1].hand[0].name == "knight" and state.hand[0].evolution_ready
