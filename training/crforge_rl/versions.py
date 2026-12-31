@@ -80,6 +80,13 @@ class VersionRouter(nn.Module):
     def advise_tile(self, logp, spatial, rows):
         return self._each(logp, lambda adapter, x: adapter.advise_tile(x, spatial, rows))
 
+    def redistribute_tiles(self, logp, dec, candidate, spatial, rows=None):
+        for adapter, index in self._groups(len(logp), logp.device):
+            chosen = torch.zeros(len(logp), dtype=torch.bool, device=logp.device)
+            chosen[index] = True
+            logp = adapter.redistribute_tiles(logp, dec, candidate, spatial, chosen if rows is None else chosen & rows)
+        return logp
+
     def redistribute(self, logp, delta, *, rows=None):
         for adapter, index in self._groups(len(logp), logp.device):
             chosen = torch.zeros(len(logp), dtype=torch.bool, device=logp.device)

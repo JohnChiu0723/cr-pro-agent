@@ -566,6 +566,29 @@ class UniversalCardPolicyV4(nn.Module):
                 next_hidden, next_cell = self.lstm_core(core_input, (hidden, cell))
         return self._policy_context(encoded, next_hidden, next_cell)
 
+    def unroll_core(
+        self, encoded: EncodedObservationV4, state: RecurrentPolicyStateV4, starts: Tensor, before_step=None
+    ) -> PolicyContextV4:
+        """``advance_core`` over the ``[T, B]`` steps of a time-major record, as one context of ``T * B`` rows.
+
+        Only the recurrent cell runs step by step. ``before_step(t, state)`` may replace the state a step starts from.
+        """
+        steps, width = starts.shape
+        if self.lstm_core is None:
+            raise RuntimeError("unroll_core needs the LSTM core")
+        inputs = self._core_input(encoded)
+        keeps = (~starts).unsqueeze(-1).to(torch.float32)
+        hidden, cell = state.hidden, state.cell
+        after = []
+        with torch.autocast(device_type=inputs.device.type, enabled=False):
+            for t, (step, keep) in enumerate(zip(inputs.float().view(steps, width, -1).unbind(), keeps.unbind())):
+                if before_step is not None:
+                    state = before_step(t, RecurrentPolicyStateV4(hidden=hidden, cell=cell))
+                    hidden, cell = state.hidden, state.cell
+                hidden, cell = self.lstm_core(step, (hidden.float() * keep, cell.float() * keep))
+                after.append((hidden, cell))
+        return self._policy_context(encoded, *(torch.cat(part) for part in zip(*after)))
+
     def _core_input(self, encoded: EncodedObservationV4) -> Tensor:
         features = torch.cat(
             (
@@ -692,8 +715,7 @@ class UniversalCardPolicyV4(nn.Module):
         if self.play_adapter is not None:
             if self.constant_spatial_memory is not None:
                 spatial = self.constant_spatial_memory.unsqueeze(0).expand(dec.shape[0], -1, -1, -1)
-            delta = self.play_adapter.location(dec, candidate, spatial).flatten(1)
-            logp = self.play_adapter.redistribute(base.logits, delta, rows=grid)
+            logp = self.play_adapter.redistribute_tiles(base.logits, dec, candidate, spatial, rows=grid)
             logp = self.play_adapter.advise_tile(logp, spatial, grid)
             base = self._corrected_distribution(base, logp, mask, temperature, validate)
         return base, keys

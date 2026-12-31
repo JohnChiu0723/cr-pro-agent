@@ -148,3 +148,36 @@ class PlayAdapter(nn.Module):
                 b = score.c(dec)[:, None, None]
                 total = total + score.combine(a, b) + self._project_grid(score.l, candidate, spatial).squeeze(-1)
             return total * (self.scale / len(self.members))
+
+    def redistribute_tiles(self, logp, dec, candidate, spatial, rows=None):
+        """``redistribute(logp, location(...), rows=rows)``, scoring only the few tiles it can move."""
+        if self.training:  # Dropout is drawn for whole boards.
+            return self.redistribute(logp, self.location(dec, candidate, spatial).flatten(1), rows=rows)
+        with torch.no_grad():
+            supported = support_logp(logp, self.support_power).exp() >= self.support
+            needed = supported & (supported.sum(-1, keepdim=True) >= 2)
+            if rows is not None:
+                needed = needed & rows[:, None]
+            row, cell = needed.nonzero(as_tuple=True)
+        with torch.autocast(device_type=dec.device.type, enabled=False):
+            dec = (dec.float() - self.dec_mean) / self.dec_scale
+            candidate = (candidate.float() - self.candidate_mean) / self.candidate_scale
+            tiles = (spatial.flatten(2)[row, :, cell].float() - self.spatial_mean) / self.spatial_scale
+            total = 0
+            for member in self.members:
+                score = member.location
+                a = self._project_tiles(score.o[1], candidate, tiles, row, cell)
+                total = (total + score.combine(a, score.c(dec)[row])
+                         + self._project_tiles(score.l, candidate, tiles, row, cell).squeeze(-1))
+            delta = torch.zeros_like(logp).index_put((row, cell), total * (self.scale / len(self.members)))
+        return self.redistribute(logp, delta, rows=rows)
+
+    def _project_tiles(self, layer, candidate, tiles, row, cell):
+        """``_project_grid`` at single tiles; ``row`` names each tile's row of ``candidate``."""
+        c = self.candidate_dim
+        s = c + self.spatial_dim
+        r = s + self.height + 1
+        weight = layer.weight
+        return (F.linear(tiles, weight[:, c:s]) + F.linear(candidate, weight[:, :c], layer.bias)[row]
+                + weight[:, s:s + self.height].T[cell // self.width]
+                + weight[:, r:].T[self.sym_col[cell % self.width]])

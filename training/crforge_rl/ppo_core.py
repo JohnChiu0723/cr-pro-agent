@@ -114,21 +114,20 @@ def replay_packed(net, observations, initial, starts, actions, *, encode_block=3
     length, width = starts.shape
     states = initial
     blocks = []
+
+    def take_up(t, states):
+        columns, memory = taken_up[t]
+        return replace(states, hidden=states.hidden.index_copy(0, columns, memory.hidden.to(states.hidden)),
+                       cell=states.cell.index_copy(0, columns, memory.cell.to(states.cell)))
+
     for t in range(0, length, encode_block):
         rows = min(encode_block, length - t)
         batch = observations.narrow_batch(t * width, rows * width)
         with torch.no_grad() if freeze_core else nullcontext():
             encoded = net.encode_observation(batch, validate=False)
-            contexts = []
-            for j in range(rows):
-                if taken_up and t + j in taken_up:
-                    columns, memory = taken_up[t + j]
-                    states = replace(states, hidden=states.hidden.index_copy(0, columns, memory.hidden.to(states.hidden)),
-                                     cell=states.cell.index_copy(0, columns, memory.cell.to(states.cell)))
-                ctx = net.advance_core(encoded.narrow_batch(j * width, width), states, episode_start=starts[t + j])
-                states = ctx.next_state
-                contexts.append(ctx)
-            ctx = concatenate_tensor_records(tuple(contexts))
+            ctx = net.unroll_core(encoded, states, starts[t:t + rows], before_step=(
+                lambda j, now, t=t: take_up(t + j, now) if t + j in taken_up else now) if taken_up else None)
+            states = ctx.next_state.narrow_batch((rows - 1) * width, width)
         blocks.append(first_distribution(net, batch, ctx,
                                          action=actions[t:t + rows].flatten(0, 1), heat=heat))
     return blocks
