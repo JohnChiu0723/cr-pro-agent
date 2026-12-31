@@ -413,7 +413,7 @@ def test_waits_until_nobody_uses_the_game(tmp_path):
     runner = _runner(world, tmp_path, 1)
     runner.idle_s = 60
     read, tap, tapped_at = world.page, world.tap, []
-    world.page = lambda image: "chest" if world.now < 100 and int(world.now) % 30 >= 5 and int(world.now) % 30 < 10 else read(image)
+    world.page = lambda image: "shop" if world.now < 100 and int(world.now) % 30 >= 5 and int(world.now) % 30 < 10 else read(image)
     runner.tap = lambda name: (tapped_at.append(world.now), tap(name))
     assert runner.run() == "已打完指定場數"
     assert tapped_at[0] >= 95 + 60
@@ -465,7 +465,7 @@ def test_quiet_lobby_starts_the_next_match_within_seconds(tmp_path):
     assert tapped_at[0] <= 12
 
 
-@pytest.mark.parametrize("page", ["unknown", "news", "chest", "shop"])
+@pytest.mark.parametrize("page", ["unknown", "news", "shop"])
 def test_any_other_page_left_open_is_rescued_without_tapping_it(tmp_path, page):
     world = _World(["victory"])
     world.page_name = page
@@ -483,9 +483,30 @@ def test_any_other_page_left_open_is_rescued_without_tapping_it(tmp_path, page):
     assert len(rescued_at) == 1 and 170 <= rescued_at[0] <= 200
 
 
+@pytest.mark.parametrize("busy_until,opens", [(0, (8, 20)), (500, (508, 520))])
+def test_chest_that_covers_the_lobby_late_is_opened_when_nobody_is_there(tmp_path, busy_until, opens):
+    """2027-01-01 第 125 場：寶箱在兩場交接時才跳出來，空等 3 分鐘才重開遊戲。"""
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    runner.player_active = lambda: world.now < busy_until
+    read, tap, tapped_at = world.page, world.tap, []
+    world.page = lambda image: read(image) if tapped_at else "chest"
+
+    def open_chest_first(name):
+        tapped_at.append((world.now, name))
+        if name != "chest":
+            tap(name)
+
+    runner.tap = open_chest_first
+    runner.recover = lambda: pytest.fail("不該重開遊戲")
+    assert runner.run() == "已打完指定場數"
+    assert tapped_at[0][1] == "chest" and opens[0] <= tapped_at[0][0] < opens[1]
+
+
 def test_a_page_somebody_is_using_is_left_alone(tmp_path):
     world = _World(["victory"])
-    world.page_name = "chest"
+    world.page_name = "shop"
     runner = _runner(world, tmp_path, 1)
     runner.idle_s = 60
     runner.player_active = lambda: world.now < 1000
