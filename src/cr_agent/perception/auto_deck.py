@@ -63,6 +63,9 @@ class AutoDeckClassifier(CardClassifier):
                 return name
         return self._locked.identify(image)
 
+    def shows_evolution(self, image, name: str) -> bool | None:
+        return self.known.shows_evolution(image, name)
+
     def _read(self, image) -> str | None:
         scores = self.known.scores(image)
         best = max(scores, key=scores.get, default=None)
