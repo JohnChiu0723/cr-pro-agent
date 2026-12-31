@@ -29,6 +29,8 @@ PAGE_PATCHES = {
     "ornament": ((288, 430, 432, 500),),
     "ornament_open": ((300, 318, 422, 380),),
 }
+# 每日任務重置後「對戰」按鈕少了下面兩行字，標題往下移 21 像素。
+MOVED_DOWN = {"lobby": ((0, 21),)}
 # 和寶箱一樣點中間就好的頁。
 LIKE_CHEST = ("ornament", "ornament_open")
 # 開寶箱：底色隨等級變，地板花紋不變。實機寶箱畫面 0.66 以上，其他畫面最高 0.10。
@@ -92,9 +94,14 @@ class PageReader:
 
     def scores(self, image_rgb) -> dict[str, float]:
         return {
-            page: max(patch_diff(image_rgb, t, box) for t, box in zip(self.templates[page], boxes))
+            page: max(self._patch(image_rgb, page, i, box) for i, box in enumerate(boxes))
             for page, boxes in PAGE_PATCHES.items()
         }
+
+    def _patch(self, image_rgb, page: str, index: int, box) -> float:
+        x0, y0, x1, y1 = box
+        downs = [0] + [down for which, down in MOVED_DOWN.get(page, ()) if which == index]
+        return min(patch_diff(image_rgb, self.templates[page][index], (x0, y0 + d, x1, y1 + d)) for d in downs)
 
     def page(self, image_rgb) -> str:
         page, diff = min(self.scores(image_rgb).items(), key=lambda item: item[1])
