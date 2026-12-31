@@ -87,13 +87,13 @@ def is_swarm(cards: dict, name: str) -> bool:
 
 def deck_items(cards: dict, names, cost: dict[str, float] | None = None, times: Counter | None = None) -> dict[str, Seen]:
     """對手牌組：每張牌、有沒有空軍、有沒有成群小兵。沒出現的牌由彙整時補成「沒出現」。"""
-    names, cost = set(names), cost or {}
+    names = set(names)
     times = times or Counter(names)
-    found = {f"deck.{name}": Seen(True, times[name], cost.get(name, 0.0) if cost else None) for name in names}
+    found = {f"deck.{name}": Seen(True, times[name], None if cost is None else cost.get(name, 0.0)) for name in names}
     for key, test in (("deck.any_air", is_air), ("deck.any_swarm", is_swarm)):
         group = [name for name in names if test(cards, name)]
         found[key] = Seen(bool(group), sum(times[name] for name in group),
-                          sum(cost.get(name, 0.0) for name in group) if cost else None)
+                          None if cost is None else sum(cost.get(name, 0.0) for name in group))
     return found
 
 
@@ -293,7 +293,7 @@ def read_live(folder: Path, cards: dict) -> Match | None:
             cost[name] += event["drop"] / len(event["near"])
     shown = Counter(name for t, name in opponent if t <= EARLY_S)
     if opponent:
-        seen.update(deck_items(cards, shown, cost or {"": 0.0}, shown))
+        seen.update(deck_items(cards, shown, cost, shown))
     facts["enemy_cost"] = {k: round(v, 3) for k, v in cost.items()}
     facts["enemy_plays"] = dict(Counter(name for _, name in opponent))
 
@@ -331,9 +331,8 @@ def read_live(folder: Path, cards: dict) -> Match | None:
         if push is None:
             continue
         last_end = play["t"] + AFTER_PLAY_S
-        hurt = sum(e["drop"] for e in own_drops if push <= e["t"] <= last_end)
-        punished_cost += hurt
-        punished += hurt >= .1 and play["t"] <= until
+        punished_cost += sum(e["drop"] for e in own_drops if push <= e["t"] <= last_end)
+        punished += play["t"] <= until
     seen["elx.empty"] = Seen(punished > 0 if enough and opponent else None, punished, punished_cost)
     facts["full_seconds"] = round(full_all, 1)
 
