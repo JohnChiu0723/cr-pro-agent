@@ -400,7 +400,7 @@ def test_waits_until_nobody_uses_the_game(tmp_path):
     runner = _runner(world, tmp_path, 1)
     runner.idle_s = 60
     read, tap, tapped_at = world.page, world.tap, []
-    world.page = lambda image: "chest" if world.now < 100 and int(world.now) % 30 < 5 else read(image)
+    world.page = lambda image: "chest" if world.now < 100 and int(world.now) % 30 >= 5 and int(world.now) % 30 < 10 else read(image)
     runner.tap = lambda name: (tapped_at.append(world.now), tap(name))
     assert runner.run() == "已打完指定場數"
     assert tapped_at[0] >= 95 + 60
@@ -420,7 +420,7 @@ def test_resting_on_the_trophy_road_also_counts_as_nobody_there(tmp_path):
 
     runner.tap = tap_road_first
     assert runner.run() == "已打完指定場數"
-    assert tapped_at[0][1] == "trophy_road_ok" and 60 <= tapped_at[0][0] < 120
+    assert tapped_at[0][1] == "trophy_road_ok" and 8 <= tapped_at[0][0] < 20
 
 
 def test_leftover_result_page_does_not_block_the_next_run(tmp_path):
@@ -438,7 +438,48 @@ def test_leftover_result_page_does_not_block_the_next_run(tmp_path):
 
     runner.tap = tap_result_first
     assert runner.run() == "已打完指定場數"
-    assert 60 <= tapped_at[0] < 180
+    assert 8 <= tapped_at[0] < 60
+
+
+def test_quiet_lobby_starts_the_next_match_within_seconds(tmp_path):
+    """使用者兩次以為卡住：打完後在大廳空等 1 分鐘。"""
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    tap, tapped_at = world.tap, []
+    runner.tap = lambda name: (tapped_at.append(world.now), tap(name))
+    assert runner.run() == "已打完指定場數"
+    assert tapped_at[0] <= 12
+
+
+@pytest.mark.parametrize("page", ["unknown", "news", "chest", "shop"])
+def test_any_other_page_left_open_is_rescued_without_tapping_it(tmp_path, page):
+    world = _World(["victory"])
+    world.page_name = page
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    rescued_at = []
+
+    def recover():
+        assert world.taps == []
+        rescued_at.append(world.now)
+        world.page_name = "lobby"
+
+    runner.recover = recover
+    assert runner.run() == "已打完指定場數"
+    assert len(rescued_at) == 1 and 170 <= rescued_at[0] <= 200
+
+
+def test_a_page_somebody_is_using_is_left_alone(tmp_path):
+    world = _World(["victory"])
+    world.page_name = "chest"
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    runner.player_active = lambda: world.now < 1000
+    rescued_at = []
+    runner.recover = lambda: (rescued_at.append(world.now), setattr(world, "page_name", "lobby"))
+    assert runner.run() == "已打完指定場數"
+    assert 1170 <= rescued_at[0] <= 1200
 
 
 def test_cancelled_search_means_somebody_is_there(tmp_path):

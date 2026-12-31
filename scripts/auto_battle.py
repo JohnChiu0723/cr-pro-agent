@@ -37,6 +37,29 @@ CHILD_BOOT = (
 )
 
 
+# 停在這幾頁就能接著打。
+RESTING = ("lobby", "trophy_road", "battle_result")
+SETTLED_S, RESCUE_S = 8.0, 180.0
+
+
+def player_active(within_s: float = 60.0) -> bool:
+    """模擬器視窗在最前面，而且 within_s 秒內有人動過滑鼠或鍵盤。"""
+    import ctypes
+
+    class LastInput(ctypes.Structure):
+        _fields_ = [("size", ctypes.c_uint), ("tick", ctypes.c_uint)]
+
+    user32, kernel32 = ctypes.windll.user32, ctypes.windll.kernel32
+    title = ctypes.create_unicode_buffer(256)
+    user32.GetForegroundWindow.restype = ctypes.c_void_p
+    user32.GetWindowTextW(ctypes.c_void_p(user32.GetForegroundWindow()), title, 256)
+    if not any(name in title.value for name in ("Android Device", "MuMu")):
+        return False
+    last = LastInput(ctypes.sizeof(LastInput))
+    user32.GetLastInputInfo(ctypes.byref(last))
+    return ((kernel32.GetTickCount() - last.tick) & 0xFFFFFFFF) / 1000 < within_s
+
+
 def child_command(play_command: list[str], run_dir: Path, training: Path | None = None,
                   policy_device: str | None = None, weights: Path | None = None,
                   deck: str | None = None, evolutions: str | None = None, full_view: bool = False,
@@ -207,7 +230,7 @@ class AutoBattle:
                  matches: int, deadline: float, match_timeout_s: float = 900.0,
                  clock=time.monotonic, sleep=time.sleep, emergency=lambda: False, save=None,
                  recover=None, record=None, frame_s=1.0, memory=lambda: (1e9, 1e9, 1e9),
-                 idle_s: float = 0.0, start_now: bool = False,
+                 idle_s: float = 0.0, start_now: bool = False, player_active=lambda: False,
                  check=lambda run_dir: None) -> None:
         self.check = check
         self.reader, self.navigator = reader, navigator
@@ -220,7 +243,7 @@ class AutoBattle:
         self.frame_s = frame_s
         self.record = record or (lambda image, run_dir, seconds: None)
         self.memory = memory
-        self.idle_s, self.start_now = idle_s, start_now
+        self.idle_s, self.start_now, self.player_active = idle_s, start_now, player_active
         self.attempts = 0
         self.recoveries = 0
         self.outcomes: list[str | None] = []
@@ -297,27 +320,49 @@ class AutoBattle:
             if self.emergency():
                 raise StopRun("使用者按了緊急停止")
 
-    def wait_for_idle(self, timeout_s: float = 7200.0) -> None:
-        """有人在用遊戲時不搶。停在大廳連續 idle_s 秒沒換過畫面，才當作沒人在用。
+    def wait_for_idle(self, timeout_s: float = 7200.0, somebody: bool = False) -> None:
+        """有人在用遊戲時不搶，沒人用就馬上接著打。
 
-        打完最後一場後遊戲可能自己跳到獎盃之路，或還停在上一場的結算頁，停在那裡沒動也算沒人在用。"""
+        停在大廳、獎盃之路或上一場的結算頁 SETTLED_S 秒沒換過畫面就開打。等待中有人換過頁，
+        才改等滿 idle_s 秒。停在其他任何畫面超過 RESCUE_S 秒、又沒人在操作模擬器，就重開遊戲回大廳，
+        不用認得那是什麼畫面，也不點它。"""
         if not self.idle_s:
             return
-        print(f"等大廳連續 {self.idle_s / 60:.0f} 分鐘沒人動再開打。", flush=True)
-        since, resting, end = None, None, self.clock() + timeout_s
+        settled = self.idle_s if somebody else min(SETTLED_S, self.idle_s)
+        print(f"大廳安靜 {settled:.0f} 秒就開打；有人在換頁就等滿 {self.idle_s / 60:g} 分鐘。", flush=True)
+        since, resting, lost, need, rescues = None, None, None, settled, 0
+        end = self.clock() + timeout_s
         while self.clock() < end:
             if self.emergency():
                 raise StopRun("使用者按了緊急停止")
             if (self.out / "STOP").exists():
                 raise StopRun("收到 STOP 檔")
-            page = self.read_page(self.grab())
-            if page not in ("lobby", "trophy_road", "battle_result"):
+            now, page = self.clock(), self.read_page(self.grab())
+            if page in RESTING:
+                lost = None
+                if since is None or page != resting:
+                    since, resting = now, page
+                elif now - since >= need:
+                    self.navigator.reset()
+                    return
+            else:
+                if resting is not None and need < self.idle_s:
+                    need = self.idle_s
+                    print("畫面被換過，可能有人在用遊戲，等久一點。", flush=True)
                 since = None
-            elif since is None or page != resting:
-                since, resting = self.clock(), page
-            elif self.clock() - since >= self.idle_s:
-                self.navigator.reset()
-                return
+                lost = now if lost is None or page == "battle" or self.player_active() else lost
+                if now - lost >= RESCUE_S and self.recover is not None:
+                    if rescues >= MAX_FAILURES:
+                        raise StopRun(f"重開遊戲 {rescues} 次，還是回不到大廳")
+                    print(f"停在不認得的畫面 {RESCUE_S:.0f} 秒，沒人在操作，重開遊戲回大廳。", flush=True)
+                    try:
+                        self.recover()
+                    except RecoveryError as error:
+                        raise StopRun(f"停在不認得的畫面，重開遊戲也失敗：{error}") from error
+                    rescues += 1
+                    self.recoveries += 1
+                    self.navigator.reset()
+                    resting, lost, need = None, None, settled
             self.pause(1)
         raise StopRun(f"等了 {timeout_s / 60:.0f} 分鐘，遊戲一直沒有停在大廳")
 
@@ -359,7 +404,7 @@ class AutoBattle:
                     if self.idle_s and left_lobby and page == "lobby":
                         print("配對被取消，可能有人在用遊戲。", flush=True)
                         searching = left_lobby = False
-                        self.wait_for_idle()
+                        self.wait_for_idle(somebody=True)
                         started = self.clock()
                         continue
                     name = self.navigator.step(page, now, ready=child.ready.is_set())
@@ -552,7 +597,7 @@ def main(argv=None) -> int:
             recover=None if args.no_recover or args.mode == "friend" else recover,
             record=None if args.no_frames else record, frame_s=args.frame_seconds,
             idle_s=0.0 if args.mode == "friend" else args.idle_minutes * 60,
-            start_now=args.start_now, check=reading_problem,
+            start_now=args.start_now, check=reading_problem, player_active=player_active,
             memory=(lambda: (*free_memory_gb()[:2], float("inf"))) if args.cpu else free_memory_gb,
         )
         reason = runner.run()
