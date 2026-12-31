@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import itertools
 import json
 import math
 import statistics
@@ -48,6 +49,17 @@ MAIN_ATTACK = frozenset(
     "hog_rider ram_rider battle_ram giant golem royal_giant electro_giant goblin_giant rune_giant lava_hound balloon "
     "graveyard miner goblin_barrel goblin_drill mortar x_bow skeleton_barrel wall_breakers royal_hogs elixir_golem "
     "three_musketeers mega_knight pekka".split())
+# 2027-01-01 對錄影後修正三處算錯（不是調門檻）：血條被蓋住當成掉血、攻城建築射程、放出來的兵算到別張牌。
+COVERED_S = 3.0      # 血條被特效蓋住最多這麼久
+LONG_REACH = {"x_bow": 12.5, "mortar": 12.5, "princess": 10.0}  # 射程加塔的半徑
+RELEASED_S = 20.0
+RELEASES = {
+    "goblin_barrel": ("goblins",), "goblin_gang": ("goblins", "spear_goblins"), "goblin_drill": ("goblins",),
+    "goblin_hut": ("spear_goblins",), "goblin_giant": ("spear_goblins",), "goblin_cage": ("goblin_brawler",),
+    "battle_ram": ("barbarians",), "barbarian_hut": ("barbarians",), "barbarian_barrel": ("barbarians",),
+    "skeleton_army": ("skeletons",), "skeleton_barrel": ("skeletons",), "witch": ("skeletons",),
+    "tombstone": ("skeletons",), "graveyard": ("skeletons",), "lava_hound": ("lava_pups",),
+}
 SWARM_COUNT = 3  # 一張牌放出這麼多隻以上算成群
 
 
@@ -99,30 +111,46 @@ def deck_items(cards: dict, names, cost: dict[str, float] | None = None, times: 
 
 # ---- 實機 ----
 
+def _settled(series: list[tuple[int, float, float]]) -> list[tuple[int, float]]:
+    """特效會蓋住血條，讀起來像掉血，過一下又回來。塔不會補血，所以之後 COVERED_S 秒內還有更高的讀數就用那個。"""
+    level, found = math.inf, []
+    for k, (index, t, _) in enumerate(series):
+        after = max(ratio for _, when, ratio in itertools.takewhile(lambda item: item[1] <= t + COVERED_S, series[k:]))
+        level = min(level, after)
+        found.append((index, level))
+    return found
+
+
 def _drops(frames: list[dict], towers: dict) -> list[dict]:
     """塔每次掉血。國王塔的血條被打到才出現，所以第一次讀到之前掉的血量不到。"""
-    events, last = [], {}
-    for index, frame in enumerate(frames):
-        for name in towers:
-            ratio = (frame["towers"].get(name) or {}).get("hp_ratio")
-            if ratio is None:
-                continue
-            before = last.get(name)
-            if before is None or ratio > before or before - ratio >= MIN_DROP or ratio == 0 < before:
-                last[name] = ratio
-                if before is not None and ratio < before:
-                    events.append({"i": index, "t": frame["elapsed_s"], "tower": name, "drop": before - ratio, "left": ratio})
-    return events
+    events = []
+    for name in towers:
+        series = [(i, f["elapsed_s"], ratio) for i, f in enumerate(frames)
+                  if (ratio := (f["towers"].get(name) or {}).get("hp_ratio")) is not None]
+        last = None
+        for index, ratio in _settled(series):
+            if last is None:
+                last = ratio
+            elif last - ratio >= MIN_DROP or ratio == 0 < last:
+                events.append({"i": index, "t": frames[index]["elapsed_s"], "tower": name, "drop": last - ratio, "left": ratio})
+                last = ratio
+    return sorted(events, key=lambda event: event["i"])
 
 
 def _near(frames, index, xy, side, tiles, back_s) -> set[str]:
-    """掉血當下和往前 back_s 秒內，塔附近看得到的單位。"""
+    """掉血當下和往前 back_s 秒內，塔附近看得到的單位。攻城建築射得遠，用自己的射程。"""
     names, end = set(), frames[index]["elapsed_s"]
     while index >= 0 and end - frames[index]["elapsed_s"] <= back_s:
         names.update(u["name"] for u in frames[index]["units"]
-                     if u["side"] == side and math.dist((u["x"], u["y"]), xy) <= tiles)
+                     if u["side"] == side and math.dist((u["x"], u["y"]), xy) <= max(tiles, LONG_REACH.get(u["name"], 0)))
         index -= 1
     return names
+
+
+def _released_by(unit: str, t: float, opponent: list[tuple[float, str]]) -> str:
+    """這個單位是哪張牌放出來的：看對手最近出的、會放出它的牌。單位自己那張牌出得更晚就算自己的。"""
+    return next((card for when, card in reversed(opponent)
+                 if t - RELEASED_S <= when <= t and (card == unit or unit in RELEASES.get(card, ()))), unit)
 
 
 def _plays(frames: list[dict]) -> list[dict]:
@@ -290,7 +318,7 @@ def read_live(folder: Path, cards: dict) -> Match | None:
     cost = defaultdict(float)
     for event in own_drops:
         for name in event["near"]:
-            cost[name] += event["drop"] / len(event["near"])
+            cost[_released_by(name, event["t"], opponent)] += event["drop"] / len(event["near"])
     shown = Counter(name for t, name in opponent if t <= EARLY_S)
     if opponent:
         seen.update(deck_items(cards, shown, cost, shown))
