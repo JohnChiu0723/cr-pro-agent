@@ -33,6 +33,19 @@ def test_reads_each_page_but_not_when_dimmed(page):
     assert reader.page((image * 0.3).astype(np.uint8)) == "unknown"
 
 
+def test_lobby_after_the_daily_reset_has_a_shorter_battle_button():
+    """2026-12-31 17:00 重置後，「對戰」兩字往下移 21 像素，整個大廳讀成不認得。"""
+    reader = PageReader()
+    image = np.full((1280, 720, 3), 40, dtype=np.uint8)
+    for template, (x0, y0, x1, y1), down in zip(reader.templates["lobby"], PAGE_PATCHES["lobby"], (21, 0)):
+        image[y0 + down:y1 + down, x0:x1] = template
+    assert reader.page(image) == "lobby"
+    assert reader.page((image * 0.3).astype(np.uint8)) == "unknown"
+    x0, y0, x1, y1 = PAGE_PATCHES["lobby"][1]
+    image[y0:y1, x0:x1] = 40
+    assert reader.page(image) == "unknown"
+
+
 def test_account_name_must_match():
     reader = PageReader()
     x0, y0, x1, y1 = ACCOUNT_PATCH
