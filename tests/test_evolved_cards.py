@@ -69,10 +69,20 @@ def valkyrie(track, x=5.0):
 
 def test_units_already_there_are_not_the_new_evolved_one():
     played = JustPlayed()
+    played.mark_evolved(9.8, (valkyrie(1),))
     played.note(10.0, replace(CARD, name="valkyrie"), 7.0, (valkyrie(None),))
     assert not played.mark_evolved(10.3, (valkyrie(1),))[0].evolved
     seen = played.mark_evolved(11.5, (valkyrie(1), valkyrie(2)))
     assert [unit.evolved for unit in seen] == [False, True]
+
+
+def test_a_building_seen_right_after_the_play_is_marked():
+    """實戰 168 次加農砲有 98% 在放下 0.5 秒內就看到，不能因為太早看到就當成舊的。"""
+    played = JustPlayed()
+    played.mark_evolved(9.8, ())
+    played.note(10.0, CARD, 7.0, (cannon(),))
+    assert played.mark_evolved(10.1, (cannon(track=58),))[0].evolved
+    assert played.mark_evolved(35.0, (cannon(track=58),))[0].evolved
 
 
 def test_a_later_plain_card_does_not_unmark_the_living_evolved_one():

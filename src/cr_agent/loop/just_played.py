@@ -40,9 +40,8 @@ BUILDING_GONE_S = 1.0
 BUILT = {"goblin_cage": ((-18.6, -70.6), (81, 96))}
 FRONT_PX = 32
 BADGE_FROM_S = 0.7
-# 自己放下的進化單位，這段時間內在落點附近看到的同名單位就是它；最久在場這麼多秒。
-# 放下後 0.7 秒左右才看得到，更早就在場的不是它。
-APPEARS_S, EVOLVED_BY_S, EVOLVED_LASTS_S = 0.5, 4.0, 60.0
+# 自己放下的進化單位，這段時間內在落點附近新出現的同名單位就是它；最久在場這麼多秒。
+EVOLVED_BY_S, EVOLVED_LASTS_S = 4.0, 60.0
 ON_GRID_PX, SAME_BADGE_PX = 5.0, 6.0
 # 牌偶爾被別的牌名或特效遮住；看過這麼多次才算確定是它的牌。
 BADGE_HIDDEN_S, BADGE_GONE_S, SURE_BADGES = 0.65, 1.5, 3
@@ -67,7 +66,7 @@ class _Evolved:
     at: float
     units: tuple[UnitState, ...]
     tracks: set[int]
-    others: set[int]  # 落地前就在場的同名單位，不是這張牌
+    others: set[int]  # 出牌前就在場的單位，不是這張牌
     open: bool = True  # 還能不能認新的單位
 
     def owns(self, now: float, unit: UnitState) -> bool:
@@ -76,9 +75,7 @@ class _Evolved:
             return False
         if unit.track_id is not None and unit.track_id in self.tracks:
             return True
-        if now - self.at < APPEARS_S:
-            self.others.add(unit.track_id)
-        if not self.open or now - self.at < APPEARS_S or (unit.track_id is not None and unit.track_id in self.others):
+        if not self.open or (unit.track_id is not None and unit.track_id in self.others):
             return False
         if mine.category != "building" and now - self.at > EVOLVED_BY_S:
             return False
@@ -112,6 +109,7 @@ class JustPlayed:
         self._buildings: list[_Placed] = []
         self._casts: list[_Cast] = []
         self._evolved: list[_Evolved] = []
+        self._present: set[int] = set()  # 上一張畫面在場的單位編號
         self._next_cast = -1_000_000  # 不會和偵測到的法術撞號
 
     def clear(self) -> None:
@@ -121,6 +119,7 @@ class JustPlayed:
         self._buildings.clear()
         self._casts.clear()
         self._evolved.clear()
+        self._present.clear()
 
     def note(self, now: float, card: CardSlot, elixir: float, units: tuple[UnitState, ...] = ()) -> None:
         """牌在 now 放下。elixir 是放下那一刻、還沒扣的聖水，units 是落地時會站在場上的單位。"""
@@ -135,7 +134,7 @@ class JustPlayed:
                     play.open = False
         if units and card.evolution_ready:
             units = tuple(replace(unit, evolved=True) for unit in units)
-            self._evolved.append(_Evolved(now, units, set(), set()))
+            self._evolved.append(_Evolved(now, units, set(), set(self._present)))
         if units:
             self._placed.append(_Placed(now, card, units))
             if units[0].category == "building":
@@ -143,6 +142,7 @@ class JustPlayed:
 
     def mark_evolved(self, now: float, units: tuple[UnitState, ...]) -> tuple[UnitState, ...]:
         """偵測器分不出普通版和進化版；自己放下的進化版在這裡標上。"""
+        self._present = {unit.track_id for unit in units if unit.track_id is not None}
         self._evolved = [play for play in self._evolved if now - play.at <= EVOLVED_LASTS_S]
         if not self._evolved:
             return units
