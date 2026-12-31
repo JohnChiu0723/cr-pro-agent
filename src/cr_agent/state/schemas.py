@@ -71,6 +71,10 @@ class TowerState:
     troop: str = "princess"
 
 
+# 模型能用的英雄技能：技能編號和要花的聖水。
+CHAMPION_ABILITIES = {"musketeer": (19, 3), "skeleton_king": (20, 2)}
+
+
 @dataclass(frozen=True)
 class AbilityState:
     """己方場上英雄的技能按鈕。"""
@@ -114,11 +118,14 @@ class ActionCommand:
     target_y: float | None = None
     is_drag: bool = False
     reason: str = ""
+    ability: str | None = None  # kind 是 ability 時，要按哪個英雄的技能
 
     def __post_init__(self) -> None:
-        if self.kind not in ("play", "wait"):
-            raise ValueError("kind 只能是 play 或 wait")
-        if self.kind == "wait":
+        if self.kind not in ("play", "wait", "ability"):
+            raise ValueError("kind 只能是 play、wait 或 ability")
+        if self.kind == "ability" and not self.ability:
+            raise ValueError("按技能需要英雄名")
+        if self.kind != "play":
             return
         if self.card_slot is None or not 0 <= self.card_slot <= 3:
             raise ValueError("出牌槽位必須是 0 到 3")
@@ -128,6 +135,10 @@ class ActionCommand:
 
 def wait_action() -> ActionCommand:
     return ActionCommand("wait")
+
+
+def ability_action(name: str, *, reason: str = "") -> ActionCommand:
+    return ActionCommand("ability", ability=name, reason=reason)
 
 
 def play_action(

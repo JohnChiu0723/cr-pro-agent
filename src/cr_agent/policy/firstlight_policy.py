@@ -272,8 +272,11 @@ class FirstLightPolicy:
         legal = [item for item in plan if item.get("legal")]
         item = legal[index] if 0 <= index < len(legal) else {}
         probability = math.exp(float(output.log_prob[0].item())) if output.log_prob.numel() else 0.0
+        button = self.adapter.offered_ability(index)
+        if button is not None:
+            item = {"name": button[0]}
         self.last_decision = {
-            "kind": "play",
+            "kind": "play" if button is None else "ability",
             "prob": max(0.0, min(1.0, probability)),
             "slot": item.get("slot"),
             "card": item.get("name"),
@@ -304,7 +307,7 @@ class FirstLightPolicy:
             "gate_play_prob": None if gate_play_prob is None else float(gate_play_prob[0].item()),
             "gate_play_prob_reason": unavailable,
             "micro_actions": count,
-            "model_kind": "play" if gate == 1 and count > 0 else "wait",
+            "model_kind": ("ability" if command.kind == "ability" else "play") if gate == 1 and count > 0 else "wait",
             "legal_candidates": legal_candidates,
             "can_play": can_play,
             "decoded": decoded,

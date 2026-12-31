@@ -40,7 +40,7 @@ from cr_agent.policy.firstlight_v4.tensors import (
     TowerSetV4,
     UniversalSemanticBatchV4,
 )
-from cr_agent.state.schemas import ActionCommand, GameState, play_action, wait_action
+from cr_agent.state.schemas import ActionCommand, CHAMPION_ABILITIES, GameState, ability_action, play_action, wait_action
 from cr_agent.state.tables import Catalog, resolve_card_name
 
 
@@ -160,10 +160,6 @@ def _blocked_tower_cells(destroyed_enemy_lanes: frozenset[str]) -> frozenset[tup
 
 def _base_own_territory(y: int) -> bool:
     return y <= _OWN_TERRITORY_MAX_ROW
-
-
-# Champion abilities the policy can use: its ability number and the elixir cost.
-CHAMPION_ABILITIES = {"skeleton_king": (20, 2)}
 
 
 def _own_pocket(x: int, y: int, destroyed_enemy_lanes: frozenset[str]) -> bool:
@@ -333,6 +329,7 @@ class FirstLightAdapter:
         self.raw_card_ids = tuple(int(value) for value in raw_card_ids)
         self.catalog = catalog
         self.previous: dict | None = None
+        self._offered: dict[int, tuple[str, int, int]] = {}  # 候選裡的技能，見 offered_ability
         self.resets = 0
         self.last_t = -1.0
         self._tower_hurt: set[str] = set()
@@ -486,6 +483,10 @@ class FirstLightAdapter:
     def remember_wait(self) -> None:
         self.previous = None
 
+    def offered_ability(self, index: int) -> tuple[str, int, int] | None:
+        """剛編碼的這一步，第 index 個候選若是技能，回傳英雄名、牌的編號和技能編號。"""
+        return self._offered.get(index)
+
     def command_from(self, output, plan: list[dict]) -> ActionCommand:
         actions = output.actions
         if int(actions.gate[0].item()) != 1 or int(actions.micro_action_count[0].item()) <= 0:
@@ -493,6 +494,11 @@ class FirstLightAdapter:
             return wait_action()
         index = int(actions.candidate_index[0, 0].item())
         legal = [item for item in plan if item["legal"]]
+        button = self.offered_ability(index)
+        if button is not None:
+            name, vocab, ability_id = button
+            self.remember_action(vocab, 0, -1, ability_id)
+            return ability_action(name, reason="firstlight")
         if not 0 <= index < len(legal):
             self.remember_wait()
             return wait_action()
@@ -1016,6 +1022,7 @@ class FirstLightAdapter:
                 rows, fraction = self._placement(item["placement_rows"])
                 placement[0, index] = rows
             runtime.append([item["cost"] / 10.0, fraction][:runtime_width] + [0.0] * max(0, runtime_width - 2))
+        self._offered = {}
         for button in state.abilities:
             known = CHAMPION_ABILITIES.get(button.name)
             if known is None or not button.ready or len(mask) >= capacity:
@@ -1032,6 +1039,7 @@ class FirstLightAdapter:
             own_row[last] = self._own_row.get(vocab, -1)
             group_row[last] = child_row[last] = unit
             ability[last] = ability_id
+            self._offered[last] = (button.name, vocab, ability_id)
             cost[last] = float(price)
             exclusion[last] = 2000 + button.slot
             source_entity[last] = button.slot

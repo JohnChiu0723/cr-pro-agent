@@ -579,6 +579,9 @@ class LiveMeter:
                 self._note_timing(state, timing)
             if action.kind == "play":
                 self._play(state, action, timing)
+            elif action.kind == "ability":
+                self._write({"kind": "ability", "match": self.matches_done + 1, "t": round(state.elapsed_s, 2),
+                             "card": action.ability, "elixir": round(float(state.own_elixir), 2)})
             return
         # 非對戰畫面
         if not self._in_battle:
@@ -923,6 +926,10 @@ def decision_trace_row(frame_no, mono, state, action, gesture, policy, *, driver
         if getattr(action, "target_x", None) is None
         else [round(float(action.target_x), 2), round(float(action.target_y), 2)],
     }
+    if action.kind == "ability":
+        row["engine"]["ability"] = action.ability
+    # 按鈕亮著、聖水也夠，模型這一步可以選技能。
+    row["abilities"] = [button.name for button in state.abilities]
     row["gesture"] = gesture is not None and bool(getattr(gesture, "samples", ()))
     row["driver_called"] = bool(driver_called)
     return row

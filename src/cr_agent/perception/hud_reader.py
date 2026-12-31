@@ -464,8 +464,6 @@ LIVE_CARD_SCORE_MIN = 0.55
 # 聖水不夠的牌被遮罩切成一亮一暗，直接比亮度會讀不到。去掉大片明暗、只比紋路就不受影響。
 # 17 場、2,121 張灰色的牌：認對的最高分中位 0.8、領先第二名 0.6；兩張牌疊在一起的多在 0.3 以下。
 RELIEF_SCORE_MIN, RELIEF_LEAD_MIN = 0.45, 0.25
-# 進化卡面和普通卡面的分數差。20 場 890 張加農砲（亮的和灰的）差距最小 0.55。
-EVO_LEAD_MIN = 0.2
 
 
 class LiveCardClassifier(CardClassifier):
@@ -483,15 +481,11 @@ class LiveCardClassifier(CardClassifier):
         self.fallback = fallback
         # 一張牌可以有好幾種卡面：<卡名>__evo.png 是進化版，<卡名>__hero.png 是英雄版。
         self.templates: dict[str, list] = {}
-        self.evolved_looks: dict[str, tuple] = {}  # 有進化卡面的牌：進化的模板、其他模板
         for name in deck:
             for path in (root / f"{name}.png", *sorted(root.glob(f"{name}__*.png"))):
                 bgr = cv2.imread(str(path)) if path.is_file() else None
                 if bgr is not None:
-                    look = self.template(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))
-                    self.templates.setdefault(name, []).append(look)
-                    kind = 0 if path.stem.endswith("__evo") else 1
-                    self.evolved_looks.setdefault(name, ([], []))[kind].append(look)
+                    self.templates.setdefault(name, []).append(self.template(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)))
 
     @classmethod
     def template(cls, rgb):
@@ -499,19 +493,6 @@ class LiveCardClassifier(CardClassifier):
 
         gray = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), cls.SIZE, interpolation=cv2.INTER_AREA)
         return gray[6:54, 5:49]
-
-    def shows_evolution(self, image, name: str) -> bool | None:
-        """手上這張牌的卡面是不是進化版。沒有兩種卡面可比或分不出來就回 None。"""
-        import cv2
-
-        evolved, others = self.evolved_looks.get(name, ((), ()))
-        rgb = as_rgb_array(image)
-        if not evolved or not others or rgb is None or rgb.shape[0] < 8 or rgb.shape[1] < 8:
-            return None
-        gray = cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), self.SIZE, interpolation=cv2.INTER_AREA)
-        one, two = (max(float(cv2.matchTemplate(gray, look, cv2.TM_CCOEFF_NORMED).max()) for look in looks)
-                    for looks in (evolved, others))
-        return None if abs(one - two) < EVO_LEAD_MIN else one > two
 
     def scores(self, image) -> dict[str, float]:
         import cv2
@@ -549,6 +530,35 @@ class LiveCardClassifier(CardClassifier):
         if ranked[0][0] >= RELIEF_SCORE_MIN and ranked[0][0] - ranked[1][0] >= RELIEF_LEAD_MIN:
             return ranked[0][1]
         return None
+
+
+# 實戰量到：真的分得出來時差 0.44 以上，沒裝進化的小骷髏誤判都在 0.07 以內。
+EVO_LEAD_MIN = 0.2
+
+
+@lru_cache(maxsize=None)
+def _evolution_looks(name: str):
+    """這張牌普通版和進化版卡面的紋路；缺一種就回傳 None。"""
+    import cv2
+
+    root = Path(__file__).resolve().parents[3] / "assets" / "live_cards"
+    looks = [cv2.imread(str(root / f"{name}{form}.png")) for form in ("", "__evo")]
+    if any(bgr is None for bgr in looks):
+        return None
+    return [_relief(LiveCardClassifier.template(cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB))) for bgr in looks]
+
+
+def shows_evolution(image, name: str) -> bool | None:
+    """這格的 name 是不是進化版卡面：充滿之後，遊戲才會換成進化版的圖。沒有兩種樣板可比，或分不出來時回傳 None。"""
+    import cv2
+
+    looks, rgb = _evolution_looks(name), as_rgb_array(image)
+    if looks is None or rgb is None or rgb.shape[0] < 8 or rgb.shape[1] < 8:
+        return None
+    view = _relief(cv2.resize(cv2.cvtColor(rgb, cv2.COLOR_RGB2GRAY), LiveCardClassifier.SIZE, interpolation=cv2.INTER_AREA))
+    plain, evolved = (float(cv2.matchTemplate(view, look, cv2.TM_CCOEFF_NORMED).max()) for look in looks)
+    # 牌剛補上或正要出時，兩種圖都不像，分數幾乎一樣，這時不判斷。
+    return None if abs(evolved - plain) < EVO_LEAD_MIN else evolved > plain
 
 
 def _relief(gray):
@@ -598,11 +608,11 @@ class HudReader:
             required = self.evolution.cycles.get(name)
             charges = self.evolution.charges.get(name, 0)
             if required is not None:
-                # 卡面看得出來就以卡面為準：場上認不出進化型時，只數出牌次數會一直以為充好了。
-                seen = getattr(self.classifier, "shows_evolution", lambda *_: None)(image, name)
-                if seen is not None and seen != (charges >= required):
-                    charges = self.evolution.charges[name] = required if seen else 0
                 evo_ready = charges >= required
+            # 卡面看得出來就以卡面為準；自己數出牌次數會漏，也要先知道哪張放在進化格。
+            shown = shows_evolution(image, name)
+            if shown is not None:
+                evo_ready = shown
         if name in (None, "unknown", "empty"):
             name = None
         return CardSlot(

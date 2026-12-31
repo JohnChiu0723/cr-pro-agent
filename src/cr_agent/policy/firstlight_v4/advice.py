@@ -57,18 +57,21 @@ def facts(seen: Moment, deck: Tensor) -> Tensor:
                speed > .5, speed > .9, scalar("overtime_or_sudden_death"),
                scalar("visible_entity_count_over_capacity"), scalar("candidate_count_over_capacity"),
                scalar("enemy_elixir_upper_over_10")]
-    columns += list(seen.towers.unbind(1)) + [seen.towers[:, i] <= 0. for i in (1, 2, 4, 5)]
-    columns += [(seen.hand == card).any(1) for card in deck]
-    columns += [logit, logit ** 2 / 10., logit > -.8473]  # Odds of 30%.
-    body, here = seen.mask & (seen.kind != SPELLS[0]) & (seen.kind != SPELLS[1]), []
-    for left, right in zip(LANES, LANES[1:]):
-        for near, far in zip(DEPTHS, DEPTHS[1:]):
-            zone = body & (seen.x >= left) & (seen.x < right) & (seen.y >= near) & (seen.y < far)
-            here.append([zone & (seen.owner == side) for side in (1, 0)])
-    enemy = torch.stack([one.any(1) for one, _ in here], 1).float()
-    own = torch.stack([two.any(1) for _, two in here], 1).float()
-    counts = torch.stack([side.sum(1).clamp(max=4) for pair in here for side in pair], 1).float()
-    plain = torch.stack([c.float() for c in columns], 1)
+    down = seen.towers <= 0.
+    held = (seen.hand[:, :, None] == deck).any(1)
+    odds = [logit, logit ** 2 / 10., logit > -.8473]  # Odds of 30%.
+    plain = torch.cat((torch.stack([c.float() for c in columns], 1), seen.towers, down[:, 1:3], down[:, 4:6], held,
+                       torch.stack([c.float() for c in odds], 1)), 1)
+    body = seen.mask & (seen.kind != SPELLS[0]) & (seen.kind != SPELLS[1])
+
+    def between(value, edges):
+        return torch.stack([(value >= low) & (value < high) for low, high in zip(edges, edges[1:])], -1)
+
+    side = torch.stack((seen.owner == 1, seen.owner == 0), -1) & body[..., None]  # [B, U, 2], enemy first
+    where = (between(seen.x, LANES)[..., None] & between(seen.y, DEPTHS)[..., None, :]).flatten(2)  # [B, U, zones]
+    standing = (where[..., None] & side[:, :, None]).sum(1)  # [B, zones, 2]
+    enemy, own = (standing > 0).float().unbind(-1)
+    counts = standing.clamp(max=4).flatten(1).float()
     lift, rich = elixir[:, None], (elixir[:, None] > .45).float()
     return torch.cat((plain, enemy, own, counts, enemy * lift, enemy * rich, own * lift, enemy * logit[:, None]), 1)
 
@@ -142,4 +145,7 @@ class Advice(nn.Module):
 
     def tile(self, logp: Tensor, spatial: Tensor, rows: Tensor) -> Tensor:
         with torch.autocast(device_type=logp.device.type, enabled=False):
-            return tilt(logp, self.where(spatial.flatten(2).transpose(1, 2)), self.limits[2], rows)
+            with torch.no_grad():  # The other tiles are not moved, so they need no score.
+                row, cell = ((logp.exp() >= MIN_CHOICE) & rows[:, None]).nonzero(as_tuple=True)
+            score = torch.zeros_like(logp).index_put((row, cell), self.where(spatial.flatten(2)[row, :, cell]))
+            return tilt(logp, score, self.limits[2], rows)

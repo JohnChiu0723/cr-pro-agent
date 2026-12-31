@@ -131,6 +131,14 @@ class Humanizer:
         self._locks[command.card_slot] = (_signature(elixir, hand), now)
         return Gesture(chosen, command.card_slot, reaction, tuple(samples))
 
+    def tap(self, xy: tuple[float, float], *, complexity: float = 0.0) -> Gesture:
+        """單點一個按鈕，例如英雄技能。"""
+        reaction = self.sample_reaction(complexity)
+        jx, jy = clamp_jitter(self.rng.gauss(0.0, 1.7), self.rng.gauss(0.0, 1.7))
+        x, y = xy[0] + jx, xy[1] + jy
+        return Gesture("tap", -1, reaction, (
+            TouchSample(reaction, x, y, True), TouchSample(reaction + self._hold(), x, y, False)))
+
     def _hold(self) -> float:
         return self.rng.uniform(0.045, 0.115)
 
