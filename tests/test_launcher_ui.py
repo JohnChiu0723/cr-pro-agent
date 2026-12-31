@@ -739,7 +739,7 @@ def test_ownership_marks_and_new_cards_in_state(root, serve):
         return state, {card["id"]: card for card in state["cards"]}
 
     state, table = cards()
-    assert {k for k, c in table.items() if c["owned"]} == {p.stem for p in (ui.CODE_ROOT / "assets/live_cards").glob("*.png")}
+    assert {k for k, c in table.items() if c["owned"]} == {p.stem for p in (ui.CODE_ROOT / "assets/live_cards").glob("*.png") if "__" not in p.stem}
     assert table["future_card"] == dict(id="future_card", name="Future Card", cost=7, type="troop",
                                            known=False, zh=None, image=False, owned=False,
                                            removed=False)

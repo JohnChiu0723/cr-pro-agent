@@ -445,6 +445,13 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def plays_full_view(weights: Path, asked: bool, root: Path = ROOT) -> bool:
+    """對局實際會不會開完整資訊：命令指定，或 live_models.json 寫明。和 run_live.sees_all 同一個規則。"""
+    from cr_agent.policy.trained_model import live_models, live_options
+
+    return asked or live_options(weights, live_models(root)).get("full_view") is True
+
+
 def main(argv=None) -> int:
     for stream in (sys.stdout, sys.stderr):
         if hasattr(stream, "reconfigure"):
@@ -481,7 +488,7 @@ def main(argv=None) -> int:
     if weights is not None:  # 沒指定模型時由 start.py 決定，那是一般玩法，不核對。
         import live_preflight
 
-        if reason := live_preflight.problem(weights, out, full_view=args.full_view, deck=args.deck, reasons=args.differs):
+        if reason := live_preflight.problem(weights, out, full_view=plays_full_view(weights, args.full_view), deck=args.deck, reasons=args.differs):
             print(f"不開打，設定和模型練的時候不一樣：{reason}", file=sys.stderr, flush=True)
             return 3
     pages = out / "pages"

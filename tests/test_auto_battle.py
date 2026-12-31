@@ -472,3 +472,41 @@ def test_a_one_second_press_stops_the_memory_wait():
     with pytest.raises(auto_battle.StopRun, match="緊急停止"):
         runner.wait_for_memory()
     assert now[0] < 4
+
+
+def _adopted(main, deck):
+    """主資料夾裡一個寫進 live_models.json 的現用版本。"""
+    from cr_agent.policy.trained_model import LIVE_MODELS, file_id
+
+    folder = main / "runs/crforge/deck_x/live"
+    weights = folder / "round-0/policy.pt"
+    weights.parent.mkdir(parents=True)
+    weights.write_bytes(b"model")
+    (folder / "state.json").write_text(json.dumps({"best_round": 0, "deck": deck}), encoding="utf-8")
+    (main / LIVE_MODELS).parent.mkdir(parents=True, exist_ok=True)
+    (main / LIVE_MODELS).write_text(json.dumps({"models": [
+        {"folder": "runs/crforge/deck_x/live", "sha256": file_id(weights), "full_view": True}]}), encoding="utf-8")
+    return weights
+
+
+def test_the_check_before_a_match_uses_the_view_the_match_will_have(tmp_path):
+    weights = _adopted(tmp_path, [f"card{i}" for i in range(8)])
+    other = tmp_path / "other.pt"
+    other.write_bytes(b"other")
+    assert auto_battle.plays_full_view(weights, False, tmp_path)
+    assert auto_battle.plays_full_view(other, True, tmp_path)
+    assert not auto_battle.plays_full_view(other, False, tmp_path)
+
+
+def test_the_launcher_page_loads_from_a_worktree_when_the_model_is_in_the_main_folder(tmp_path):
+    import launcher_ui
+
+    deck = [f"card{i}" for i in range(8)]
+    weights = _adopted(tmp_path, deck)
+    root = tmp_path / ".claude/worktrees/copy"
+    app = SimpleNamespace(root=root, base=root / "runs/crforge/ppo_v3")
+    config = launcher_ui.Launcher.play_config(app, {"policy_weights": "best", "deck": deck, "temperature": 0.0})
+    assert Path(config["policy_weights"]) == weights
+    app = SimpleNamespace(root=tmp_path, base=tmp_path / "runs/crforge/ppo_v3")
+    config = launcher_ui.Launcher.play_config(app, {"policy_weights": "best", "deck": deck, "temperature": 0.0})
+    assert config["policy_weights"] == "runs/crforge/deck_x/live/round-0/policy.pt"

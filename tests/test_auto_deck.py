@@ -47,3 +47,27 @@ def test_a_card_still_sliding_in_is_not_kept_as_the_picture_to_compare_with(monk
     for _ in range(auto_deck.VOTES + 1):
         reader.identify(card)
     assert (reader._crops["hog_rider"] == card).all()
+
+
+def test_a_grey_card_is_read_with_the_last_deck_before_all_eight_were_seen_lit():
+    import cv2
+
+    from cr_agent.perception.hud_reader import LiveCardClassifier
+
+    class Guess(CardClassifier):
+        def identify(self, image):
+            return "elixir_golem"
+
+    deck = ("cannon", "electro_spirit", "fireball", "hog_rider", "musketeer", "skeletons", "valkyrie", "zap")
+    reader = auto_deck.AutoDeckClassifier(Guess(), last_deck=deck)
+    lit = cv2.imread(str(auto_deck.LIVE_FOLDER / "musketeer__hero.png"))
+    grey = np.repeat(cv2.cvtColor(lit, cv2.COLOR_BGR2GRAY)[..., None], 3, axis=2).astype(np.float32)
+    # 聖水還沒滿時，遮罩把牌切成上暗下亮。
+    grey[: len(grey) // 2] *= 0.6
+    grey[len(grey) // 2 :] = grey[len(grey) // 2 :] * 0.5 + 80
+    grey = grey.astype(np.uint8)
+    assert max(reader.known.scores(grey).values()) < auto_deck.SURE_SCORE
+    assert LiveCardClassifier(deck, CardClassifier()).identify(grey) == "musketeer"
+    assert reader.identify(grey) == "musketeer"
+    # 第一次玩，沒有上次的牌組可以參考，照舊。
+    assert auto_deck.AutoDeckClassifier(Guess()).identify(grey) == "elixir_golem"
