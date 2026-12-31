@@ -85,6 +85,27 @@ def test_a_building_seen_right_after_the_play_is_marked():
     assert played.mark_evolved(35.0, (cannon(track=58),))[0].evolved
 
 
+def test_a_new_plain_building_does_not_inherit_the_mark():
+    """實戰第 24、25 場：編號被新的那座沿用，或新的離舊落點不到 2 格，都被標成進化。"""
+    played = JustPlayed()
+    played.mark_evolved(145.2, ())
+    played.note(145.5, CARD, 7.0, (cannon(11.5, 8.5),))
+    assert played.mark_evolved(150.0, (cannon(11.6, 8.8, 135),))[0].evolved
+    played.mark_evolved(176.0, ())
+    played.note(176.4, replace(CARD, evolution_ready=False), 7.0, (cannon(10.5, 9.5),))
+    assert not played.mark_evolved(177.0, (cannon(10.4, 9.7, 135),))[0].evolved
+
+    played = JustPlayed()
+    played.mark_evolved(115.2, ())
+    played.note(115.5, CARD, 7.0, (cannon(6.5, 8.5),))
+    assert played.mark_evolved(120.0, (cannon(6.6, 8.6, 130),))[0].evolved
+    played.note(121.0, replace(CARD, evolution_ready=False), 7.0, (cannon(7.5, 6.5),))
+    seen = played.mark_evolved(122.0, (cannon(6.6, 8.6, 130), cannon(7.5, 6.8, 214)))
+    assert [unit.evolved for unit in seen] == [True, False]
+    # 舊的那座被擋住一下、換了編號，還是進化的。
+    assert played.mark_evolved(123.0, (cannon(6.4, 8.6, 131),))[0].evolved
+
+
 def test_a_later_plain_card_does_not_unmark_the_living_evolved_one():
     card = replace(CARD, name="valkyrie")
     played = JustPlayed()

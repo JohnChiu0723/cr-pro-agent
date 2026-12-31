@@ -7,7 +7,7 @@
 
 from __future__ import annotations
 
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 from math import floor, hypot
 
 from cr_agent.perception.detector import Detection
@@ -67,7 +67,7 @@ class _Evolved:
     units: tuple[UnitState, ...]
     tracks: set[int]
     others: set[int]  # 出牌前就在場的單位，不是這張牌
-    open: bool = True  # 還能不能認新的單位
+    later: list[UnitState] = field(default_factory=list)  # 之後又放的同名牌，落點在這些地方
 
     def owns(self, now: float, unit: UnitState) -> bool:
         mine = self.units[0]
@@ -75,11 +75,12 @@ class _Evolved:
             return False
         if unit.track_id is not None and unit.track_id in self.tracks:
             return True
-        if not self.open or (unit.track_id is not None and unit.track_id in self.others):
+        if unit.track_id is not None and unit.track_id in self.others:
             return False
         if mine.category != "building" and now - self.at > EVOLVED_BY_S:
             return False
-        if min(hypot(unit.x - spot.x, unit.y - spot.y) for spot in self.units) > SAME_SPOT:
+        near = min(hypot(unit.x - spot.x, unit.y - spot.y) for spot in self.units)
+        if near > SAME_SPOT or any(hypot(unit.x - spot.x, unit.y - spot.y) <= near for spot in self.later):
             return False
         if unit.track_id is not None:
             self.tracks.add(unit.track_id)
@@ -127,11 +128,12 @@ class JustPlayed:
         if card.name:
             self._slots[card.index] = (card.name, now)
         if units:
-            # 同一處又放了同名的牌：新出現的是新的那張，之前的只跟著已經認得的編號。
+            # 又放了同名的牌：新出現的離誰的落點近就是誰的。追蹤器會把消失的編號給新的那張，
+            # 所以現在看不到的編號不再算數。
             for play in self._evolved:
-                if play.units[0].name == units[0].name and min(
-                        hypot(a.x - b.x, a.y - b.y) for a in play.units for b in units) <= SAME_SPOT:
-                    play.open = False
+                if play.units[0].name == units[0].name:
+                    play.tracks &= self._present
+                    play.later += units
         if units and card.evolution_ready:
             units = tuple(replace(unit, evolved=True) for unit in units)
             self._evolved.append(_Evolved(now, units, set(), set(self._present)))
