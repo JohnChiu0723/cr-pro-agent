@@ -423,6 +423,24 @@ def test_resting_on_the_trophy_road_also_counts_as_nobody_there(tmp_path):
     assert tapped_at[0][1] == "trophy_road_ok" and 60 <= tapped_at[0][0] < 120
 
 
+def test_leftover_result_page_does_not_block_the_next_run(tmp_path):
+    """上一批結束時停在結算頁，沒人動就要接著打，不能一直等大廳。"""
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    read, tap, tapped_at = world.page, world.tap, []
+    world.page = lambda image: read(image) if tapped_at else "battle_result"
+
+    def tap_result_first(name):
+        tapped_at.append(world.now)
+        if name != "result_ok":
+            tap(name)
+
+    runner.tap = tap_result_first
+    assert runner.run() == "已打完指定場數"
+    assert 60 <= tapped_at[0] < 180
+
+
 def test_cancelled_search_means_somebody_is_there(tmp_path):
     world = _World(["victory"])
     runner = _runner(world, tmp_path, 1)

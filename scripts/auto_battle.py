@@ -300,7 +300,7 @@ class AutoBattle:
     def wait_for_idle(self, timeout_s: float = 7200.0) -> None:
         """有人在用遊戲時不搶。停在大廳連續 idle_s 秒沒換過畫面，才當作沒人在用。
 
-        打完最後一場後遊戲可能自己跳到獎盃之路，停在那裡沒動也算沒人在用。"""
+        打完最後一場後遊戲可能自己跳到獎盃之路，或還停在上一場的結算頁，停在那裡沒動也算沒人在用。"""
         if not self.idle_s:
             return
         print(f"等大廳連續 {self.idle_s / 60:.0f} 分鐘沒人動再開打。", flush=True)
@@ -311,7 +311,7 @@ class AutoBattle:
             if (self.out / "STOP").exists():
                 raise StopRun("收到 STOP 檔")
             page = self.read_page(self.grab())
-            if page not in ("lobby", "trophy_road"):
+            if page not in ("lobby", "trophy_road", "battle_result"):
                 since = None
             elif since is None or page != resting:
                 since, resting = self.clock(), page
