@@ -536,6 +536,10 @@ def _new_game(match, kind, snapshot, seed, rng, settings, deck_counts, extras):
     match.style = SELF if kind in ("scripted", "guest") else draw(rng, settings.get("opponent_styles"))
 
 
+def needs_reference(settings, record_policy) -> bool:
+    return bool(record_policy and (settings["kl_initial"] > 0 or settings["kl_min"] > 0))
+
+
 def collect(matches, names, pools, settings, models, paths, rng, actor, iteration, pipe, record_policy,
             deck_counts=None, extras=None, served=False, view=None):
     """Collect each match's quota of learner decisions.
@@ -561,7 +565,7 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
     mask_stats = MaskStats()
     counts = defaultdict(float)
     active_snapshot = snapshot_path
-    need_ref = record_policy and (settings["kl_initial"] > 0 or settings["kl_min"] > 0)
+    need_ref = needs_reference(settings, record_policy) and not settings.get("late_reference")
     max_games = TRAIN_SEED_LIMIT // (settings["actors"] * settings["envs"])
     # Absolute iteration blocks keep the seed namespace disjoint across resume.
     # One environment starts at most one game per decision of its own quota.

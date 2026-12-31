@@ -121,6 +121,8 @@ class PolicyServer:
         self.envs = settings["envs"]
         self.explore = settings.get("explore") or (1., 1.)
         nslots = settings["actors"] * self.envs * 3
+        self.references = torch.arange(REF_SIDE, nslots, 3, device=device)  # one per battle, actors in order
+        self.reference_before = None
         empty = net.initial_state(nslots, device=device)
         self.hidden, self.cell = empty.hidden, empty.cell
         self.guest_memory = self.guest_kept = None
@@ -145,8 +147,55 @@ class PolicyServer:
                 self.snapshot_path = picked
         if self.recorder is not None:
             self.recorder.start()
+        self.reference_before = self.hidden[self.references], self.cell[self.references]
         self.rows = self.batches = 0
         self.busy = 0.
+
+    @torch.no_grad()
+    def add_reference(self, streams, *, block: int = 1024) -> None:
+        """Give every segment of a finished iteration the reference's view of it, as ``answer`` would have.
+
+        During collection the reference sees one tick of a few battles at a time, and every such
+        call costs the processor the same as a call with a thousand rows. Nothing in the battle
+        waits for its answer, so here it reads whole stretches of all battles at once instead.
+        ``streams`` holds one stream per battle, actors in order.
+        """
+        net, device = self.anchor or self.reference, self.device
+        if len(streams) != len(self.references):
+            raise ValueError("add_reference needs the stream of every battle")
+        alike = {}
+        for i, stream in enumerate(streams):
+            segments = stream["segments"]
+            if any("taken_up" in seg for seg in segments):
+                raise ValueError("battles taken up again need the reference during collection")
+            alike.setdefault(tuple(len(seg["start"]) for seg in segments), []).append(i)
+        for lengths, members in alike.items():
+            slots = self.references[members]
+            state = RecurrentPolicyStateV4(*(table[members] for table in self.reference_before))
+            width, first = len(members), 0
+            while first < len(lengths):  # As many whole segments as fit in one block.
+                last = first + 1
+                while last < len(lengths) and sum(lengths[first:last + 1]) * width <= block:
+                    last += 1
+                parts = [streams[i]["segments"][first:last] for i in members]
+                steps = sum(lengths[first:last])
+                order = torch.arange(width * steps).view(width, steps).T.flatten()
+                obs = concatenate_padded_tensor_records(tuple(
+                    seg["obs"] for part in parts for seg in part)).index_select(order).to(device)
+                starts, action = (torch.stack([torch.cat([seg[name] for seg in part]) for part in parts], 1).to(device)
+                                  for name in ("start", "action"))
+                obs = self.anchor_sees(obs)
+                with self.autocast():
+                    context = net.unroll_core(net.encode_observation(obs, validate=False), state, starts)
+                    step = first_distribution(net, obs, context, action=action.flatten(0, 1),
+                                              heat=self._heat(torch.ones(len(order), dtype=torch.bool, device=device)))
+                state = context.next_state.narrow_batch((steps - 1) * width, width)
+                logits = torch.cat((step.gate, step.candidate, step.location), dim=1).float().cpu()
+                for part, rows in zip(parts, logits.view(steps, width, -1).unbind(1), strict=True):
+                    for seg, own in zip(part, rows.split(lengths[first:last]), strict=True):
+                        seg["reference"] = own.clone()
+                first = last
+            self.hidden[slots], self.cell[slots] = state.hidden.float(), state.cell.float()
 
     def _heat(self, explores):
         """The learner's choices are opened up; opponents play their networks as they are."""

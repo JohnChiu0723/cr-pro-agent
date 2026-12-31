@@ -56,7 +56,7 @@ from .ppo_core import (
     save_critic,
     save_training,
 )
-from .rollout import EVERLIGHT, actor_main, autocast, full_speed, process_rss, training_seed  # noqa: F401
+from .rollout import EVERLIGHT, actor_main, autocast, full_speed, needs_reference, process_rss, training_seed  # noqa: F401
 from .styles import PAST, SCRIPTED, parse_mix
 
 DEFAULTS = {
@@ -180,6 +180,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--anchor-forward", action="store_true",
                         help="measure the divergence from the KL reference's side, as kickstarting does; it also pulls where "
                              "the learner has given up a choice the reference would make")
+    parser.add_argument("--late-reference", action="store_true",
+                        help="ask the KL reference after collection, in large batches, instead of at every tick")
     parser.add_argument("--opponent-noise", action="store_true", default=DEFAULTS["opponent_noise"])
     parser.add_argument("--kl-initial", type=float, default=DEFAULTS["kl_initial"])
     parser.add_argument("--kl-min", type=float, default=DEFAULTS["kl_min"])
@@ -245,6 +247,7 @@ def _build_settings(args: argparse.Namespace) -> dict:
         "late_lead": args.late_lead,
         "late_hold": args.late_hold,
         "anchor_forward": args.anchor_forward,
+        "late_reference": args.late_reference,
         "live_noise": args.live_noise,
         "vision_noise": args.vision_noise,
         "opponent_noise": args.opponent_noise,
@@ -1024,6 +1027,11 @@ def run(settings: dict) -> int:
             streams = []
             for p in payloads:
                 streams.extend(p["streams"])
+            if settings.get("late_reference") and needs_reference(settings, record_policy):
+                reference_started = time.monotonic()
+                server.add_reference(streams)
+                stage["reference"] = time.monotonic() - reference_started
+                started += stage["reference"]
 
             (segments, critic_x, critic_y, values, adv_mean, adv_std,
              adv_clip_fraction, adv_norm_std, gate_prob, entropy_mean) = (
@@ -1228,6 +1236,8 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--late-lead needs a SHARE above 0 and at most 0.5, and a RUSH between 0 and 1")
         if rush and args.actor_device != "server":
             parser.error("--late-lead with a RUSH share needs --actor-device server")
+    if args.late_reference and (args.actor_device != "server" or args.late_lead or args.pool):
+        parser.error("--late-reference needs --actor-device server, without --late-lead and --pool")
     if args.late_hold:
         share, shortest, longest = args.late_hold
         if not (0 < share <= 1 and 0 < shortest <= longest <= 35):
