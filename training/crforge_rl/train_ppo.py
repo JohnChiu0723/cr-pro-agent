@@ -14,6 +14,7 @@ from __future__ import annotations
 import argparse
 import json
 import math
+import os
 import random
 import signal
 import sys
@@ -102,6 +103,7 @@ DEFAULTS = {
 READY_TIMEOUT = 900.0  # seconds for actor JVM + model startup
 COLLECT_TIMEOUT = 4 * 3600.0  # generous per-iteration safety net
 MAX_SNAPSHOTS = 8
+PAST_SELF_CARRYOVER = 5  # Battles ending just after a switch likely started against the previous self.
 ADAM_EPS = 1e-5
 POLICY_LR_WARMUP_STEPS = 20
 KL_STOP_MULTIPLIER = 1.5
@@ -210,6 +212,8 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--critic-warmup", type=int, default=DEFAULTS["critic_warmup"])
     parser.add_argument("--iterations", type=int, default=DEFAULTS["iterations"])
     parser.add_argument("--snapshot-every", type=int, default=DEFAULTS["snapshot_every"])
+    parser.add_argument("--past-selves", type=int, default=0, metavar="ROUNDS",
+                        help="keep all snapshots and resample the opponent every ROUNDS (server only)")
     parser.add_argument("--out", type=Path, default=DEFAULTS["out"])
     parser.add_argument("--resume", action="store_true", help="continue from out/latest.pt")
     return parser
@@ -278,6 +282,8 @@ def _build_settings(args: argparse.Namespace) -> dict:
     }
     if args.drift_stop is not None:
         settings["drift_stop"] = args.drift_stop
+    if args.past_selves:
+        settings["past_selves"] = args.past_selves
     return settings
 
 
@@ -920,6 +926,86 @@ def _prune_snapshots(out: Path) -> None:
             removed_any = True
 
 
+class _PastSelves:
+    """Rotate the served snapshot and track learner results by snapshot name."""
+
+    def __init__(self, out: Path, rounds: int, seed: int, *, checkpoint_iteration: int | None = None):
+        self.path = out / "past-selves.json"
+        self.pending = self.path.with_suffix(".json.tmp")
+        self.rounds, self.seed = rounds, seed
+        state = {}
+        if checkpoint_iteration is not None:
+            try:
+                state = json.loads(self.path.read_text(encoding="utf-8"))
+            except FileNotFoundError:
+                pass
+            try:
+                staged = json.loads(self.pending.read_text(encoding="utf-8"))
+            except (FileNotFoundError, json.JSONDecodeError):
+                staged = {}
+            # The checkpoint can land before the sidecar is published.
+            if staged.get("iteration") == checkpoint_iteration:
+                state = staged
+                self.publish()
+        self.current = state.get("current")
+        self.previous = state.get("previous")
+        self.rounds_elapsed = state.get("rounds_elapsed", 0)
+        self.stats = state.get("stats", {})
+
+    def summary(self, name: str | None = None) -> dict:
+        name = self.current if name is None else name
+        counts = self.stats.get(name, {})
+        games = sum(counts.values())
+        rate = (counts.get("win", 0) + .5 * counts.get("draw", 0) + 1) / (games + 2)
+        return {"name": name, "games": games, "win_rate": rate if name is not None else None}
+
+    def _pick(self, snapshots: list[Path], iteration: int) -> Path:
+        rng = random.Random(f"{self.seed}:{iteration}")
+        if rng.random() < .1:
+            return rng.choice(snapshots)
+        weights = [(1 - self.summary(path.name)["win_rate"]) ** 2 for path in snapshots]
+        return rng.choices(snapshots, weights=weights, k=1)[0]
+
+    def select(self, snapshots: list[Path], iteration: int) -> Path | None:
+        current = next((path for path in snapshots if path.name == self.current), None)
+        if current is None or self.rounds_elapsed >= self.rounds:
+            if not snapshots and self.current is None:
+                return None
+            current = self._pick(snapshots, iteration) if snapshots else None
+            self.previous, self.current = self.current, current.name if current else None
+            self.rounds_elapsed = 0
+        return current
+
+    def finish_round(self, opponent_results: dict) -> None:
+        name = (self.previous if self.previous is not None and self.rounds_elapsed < PAST_SELF_CARRYOVER
+                else self.current)
+        results = opponent_results.get("snapshot")
+        if name is not None and results:
+            counts = self.stats.setdefault(name, {})
+            for outcome in ("win", "loss", "draw"):
+                counts[outcome] = counts.get(outcome, 0) + results.get(outcome, 0)
+        if self.current is not None or self.previous is not None:
+            self.rounds_elapsed += 1
+
+    def stage(self, iteration: int) -> None:
+        state = {"iteration": iteration, "current": self.current, "previous": self.previous,
+                 "rounds_elapsed": self.rounds_elapsed, "stats": self.stats}
+        self.pending.write_text(json.dumps(state), encoding="utf-8")
+
+    def publish(self) -> None:
+        os.replace(self.pending, self.path)
+
+
+def _iteration_snapshots(out: Path, past_selves: _PastSelves | None, iteration: int) -> list[Path]:
+    if past_selves is None:
+        _prune_snapshots(out)
+        return _snapshot_list(out)
+    # An interrupted round can leave its snapshot ahead of the checkpoint.
+    eligible = [path for path in _snapshot_list(out) if int(path.stem.split("-")[1]) < iteration]
+    picked = past_selves.select(eligible, iteration)
+    return [picked] if picked is not None else []
+
+
 def run(settings: dict) -> int:
     out = Path(settings["out"])
     out.mkdir(parents=True, exist_ok=True)
@@ -946,12 +1032,14 @@ def run(settings: dict) -> int:
     kl_coef = settings["kl_initial"] if settings["kl_target"] > 0 else None
     drift_limits = settings.get("drift_stop")
     drift_rounds = []
+    checkpoint_iteration = None
     if drift_limits is not None:
         drift_out = str(out.resolve())
     if settings["resume"] and (out / "latest.pt").is_file():
         payload = load_training(out / "latest.pt", None if pool else net, critic, None if pool else policy_opt, critic_opt,
                                 expected_base=settings["base"], expected_trainable=settings["trainable"])
-        start_iteration = payload["iteration"] + 1
+        checkpoint_iteration = payload["iteration"]
+        start_iteration = checkpoint_iteration + 1
         policy_step = int(payload.get("policy_step", 0))
         if kl_coef is not None and payload.get("kl_coef") is not None:
             kl_coef = payload["kl_coef"]
@@ -971,7 +1059,9 @@ def run(settings: dict) -> int:
         print(f"[train] resumed from iteration {payload['iteration']} "
               f"(continuing at {start_iteration}, policy_step={policy_step})",
               file=sys.stderr, flush=True)
-    snapshots = _snapshot_list(out)
+    past_rounds = settings.get("past_selves", 0)
+    past_selves = (_PastSelves(out, past_rounds, settings["seed"], checkpoint_iteration=checkpoint_iteration)
+                  if past_rounds else None)
 
     metrics_path = out / "metrics.jsonl"
     metrics_fh = metrics_path.open("a", encoding="utf-8")
@@ -994,8 +1084,7 @@ def run(settings: dict) -> int:
         for iteration in range(start_iteration, start_iteration + settings["iterations"]):
             iter_start = time.monotonic()
             stage = {}
-            _prune_snapshots(out)
-            snapshots = _snapshot_list(out)
+            snapshots = _iteration_snapshots(out, past_selves, iteration)
             record_policy = iteration >= settings["critic_warmup"] and not pool
             atomic_save(cpu_state(net), current_path)
             collect_start = time.monotonic()
@@ -1077,7 +1166,17 @@ def run(settings: dict) -> int:
                 })
                 drift_reason = _drift_stop_reason(drift_rounds, drift_limits)
 
+            snapshot_due = not pool and settings["snapshot_every"] and (iteration + 1) % settings["snapshot_every"] == 0
+            if past_selves is not None:
+                started = time.monotonic()
+                if snapshot_due:
+                    atomic_save({"model_state_dict": cpu_state(net)}, out / f"snapshot-{iteration}.pt")
+                stage["snapshot"] = time.monotonic() - started
+
             started = time.monotonic()
+            if past_selves is not None:
+                past_selves.finish_round(agg["opponent_results"])
+                past_selves.stage(iteration)
             if pool:
                 save_critic(out / "latest.pt", critic, critic_opt, iteration, **drift_checkpoint())
                 if drift_reason is not None:
@@ -1088,15 +1187,16 @@ def run(settings: dict) -> int:
                 save_training(out / "latest.pt", net, critic, policy_opt, critic_opt,
                               iteration, settings, export=out / "policy.pt", policy_step=policy_step,
                               kl_coef=kl_coef, **drift_checkpoint())
+            if past_selves is not None:
+                past_selves.publish()
             stage["save"] = time.monotonic() - started
 
-            started = time.monotonic()
-            if not pool and settings["snapshot_every"] and (iteration + 1) % settings["snapshot_every"] == 0:
-                snap_path = out / f"snapshot-{iteration}.pt"
-                atomic_save({"model_state_dict": cpu_state(net)}, snap_path)
-                _prune_snapshots(out)
-                snapshots = _snapshot_list(out)
-            stage["snapshot"] = time.monotonic() - started
+            if past_selves is None:
+                started = time.monotonic()
+                if snapshot_due:
+                    atomic_save({"model_state_dict": cpu_state(net)}, out / f"snapshot-{iteration}.pt")
+                    _prune_snapshots(out)
+                stage["snapshot"] = time.monotonic() - started
             stage["total"] = time.monotonic() - iter_start
 
             post = policy.get("post_update", {})
@@ -1169,6 +1269,8 @@ def run(settings: dict) -> int:
                 "vram_allocated_max": agg["vram_allocated_max"],
                 "vram_reserved_max": agg["vram_reserved_max"],
             }
+            if past_selves is not None:
+                metric["past_self"] = past_selves.summary()
             metrics_fh.write(json.dumps(metric, allow_nan=False) + "\n")
             metrics_fh.flush()
 
@@ -1183,9 +1285,11 @@ def run(settings: dict) -> int:
                 return 3
     except KeyboardInterrupt:
         interrupted = True
-        print("[train] interrupted; saving checkpoint before exit", file=sys.stderr, flush=True)
+        message = ("keeping the latest round checkpoint" if past_selves is not None
+                   else "saving checkpoint before exit")
+        print(f"[train] interrupted; {message}", file=sys.stderr, flush=True)
         try:
-            if not pool:
+            if not pool and past_selves is None:
                 save_training(out / "latest.pt", net, critic, policy_opt, critic_opt,
                               iteration, settings, export=out / "policy.pt", policy_step=policy_step,
                               kl_coef=kl_coef, **drift_checkpoint())
@@ -1203,6 +1307,11 @@ def main(argv: list[str] | None = None) -> int:
     full_speed()
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.past_selves:
+        if args.past_selves < 10:
+            parser.error("--past-selves ROUNDS must be at least 10 (or 0 to disable)")
+        if args.actor_device != "server":
+            parser.error("--past-selves needs --actor-device server")
     if args.drift_stop is not None:
         low, high, drop, kl_max = args.drift_stop
         if not all(map(math.isfinite, args.drift_stop)) or not (low < high and drop > 0 and kl_max > 0):
