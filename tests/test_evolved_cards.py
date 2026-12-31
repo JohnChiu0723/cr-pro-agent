@@ -61,3 +61,25 @@ def test_an_evolved_troop_is_followed_by_its_track():
     assert played.mark_evolved(12.0, (unit,))[0].evolved
     assert played.mark_evolved(20.0, (replace(unit, y=18.0),))[0].evolved
     assert not played.mark_evolved(20.0, (replace(unit, track_id=4),))[0].evolved
+
+
+def valkyrie(track, x=5.0):
+    return UnitState("valkyrie", "unit", "ally", x, 9.0, track_id=track)
+
+
+def test_units_already_there_are_not_the_new_evolved_one():
+    played = JustPlayed()
+    played.note(10.0, replace(CARD, name="valkyrie"), 7.0, (valkyrie(None),))
+    assert not played.mark_evolved(10.3, (valkyrie(1),))[0].evolved
+    seen = played.mark_evolved(11.5, (valkyrie(1), valkyrie(2)))
+    assert [unit.evolved for unit in seen] == [False, True]
+
+
+def test_a_later_plain_card_does_not_unmark_the_living_evolved_one():
+    card = replace(CARD, name="valkyrie")
+    played = JustPlayed()
+    played.note(10.0, card, 7.0, (valkyrie(None),))
+    played.mark_evolved(12.0, (valkyrie(1),))
+    played.note(13.0, replace(card, evolution_ready=False), 7.0, (valkyrie(None),))
+    seen = played.mark_evolved(14.5, (valkyrie(1, x=9.0), valkyrie(2)))
+    assert [unit.evolved for unit in seen] == [True, False]

@@ -41,7 +41,8 @@ BUILT = {"goblin_cage": ((-18.6, -70.6), (81, 96))}
 FRONT_PX = 32
 BADGE_FROM_S = 0.7
 # 自己放下的進化單位，這段時間內在落點附近看到的同名單位就是它；最久在場這麼多秒。
-EVOLVED_BY_S, EVOLVED_LASTS_S = 4.0, 60.0
+# 放下後 0.7 秒左右才看得到，更早就在場的不是它。
+APPEARS_S, EVOLVED_BY_S, EVOLVED_LASTS_S = 0.5, 4.0, 60.0
 ON_GRID_PX, SAME_BADGE_PX = 5.0, 6.0
 # 牌偶爾被別的牌名或特效遮住；看過這麼多次才算確定是它的牌。
 BADGE_HIDDEN_S, BADGE_GONE_S, SURE_BADGES = 0.65, 1.5, 3
@@ -66,6 +67,8 @@ class _Evolved:
     at: float
     units: tuple[UnitState, ...]
     tracks: set[int]
+    others: set[int]  # 落地前就在場的同名單位，不是這張牌
+    open: bool = True  # 還能不能認新的單位
 
     def owns(self, now: float, unit: UnitState) -> bool:
         mine = self.units[0]
@@ -73,6 +76,10 @@ class _Evolved:
             return False
         if unit.track_id is not None and unit.track_id in self.tracks:
             return True
+        if now - self.at < APPEARS_S:
+            self.others.add(unit.track_id)
+        if not self.open or now - self.at < APPEARS_S or (unit.track_id is not None and unit.track_id in self.others):
+            return False
         if mine.category != "building" and now - self.at > EVOLVED_BY_S:
             return False
         if min(hypot(unit.x - spot.x, unit.y - spot.y) for spot in self.units) > SAME_SPOT:
@@ -121,12 +128,14 @@ class JustPlayed:
         if card.name:
             self._slots[card.index] = (card.name, now)
         if units:
-            # 同一處又放了同名的牌，之前那個就不在了。
-            self._evolved = [play for play in self._evolved if play.units[0].name != units[0].name or
-                             min(hypot(a.x - b.x, a.y - b.y) for a in play.units for b in units) > SAME_SPOT]
+            # 同一處又放了同名的牌：新出現的是新的那張，之前的只跟著已經認得的編號。
+            for play in self._evolved:
+                if play.units[0].name == units[0].name and min(
+                        hypot(a.x - b.x, a.y - b.y) for a in play.units for b in units) <= SAME_SPOT:
+                    play.open = False
         if units and card.evolution_ready:
             units = tuple(replace(unit, evolved=True) for unit in units)
-            self._evolved.append(_Evolved(now, units, set()))
+            self._evolved.append(_Evolved(now, units, set(), set()))
         if units:
             self._placed.append(_Placed(now, card, units))
             if units[0].category == "building":
