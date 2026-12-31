@@ -48,6 +48,7 @@ def settings_of(*, noise, conditions, full_view, see_levels, focus, at_our_level
         "cells a cannon needs": _cannon_cells(),
         "looks per second": 20 / duel.DECISION_TICKS,
         "card levels": {"levels": list(deck.levels), "tower": deck.tower, "king": deck.king},
+        "evolutions and hero": {"evolutions": list(deck.evolutions), "hero": deck.hero},
     } | ({"guest opponent": {"policy": guest[0], "share": guest[1]}} if guest else {})
 
 
@@ -67,7 +68,9 @@ def compare(run: dict, focus: str, reasons=()) -> list[dict] | None:
     if deck is None:
         return None
     items = measured["items"] | {"card levels": {
-        "want": {key: deck[key] for key in ("levels", "tower", "king")}, "live": deck["source"], "date": deck["date"]}}
+        "want": {key: deck[key] for key in ("levels", "tower", "king")}, "live": deck["source"], "date": deck["date"]},
+        "evolutions and hero": {"want": {"evolutions": deck.get("evolutions", []), "hero": deck.get("hero")},
+                                "live": deck["source"], "date": deck["date"]}}
     if guest := run.get("guest opponent"):
         items["guest opponent"] = {"want": None, "live": "no fixed guest policy", "date": None,
                                    "standing": [{"value": guest, "reason": "training: practise against a fixed policy on its own deck"}]}

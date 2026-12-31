@@ -129,9 +129,9 @@ def test_the_hog_deck_meets_stronger_opponents():
     sampler.lowest = dict.fromkeys(ACCOUNT_DECK, 1)
     pairs = [sampler.sample_account(random.Random(i), hog.levels, ACCOUNT_DECK, tower=hog.tower, king=hog.king,
                                     gaps=hog.gaps) for i in range(300)]
-    assert not hog.slotted and {own.tower for own, _ in pairs} == {6, 7, 8}
+    assert hog.slotted and {own.tower for own, _ in pairs} == {9, 10, 11}
     assert {other.tower - own.tower for own, other in pairs} == {-1, 0, 1, 2}
-    assert all(own.king == own.tower + 1 for own, _ in pairs)
+    assert all(own.king == own.tower for own, _ in pairs)
 
 
 def test_the_ability_is_offered_and_pressed(vector):
@@ -203,3 +203,15 @@ def test_the_ability_is_offered_and_pressed(vector):
         made = max(made, int((state.groups.source_card_vocab_id[0] == bundle["name_to_vocab"]["skeletons"]).sum()))
     assert made >= 3, "the summoned skeletons should be visible"
     assert np.isfinite(state.groups.features.numpy()).all()
+
+
+def test_opponents_of_the_hog_decks_have_fewer_evolutions():
+    from training.crforge_rl.rollout import deck_slots
+
+    schema = SimpleNamespace(slot_evolution=1, slot_hero=2)
+    for name in ("hog", "hog_cycle"):
+        focus = FOCUS_DECKS[name]
+        own = dict(zip(focus.cards, deck_slots(focus.cards, focus, schema, 1)))
+        assert {card: flag for card, flag in own.items() if flag} == {"cannon": 1, "musketeer": 2}
+        counts = Counter(sum(deck_slots(ACCOUNT_DECK, focus, schema, seed)) for seed in range(600))
+        assert set(counts) == {0, 1, 2} and counts[2] < counts[0] and counts[2] < counts[1]

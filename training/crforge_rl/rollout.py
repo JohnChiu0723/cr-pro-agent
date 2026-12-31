@@ -253,12 +253,14 @@ def _evolvable():
 
 
 def deck_slots(deck, focus, schema, seed):
-    """Slot flags of a deck: the focus deck's own, else two of the cards that have an evolution."""
+    """Slot flags of a deck: the focus deck's own, else up to two of the cards that have an evolution."""
     if tuple(deck) == focus.cards:
         evolved, hero = focus.evolutions, focus.hero
     else:
         able = [card for card in deck if card in _evolvable()]
-        evolved, hero = random.Random(f"slots-{seed}").sample(able, min(2, len(able))), None
+        rng = random.Random(f"slots-{seed}")
+        evolved, hero = rng.sample(able, min(2, len(able))), None
+        evolved = evolved[:rng.choices((0, 1, 2), focus.foe_evolutions)[0]]
     return [schema.slot_evolution * (card in evolved) + schema.slot_hero * (card == hero) for card in deck]
 
 

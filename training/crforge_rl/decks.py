@@ -44,6 +44,8 @@ class FocusDeck:
     gaps: Mapping[int, float] | None = None
     share: float = .5  # Part of the training battles at these levels; the rest cover every card and level.
     low_arena: bool = False  # Opponents at our levels hold only cards of the low arenas.
+    # With slots: weights of an opponent having 0, 1 or 2 evolutions.
+    foe_evolutions: tuple[float, float, float] = (0., 0., 1.)
 
     @property
     def slotted(self) -> bool:
@@ -65,7 +67,18 @@ FOCUS_DECKS: dict[str, FocusDeck] = {
     # battles that can go either way.
     "hog": FocusDeck(
         ("hog_rider", "skeletons", "cannon", "zap", "fireball", "electro_spirit", "musketeer", "valkyrie"),
-        (7, 7, 8, 7, 6, 7, 6, 6), 6, 7, gaps={-1: .15, 0: .3, 1: .35, 2: .2}, share=.75, low_arena=True,
+        # Read on its deck page on 2026-12-31. Runs before that day used 7, 7, 8, 7, 6, 7, 6, 6 with towers 6 and
+        # king 7, and neither the evolution nor the ability.
+        (11, 9, 10, 8, 9, 8, 9, 7), 9, 9, evolutions=("cannon",), hero="musketeer",
+        gaps={-1: .15, 0: .3, 1: .35, 2: .2}, share=.75, low_arena=True, foe_evolutions=(.4, .4, .2),
+    ),
+    # The deck the account changes to once it has The Log (user, 2026-12-31): Hog 2.6. The skeletons have no
+    # evolution. Ice spirit, ice golem and The Log are assumed to be at 9 until their levels can be read.
+    # How often opponents have evolutions is a guess for both decks.
+    "hog_cycle": FocusDeck(
+        ("hog_rider", "musketeer", "cannon", "skeletons", "ice_spirit", "ice_golem", "fireball", "the_log"),
+        (11, 9, 10, 9, 9, 9, 9, 9), 9, 9, evolutions=("cannon",), hero="musketeer",
+        gaps={-1: .15, 0: .3, 1: .35, 2: .2}, share=.75, low_arena=True, foe_evolutions=(.4, .4, .2),
     ),
     # The deck before that one with the upgrades known by then, to compare the two against the same opponents.
     "account_now": FocusDeck(
