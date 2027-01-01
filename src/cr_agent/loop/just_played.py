@@ -113,6 +113,11 @@ class JustPlayed:
         self._present: set[int] = set()  # 上一張畫面在場的單位編號
         self._next_cast = -1_000_000  # 不會和偵測到的法術撞號
 
+    @property
+    def settled(self) -> bool:
+        """剛出的牌，畫面都已經扣好聖水、換好手牌。"""
+        return self._left is None and not self._slots
+
     def clear(self) -> None:
         self._left = None
         self._slots.clear()

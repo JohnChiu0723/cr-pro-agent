@@ -41,6 +41,7 @@ from cr_agent.perception.unit_tracker import BRAWLER, SURE_CONFIDENCE, UnitTrack
 from cr_agent.policy.base import Policy
 from cr_agent.policy.rule_policy import MIN_DEPLOY_Y
 from cr_agent.loop.just_played import JustPlayed
+from cr_agent.loop.laugh import Laugh, quiet
 from cr_agent.estimator.opponent_elixir import collapse_swarm_plays
 from cr_agent.state.schemas import (
     CHAMPION_ABILITIES,
@@ -147,7 +148,9 @@ class Engine:
         unit_tracker: UnitTracker | None = None,
         own_deck: tuple[str, ...] = (),
         full_view: bool = False,
+        laugh: Laugh | None = None,
     ) -> None:
+        self.laugh = laugh
         self.full_view = bool(full_view)
         self.field_spells = FieldSpells()
         self.own_deck = tuple(own_deck)
@@ -202,6 +205,8 @@ class Engine:
         self._deploy_attempts.clear()
         self._reject_until.clear()
         self._ability_hold_until = 0.0
+        if self.laugh is not None:
+            self.laugh.reset()
         self.just_played.clear()
         self._spell_at.clear()
         self.outcome = None
@@ -253,7 +258,11 @@ class Engine:
         state = self._state_from(obs)
         decided = time.perf_counter()
         # 感知每幀都更新。策略若自帶節拍閘，沒到點就回 wait，這裡不再改寫出牌。
-        action = self._play_or_hold(state, self.policy.choose(state))
+        action = self.policy.choose(state)
+        if self.laugh is not None and self.laugh.busy and action.kind != "wait":
+            # 表情選單蓋住手牌，現在點下去會點到文字。下一次判斷再出。
+            action = ActionCommand("wait", reason="emote_menu")
+        action = self._play_or_hold(state, action)
         decide_ms = (time.perf_counter() - decided) * 1000.0
         gesture = None
         exec_ms = 0.0
@@ -358,6 +367,10 @@ class Engine:
         detected_screen = detect_screen_state(image, settlement) if image is not None else "non_battle"
         screen = self._hold_battle(detected_screen, settlement=settlement)
         detected = time.perf_counter()
+        actual = image
+        if self.laugh is not None and self.laugh.busy and image is not None:
+            image = self.laugh.clear_view(image)
+            frame = replace(frame, image=image)
         # 落兵時鐘、手牌聖水和我方瓦基麗，都和單位偵測同時讀，不多花時間。
         # 別種尺寸的畫面沒有時鐘可比，照舊用單位軌計數。
         clocks = valkyries = brawlers = badges = None
@@ -496,10 +509,31 @@ class Engine:
             ability=self._lit_ability(image) if screen == "battle" else None,
         )
         result = self.tick_observation(obs)
+        if self.laugh is not None and actual is not None:
+            self._maybe_laugh(actual, result, elapsed_s)
         result.timings_ms["detect"] = detect_ms
         grab_s = 0.0 if frame is None else float(getattr(frame, "grab_s", 0.0) or 0.0)
         result.timings_ms["cap"] = grab_s * 1000.0
         return result
+
+    def _maybe_laugh(self, image, result: TickResult, now: float) -> None:
+        """出牌之後才輪到表情。表情出任何錯都只關掉表情，對戰照常。"""
+        laugh, state = self.laugh, result.state
+        if state.screen != "battle" or not _phone_size(image):
+            if laugh.busy:
+                laugh.reset()
+            return
+        if self.driver is None or self.humanizer is None or not self.execute:
+            return
+        if result.action.kind != "wait":
+            return
+        try:
+            calm = not self._deploy_attempts and self.just_played.settled and quiet(state.units, state.own_elixir)
+            spot = laugh.next_tap(now, image, calm)
+            if spot is not None:
+                self.driver.send(self.humanizer.tap(spot, reaction_s=0.0), pace=self.pace)
+        except Exception as error:
+            laugh.give_up(f"出錯 {type(error).__name__}: {error}")
 
     def _not_gone(self, tracked: list[UnitState]) -> tuple[UnitState, ...]:
         gone = {(unit.name, unit.x, unit.y) for unit in self.unit_tracker.gone}

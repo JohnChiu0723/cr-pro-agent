@@ -56,6 +56,20 @@ def build_driver(kind: str, arena, host: str, port: int, window_title: str, adb_
     return SendInputDriver(window_title, arena.viewport_crop)
 
 
+def laugh_sender(wanted: bool):
+    """--laugh 才有。缺樣板時照常對戰，只是不發。"""
+    if not wanted:
+        return None
+    from cr_agent.loop.laugh import FACE, Laugh, load_face
+
+    face = load_face()
+    if face is None:
+        print(f"大笑：找不到樣板 {FACE}，這次不發", flush=True)
+        return None
+    print("大笑：開", flush=True)
+    return Laugh(face)
+
+
 def release_all(driver) -> None:
     if driver is not None and hasattr(driver, "release"):
         driver.release()
@@ -1030,6 +1044,7 @@ def _run(args, mumu) -> int:
         own_deck=deck or hand_reader.deck,
         detector=load_detector(args.detector, args.detector_conf, args.extra_detector),
         full_view=sees_all(resolve_firstlight_path(root, args), args),
+        laugh=laugh_sender(live and getattr(args, "laugh", False)),
     )
     if decision_trace.path is not None:
         def trace_execution_failure(state, action, gesture, driver_called: bool, error: Exception) -> None:
@@ -1331,6 +1346,7 @@ def build_parser() -> argparse.ArgumentParser:
                         help="模型訓練時沒有進化卡：手上的進化卡當普通版給它看。live_models.json 也能寫 plain_own_hand。")
     parser.add_argument("--lead-tower-up", action="store_true",
                         help="領先一塔、正規時間最後 35 秒，把倒掉的那座塔當成還有血交給模型，讓它照常出牌。")
+    parser.add_argument("--laugh", action="store_true", help="對戰中不忙的時候隨機發大笑的表情。預設關。")
     parser.add_argument("--temperature", type=float, default=0.0, help="0 為確定性 argmax；大於 0 才做溫度採樣。")
     parser.add_argument("--overlay-dir", default=None, help="對戰中把帶讀數的畫面逐幀存成 jpg。")
     parser.add_argument("--metrics-log", default=None, help="合法出牌、牌序、落點的 jsonl。")

@@ -66,7 +66,7 @@ def player_active(within_s: float = 60.0) -> bool:
 def child_command(play_command: list[str], run_dir: Path, training: Path | None = None,
                   policy_device: str | None = None, weights: Path | None = None,
                   deck: str | None = None, evolutions: str | None = None, full_view: bool = False,
-                  lead_tower_up: bool = False) -> list[str]:
+                  lead_tower_up: bool = False, laugh: bool = False) -> list[str]:
     """把 start.py 組好的實戰命令改成只打一場，紀錄寫進 run_dir。training 換掉跟隨的訓練目錄。"""
     args = list(play_command[play_command.index("scripts/run_live.py"):])
     args[args.index("--metrics-log") + 1] = str(run_dir / "metrics.jsonl")
@@ -94,6 +94,8 @@ def child_command(play_command: list[str], run_dir: Path, training: Path | None 
         args += ["--full-view"]
     if lead_tower_up:
         args += ["--lead-tower-up"]
+    if laugh:
+        args += ["--laugh"]
     args += ["--max-matches", "1", "--decision-trace", str(run_dir / "decision.jsonl")]
     return [sys.executable, "-u", "-c", CHILD_BOOT, *args]
 
@@ -519,6 +521,7 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--evolutions", default=None, help="放在進化格的牌，逗號分隔。")
     parser.add_argument("--full-view", action="store_true", help="同 run_live.py，只給練過這些資訊的版本用。")
     parser.add_argument("--lead-tower-up", action="store_true", help="同 run_live.py，領先一塔的最後 35 秒照常出牌。")
+    parser.add_argument("--laugh", action="store_true", help="同 run_live.py，不忙的時候隨機發大笑的表情。預設關。")
     parser.add_argument("--differs", action="append", default=[], metavar="項目=理由",
                         help="實機設定和模型練的時候不同時，為什麼可以開打（見 live_preflight.py）。")
     parser.add_argument("--policy-device", choices=("cpu", "cuda"), default=None,
@@ -625,7 +628,8 @@ def main(argv=None) -> int:
 
         def start_child(run_dir):
             command = child_command(start.play_command("live"), run_dir, args.training, args.policy_device,
-                                    args.weights, args.deck, args.evolutions, args.full_view, args.lead_tower_up)
+                                    args.weights, args.deck, args.evolutions, args.full_view, args.lead_tower_up,
+                                    args.laugh)
             return LiveChild(command, run_dir / "console.log", CPU_ENV if args.cpu else None)
 
         runner = AutoBattle(
