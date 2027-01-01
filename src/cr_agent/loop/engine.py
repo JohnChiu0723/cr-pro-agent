@@ -262,6 +262,9 @@ class Engine:
         if self.laugh is not None and self.laugh.busy and action.kind != "wait":
             # 表情選單蓋住手牌，現在點下去會點到文字。下一次判斷再出。
             action = ActionCommand("wait", reason="emote_menu")
+            for policy in (self.policy, getattr(self.policy, "inner", None)):
+                if hasattr(policy, "not_played"):
+                    policy.not_played()
         action = self._play_or_hold(state, action)
         decide_ms = (time.perf_counter() - decided) * 1000.0
         gesture = None
@@ -368,9 +371,10 @@ class Engine:
         screen = self._hold_battle(detected_screen, settlement=settlement)
         detected = time.perf_counter()
         actual = image
-        if self.laugh is not None and self.laugh.busy and image is not None:
-            image = self.laugh.clear_view(image)
-            frame = replace(frame, image=image)
+        if self.laugh is not None and screen == "battle" and _phone_size(image):
+            image = self.laugh.clear_view(image, elapsed_s)
+            if image is not actual:
+                frame = replace(frame, image=image)
         # 落兵時鐘、手牌聖水和我方瓦基麗，都和單位偵測同時讀，不多花時間。
         # 別種尺寸的畫面沒有時鐘可比，照舊用單位軌計數。
         clocks = valkyries = brawlers = badges = None

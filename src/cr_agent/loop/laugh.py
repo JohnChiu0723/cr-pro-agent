@@ -28,6 +28,8 @@ COVERED = ((0, 740, 720, 1060), (125, 1060, 720, 1216))
 FIRST_S, GAP_S = (10.0, 50.0), (20.0, 60.0)
 OPENS_BY_S, CLOSES_BY_S = 1.2, 1.2
 MAX_FAILS = 2
+# 選單關不掉時最多再按幾次按鈕。還關不掉就放 AI 出牌，不能一直等。
+MAX_CLOSE_TAPS = 3
 # 聖水不到這麼多、我方半場又沒有敵人時才發：30 場實戰裡，這時 1 秒內會出牌的機會約 5%，隨便挑時間是 17%。
 LOW_ELIXIR = 3.0
 OUR_HALF_Y = 17.0
@@ -73,21 +75,21 @@ class Laugh:
         self.sent = self.fails = 0
         self.off = False
         self._due: float | None = None
-        self._end()
-
-    def _end(self) -> None:
         self._stage = "idle"
         self._since = self._opened = 0.0
-        self._before = None
-        self._pressed_again = False
+        self._before = None  # 最近一次點開選單前的畫面
+        self._close_taps = 0
 
     @property
     def busy(self) -> bool:
         """選單可能開著：先不要出牌。"""
         return self._stage != "idle"
 
-    def clear_view(self, image):
+    def clear_view(self, image, now: float):
         """選單開著時，把被蓋住的地方換回點開前的畫面。"""
+        if not self.busy and self._before is not None and self._close_taps < MAX_CLOSE_TAPS and words_shown(image):
+            # 以為已經關了，或太晚才打開：照樣先不出牌，馬上去關。
+            self._stage, self._since = "closing", now - CLOSES_BY_S
         if not self.busy or self._before is None or self._before.shape != image.shape:
             return image
         image = image.copy()
@@ -100,7 +102,7 @@ class Laugh:
         if self._due is None:
             self._due = now + self.rng.uniform(*FIRST_S)
         if self._stage == "idle":
-            if self.off or now < self._due or not calm or words_shown(image):
+            if self.off or now < self._due or not calm or self._close_taps or words_shown(image):
                 return None
             self._stage, self._since, self._opened, self._before = "opening", now, now, image.copy()
             return BUTTON
@@ -114,27 +116,28 @@ class Laugh:
             if waited < OPENS_BY_S:
                 return None
             self._failed("選單裡沒找到大笑" if words_shown(image) else "選單沒有打開")
-            if words_shown(image):
-                self._stage, self._since, self._pressed_again = "closing", now, True
-                return BUTTON
+            self._rest(now)
+            if not words_shown(image):
+                return None
+            self._stage = "closing"
+        elif not words_shown(image):
+            self.log(f"大笑：已發 {self.sent} 次，這次選單開了 {now - self._opened:.2f} 秒")
+            self._close_taps = 0
             self._rest(now)
             return None
-        if not words_shown(image):
-            self.log(f"大笑：第 {self.sent} 次，選單開了 {now - self._opened:.2f} 秒")
-            self._rest(now)
+        elif waited < CLOSES_BY_S:
             return None
-        if waited < CLOSES_BY_S:
-            return None
-        if not self._pressed_again:
-            self._since, self._pressed_again = now, True
+        if self._close_taps < MAX_CLOSE_TAPS:
+            self._since, self._close_taps = now, self._close_taps + 1
             return BUTTON
-        self._failed("選單關不掉")
+        self.off = True
+        self.log("大笑：選單關不掉，這場不再發")
         self._rest(now)
         return None
 
     def _rest(self, now: float) -> None:
         self._due = now + self.rng.uniform(*GAP_S)
-        self._end()
+        self._stage = "idle"
 
     def _failed(self, why: str) -> None:
         self.fails += 1
@@ -143,5 +146,5 @@ class Laugh:
 
     def give_up(self, why: str) -> None:
         self.off = True
-        self._end()
+        self._stage = "idle"
         self.log(f"大笑：{why}，這場不再發")

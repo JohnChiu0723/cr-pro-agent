@@ -102,6 +102,10 @@ class FirstLightPolicy:
                 "policy_steps": self.policy_steps,
             }
 
+    def not_played(self) -> None:
+        """剛選的動作沒有送出去。下一步不能告訴模型它已經出過。"""
+        self.adapter.remember_wait()
+
     def hidden_abs_sum(self) -> float:
         state = self._recurrent
         return float(state.hidden.detach().abs().sum().item() + state.cell.detach().abs().sum().item())

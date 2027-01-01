@@ -12,7 +12,9 @@ from cr_agent.estimator.belief_engine import BeliefEngine
 from cr_agent.exec.humanizer import Humanizer
 from cr_agent.loop import engine as engine_module
 from cr_agent.loop.engine import Engine
-from cr_agent.loop.laugh import BUTTON, COVERED, FIRST_S, GAP_S, MAX_FAILS, Laugh, load_face, quiet, words_shown
+from cr_agent.loop.laugh import (
+    BUTTON, COVERED, FIRST_S, GAP_S, MAX_CLOSE_TAPS, MAX_FAILS, Laugh, load_face, quiet, words_shown,
+)
 from cr_agent.perception.capture import Frame
 from cr_agent.state.schemas import CardSlot, UnitState, play_action, wait_action
 from cr_agent.state.tables import load_arena
@@ -26,8 +28,8 @@ FACE = np.random.default_rng(3).integers(0, 255, (60, 70, 3), np.uint8)
 class Game:
     """會打開、關上選單的假遊戲；兼當觸控。"""
 
-    def __init__(self, opens=True, face=True, broken=False):
-        self.opens, self.face, self.broken = opens, face, broken
+    def __init__(self, opens=True, face=True, broken=False, closes=True):
+        self.opens, self.face, self.broken, self.closes = opens, face, broken, closes
         self.open, self.taps, self.laughs, self.cards_hit = False, [], 0, 0
 
     def send(self, gesture, pace=True):
@@ -36,7 +38,7 @@ class Game:
         x, y = gesture.samples[0].x, gesture.samples[0].y
         self.taps.append((x, y))
         if abs(x - BUTTON[0]) < 30 and abs(y - BUTTON[1]) < 30:
-            self.open = self.opens and not self.open
+            self.open = self.opens and not (self.open and self.closes)
         elif self.open and self.face and abs(x - LAUGH_AT[0]) < 30 and abs(y - LAUGH_AT[1]) < 30:
             self.open, self.laughs = False, self.laughs + 1
         elif y > 1060:
@@ -104,11 +106,11 @@ def test_a_menu_without_the_laugh_is_closed_and_nothing_else_is_tapped():
 def test_the_covered_part_shows_the_screen_from_before():
     laugh, game = sender(), Game()
     laugh._due = 0.0
-    assert laugh.clear_view(before := game.screen(50)) is before
+    assert laugh.clear_view(before := game.screen(50), 0.0) is before
     assert laugh.next_tap(0.0, before, True) == BUTTON and laugh.busy
     game.open = True
     now = game.screen(120)
-    seen = laugh.clear_view(now)
+    seen = laugh.clear_view(now, 0.1)
     assert words_shown(now) and not words_shown(seen)
     for left, top, right, bottom in COVERED:
         assert (seen[top:bottom, left:right] == 50).all()
@@ -116,8 +118,33 @@ def test_the_covered_part_shows_the_screen_from_before():
     assert (now[1000, 50] == 120).all()
 
 
+def test_a_menu_that_opens_late_is_closed_before_any_card():
+    laugh, game = sender(), Game(opens=False)
+    laugh._due = 0.0
+    times = run(laugh, game, seconds=3.0)
+    assert len(times) == 1 and not laugh.busy
+    game.open = game.opens = True
+    shown = game.screen()
+    assert laugh.clear_view(shown, 3.0) is not shown and laugh.busy
+    assert laugh.next_tap(3.0, shown, False) == BUTTON
+    game.open = False
+    assert laugh.next_tap(3.2, game.screen(), False) is None and not laugh.busy
+
+
+def test_a_menu_that_never_closes_does_not_block_cards_forever():
+    laugh, game = sender(), Game(face=False, closes=False)
+    times = run(laugh, game, seconds=120)
+    assert len(times) == 1 + MAX_CLOSE_TAPS and laugh.off and not laugh.busy
+    laugh.clear_view(game.screen(), 121.0)
+    assert not laugh.busy
+
+
 class Policy:
     plays = False
+    forgotten = 0
+
+    def not_played(self):
+        self.forgotten += 1
 
     def choose(self, state):
         return play_action(3, 9.0, 12.0) if self.plays else wait_action()
@@ -156,6 +183,7 @@ def test_cards_wait_until_the_menu_is_gone(battle):
     try:
         held = tick(1.2)  # 看到選單，點大笑；這一刻想出牌要先等
         assert held.action.kind == "wait" and held.action.reason == "emote_menu"
+        assert engine.policy.forgotten == 1
         assert game.laughs == 1 and game.cards_hit == 0 and not words_shown(seen[-1])
         tick(1.4)
         assert not laugh.busy
