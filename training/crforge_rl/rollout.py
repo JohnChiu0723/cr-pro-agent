@@ -41,7 +41,7 @@ from .inference_server import ask
 from .live_conditions import GAPS, LIVE_GAPS, Conditions, LevelSampler, busy, give
 from .live_view import LiveView
 from .ppo_core import MAX_TOKENS, TOKEN_DIM, atomic_save, first_distribution, first_step, shaped_reward
-from .sim_policy import BatchedFirstLight, MaskStats, WAIT, encode_play, project_play
+from .sim_policy import BatchedFirstLight, MaskStats, WAIT, decode_play, encode_play, project_play
 from .styles import SELF, draw
 from .sim_state import NameMap, SeatState, convert_observation
 from .vision_noise import NoiseConfig, VisionNoise
@@ -488,6 +488,15 @@ def _commands(rows, step, stats):
     return valid, has_legal
 
 
+def _chosen_card(vector, side, names) -> str:
+    """Name of the card the action set for this seat plays, or "ability"."""
+    action, schema = int(vector.actions[0, side]), vector.schema
+    if action >= schema.first_ability:
+        return "ability"
+    card = int(schema.field(vector.observations[0, side], "hand_card")[decode_play(action)[0]])
+    return names.resolve(card) or f"#{card}"
+
+
 def _opponent_kind(rng, league, snapshots, guest_share=0.):
     if guest_share and rng.random() < guest_share:
         return "guest"
@@ -750,6 +759,8 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
                 m.full_wait += int(full and wait)
                 m.steps += int(not m.held)
                 m.chosen += int(not wait)
+                if not wait and names is not None:
+                    counts[f"play:{_chosen_card(vector, side, names)}"] += 1
                 counts["held"] += int(m.held)
                 counts["full"] += int(full)
                 counts["full_wait"] += int(full and wait)

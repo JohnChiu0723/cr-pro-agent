@@ -796,6 +796,7 @@ def _aggregate_payloads(payloads: list[dict]) -> dict:
     mask = {}
     fault_decks = []
     fault_cards = defaultdict(int)
+    card_plays = defaultdict(int)
     rss = []
     allocated = []
     reserved = []
@@ -817,6 +818,9 @@ def _aggregate_payloads(payloads: list[dict]) -> dict:
         reserved.append(p["reserved"])
         actor_load.append(p.get("_actor_load_seconds", 0.0))
         actor_save.append(p.get("_actor_save_seconds", 0.0))
+        for k, v in counts.items():
+            if k.startswith("play:"):
+                card_plays[k[5:]] += int(v)
         for entry in p.get("fault_decks", ()):
             fault_decks.append(entry)
             for key in ("learner", "opponent"):
@@ -861,6 +865,8 @@ def _aggregate_payloads(payloads: list[dict]) -> dict:
         "faults": int(sum(p["full_counts"].get("fault", 0) for p in payloads)),
         "fault_decks": fault_decks,
         "fault_cards": dict(sorted(fault_cards.items())),
+        # How often the learner chose each card, so that a policy that forgets its cards shows before an exam.
+        "card_plays": dict(sorted(card_plays.items())),
         "full_legal_decisions": int(full_legal),
         "gate_prob_full_legal_mean": full_legal_gate_sum / full_legal if full_legal else None,
         "mask_corrections": mask.get("projected", 0) + mask.get("closed_slot", 0),
@@ -1254,6 +1260,7 @@ def run(settings: dict) -> int:
                 "faults": agg["faults"],
                 "fault_decks": agg["fault_decks"],
                 "fault_cards": agg["fault_cards"],
+                "card_plays": agg["card_plays"],
                 "opponent_results": agg["opponent_results"],
                 "plays_per_game": agg["plays_per_game"],
                 "elixir_at_play_mean": agg["elixir_at_play_mean"],

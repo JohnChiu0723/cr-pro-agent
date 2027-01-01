@@ -1113,3 +1113,21 @@ def test_heat_sharpens_card_and_tile_but_not_when_to_play(everlight):
     for name in ("candidate", "location"):
         before, after = getattr(plain, name).softmax(-1), getattr(cold, name).softmax(-1)
         torch.testing.assert_close(after, before.pow(4) / before.pow(4).sum(-1, keepdim=True))
+
+
+def test_card_plays_are_named_and_added_up():
+    import numpy as np
+    from types import SimpleNamespace
+    from training.crforge_rl.rollout import _chosen_card
+    from training.crforge_rl.sim_policy import encode_play
+    from training.crforge_rl.train_ppo import _aggregate_payloads
+
+    schema = SimpleNamespace(first_ability=2305, field=lambda _obs, name: {"hand_card": [7, 8, 9, 3]}[name])
+    names = SimpleNamespace(resolve=lambda card: {9: "cannon"}.get(card))
+    seen = [_chosen_card(SimpleNamespace(actions=np.array([[0, action]]), observations=np.zeros((1, 2, 1)), schema=schema), 1, names)
+            for action in (encode_play(2, 9, 12), encode_play(3, 0, 0), 2305)]
+    assert seen == ["cannon", "#3", "ability"]
+    payloads = [_actor_payload(), _actor_payload()]
+    payloads[0]["full_counts"] = {"play:cannon": 2., "full": 1}
+    payloads[1]["full_counts"] = {"play:cannon": 1., "play:ability": 4.}
+    assert _aggregate_payloads(payloads)["card_plays"] == {"ability": 4, "cannon": 3}
