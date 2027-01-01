@@ -22,7 +22,7 @@ import time
 import traceback
 from collections import defaultdict
 from contextlib import nullcontext
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from statistics import mean
 from types import SimpleNamespace
@@ -129,16 +129,22 @@ def _parser() -> argparse.ArgumentParser:
     parser.add_argument("--anchor", type=Path,
                         help="policy the KL weight holds the learner to, if not --base (server mode only)")
     parser.add_argument("--anchor-lead-tower-up", action="store_true",
-                        help="show the anchor the fallen enemy tower at full health while it is one tower ahead in the "
-                             "last 35 s of regular time, so that the learner is pulled to play those leads (needs --anchor)")
+                        help="show the anchor or frozen target the fallen enemy tower at full health while it is one tower "
+                             "ahead in the last 35 s of regular time (needs --anchor or --exploit)")
     parser.add_argument("--pool", type=Path, metavar="POLICY",
                         help="do not train a policy: play this one, record every iteration in out/pool for "
                              "advise.py and train only the critic (server mode, account deck and --resume only)")
     parser.add_argument("--guest", nargs=2, metavar=("POLICY", "SHARE"),
                         help="play a fixed policy on the account deck for this share of new battles")
+    parser.add_argument("--exploit", type=Path, metavar="POLICY",
+                        help="train on sampled opponent decks against this frozen policy on the focus deck "
+                             "(requires --account-deck and --actor-device server; ignores --league)")
     parser.add_argument("--explore", nargs=2, type=float, metavar=("CARD", "TILE"),
                         help="flatten the learner's choice of card and tile while training; "
                              "the saved policy is not flattened (server mode only)")
+    # These abbreviations selected --explore before --exploit existed.
+    parser.add_argument("--ex", "--exp", "--expl", "--explo", dest="explore", nargs=2, type=float,
+                        help=argparse.SUPPRESS)
     parser.add_argument("--opponent-styles", nargs="*", default=[], metavar="STYLE=WEIGHT",
                         help="how opponents play, e.g. self=7 rush=1 turtle=1 saver=1 (server mode only)")
     parser.add_argument("--trainable", choices=("all", "heads"), default=DEFAULTS["trainable"])
@@ -154,7 +160,7 @@ def _parser() -> argparse.ArgumentParser:
                         help="cuda or cpu: every actor runs its own networks; server: the trainer runs them all")
     parser.add_argument("--bf16", action=argparse.BooleanOptionalAction, default=DEFAULTS["bf16"])
     parser.add_argument("--league", type=float, nargs=4, default=DEFAULTS["league"],
-                        help="opponent mix weights: current / everlight / snapshot / scripted")
+                        help="opponent mix weights: current / everlight / snapshot / scripted (ignored with --exploit)")
     parser.add_argument("--deck-mix", type=float, nargs=3, default=DEFAULTS["deck_mix"],
                         metavar=("USER", "TRAIN", "RANDOM"),
                         help="deck mix weights: USER_DECK / TRAIN_DECKS / random formal pool")
@@ -285,6 +291,8 @@ def _build_settings(args: argparse.Namespace) -> dict:
         settings["drift_stop"] = args.drift_stop
     if args.past_selves:
         settings["past_selves"] = args.past_selves
+    if args.exploit:
+        settings["exploit"] = str(args.exploit.resolve())
     return settings
 
 
@@ -367,6 +375,11 @@ def _policy_server(net, settings: dict, bundle, device: torch.device) -> PolicyS
         return model
 
     anchor, guest = settings.get("anchor"), settings.get("guest")
+    if target := settings.get("exploit"):
+        keep_ref = needs_reference(settings, True)
+        return PolicyServer(net, fixed(settings["base"]) if keep_ref and not anchor else None,
+                            settings, device, autocast, load_snapshot,
+                            anchor=fixed(anchor) if keep_ref and anchor else None, guest=fixed(target))
     recorder = None
     if settings["pool"]:
         anchor, names = None, bundle["name_to_vocab"]
@@ -1024,6 +1037,15 @@ def _iteration_snapshots(out: Path, past_selves: _PastSelves | None, iteration: 
 
 def run(settings: dict) -> int:
     out = Path(settings["out"])
+    exploit = settings.get("exploit")
+    if exploit:
+        target = Path(exploit).resolve()
+        outputs = ("latest.pt", "policy.pt", "current.pt")
+        # Snapshot writes can also prune older snapshots in this directory.
+        snapshot_output = (settings["snapshot_every"] and target.parent == out.resolve()
+                           and target.match("snapshot-*.pt"))
+        if snapshot_output or any(target == (out / name).resolve() for name in outputs):
+            raise ValueError(f"--exploit must not be an output checkpoint of this run: {target}")
     out.mkdir(parents=True, exist_ok=True)
     scratch = out / "scratch"
     scratch.mkdir(exist_ok=True)
@@ -1046,6 +1068,8 @@ def run(settings: dict) -> int:
     start_iteration = settings["start_iteration"]
     policy_step = 0
     kl_coef = settings["kl_initial"] if settings["kl_target"] > 0 else None
+    if exploit and not needs_reference(settings, True):
+        kl_coef = None
     drift_limits = settings.get("drift_stop")
     drift_rounds = []
     checkpoint_iteration = None
@@ -1054,6 +1078,8 @@ def run(settings: dict) -> int:
     if settings["resume"] and (out / "latest.pt").is_file():
         payload = load_training(out / "latest.pt", None if pool else net, critic, None if pool else policy_opt, critic_opt,
                                 expected_base=settings["base"], expected_trainable=settings["trainable"])
+        if payload["settings"].get("exploit") != exploit:
+            raise ValueError("--exploit must match the checkpoint's frozen target (or be absent in both)")
         checkpoint_iteration = payload["iteration"]
         start_iteration = checkpoint_iteration + 1
         policy_step = int(payload.get("policy_step", 0))
@@ -1100,7 +1126,7 @@ def run(settings: dict) -> int:
         for iteration in range(start_iteration, start_iteration + settings["iterations"]):
             iter_start = time.monotonic()
             stage = {}
-            snapshots = _iteration_snapshots(out, past_selves, iteration)
+            snapshots = [] if exploit else _iteration_snapshots(out, past_selves, iteration)
             record_policy = iteration >= settings["critic_warmup"] and not pool
             atomic_save(cpu_state(net), current_path)
             collect_start = time.monotonic()
@@ -1324,6 +1350,14 @@ def main(argv: list[str] | None = None) -> int:
     full_speed()
     parser = _parser()
     args = parser.parse_args(argv)
+    if args.exploit:
+        if not args.account_deck or args.actor_device != "server":
+            parser.error("--exploit needs --account-deck and --actor-device server")
+        if not args.exploit.is_file():
+            parser.error("--exploit POLICY must be a local file")
+        for option in ("pool", "guest", "past_selves", "late_lead", "late_hold", "late_reference", "opponent_styles"):
+            if getattr(args, option):
+                parser.error(f"--exploit is incompatible with --{option.replace('_', '-')}")
     if args.past_selves:
         if args.past_selves < 10:
             parser.error("--past-selves ROUNDS must be at least 10 (or 0 to disable)")
@@ -1335,7 +1369,7 @@ def main(argv: list[str] | None = None) -> int:
             parser.error("--drift-stop needs four finite numbers with GATE_LOW < GATE_HIGH, ELIXIR_DROP > 0 and KL_MAX > 0")
     if not args.base.is_file():
         parser.error(f"--base must be a local file: {args.base}")
-    if args.anchor_lead_tower_up and not args.anchor:
+    if args.anchor_lead_tower_up and not (args.anchor or args.exploit):
         parser.error("--anchor-lead-tower-up needs --anchor")
     if args.anchor and (not args.anchor.is_file() or args.actor_device != "server"):
         parser.error("--anchor must be a local file and needs --actor-device server")
@@ -1385,7 +1419,7 @@ def main(argv: list[str] | None = None) -> int:
     conditions = Conditions.from_args(parser, args)
     if args.focus_deck != "account" and not args.account_deck:
         parser.error("--focus-deck needs --account-deck")
-    if conditions.live_decks and not FOCUS_DECKS[args.focus_deck].low_arena:
+    if conditions.live_decks and not args.exploit and not FOCUS_DECKS[args.focus_deck].low_arena:
         parser.error("--live-decks needs a deck of the low arenas")
     if args.account_deck and not conditions.live_levels:
         parser.error("--account-deck needs --live-levels")
@@ -1400,10 +1434,14 @@ def main(argv: list[str] | None = None) -> int:
         return 2
     settings = _build_settings(args)
     if args.account_deck:
-        live_check.require("training", args.focus_deck, live_check.settings_of(
+        kind, at_our_levels = "training", FOCUS_DECKS[args.focus_deck].share
+        if args.exploit:
+            kind = "training (deck and level comparison from the frozen target's side)"
+            conditions, at_our_levels = replace(conditions, live_levels=1.), 1.
+        live_check.require(kind, args.focus_deck, live_check.settings_of(
             noise=args.vision_noise and (args.live_noise or "default"), conditions=conditions, full_view=args.full_view,
             see_levels=args.see_levels, focus=args.focus_deck,
-            at_our_levels=FOCUS_DECKS[args.focus_deck].share, guest=settings["guest"]), args.differs, args.out / "live-check.json")
+            at_our_levels=at_our_levels, guest=settings["guest"]), args.differs, args.out / "live-check.json")
     try:
         return run(settings)
     except Exception:  # noqa: BLE001

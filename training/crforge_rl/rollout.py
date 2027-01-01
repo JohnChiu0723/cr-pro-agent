@@ -37,7 +37,7 @@ from .decks import (
     sample_opponent_deck,
 )
 from .duel import DECISION_TICKS, INSTALL, ROOT, TABLES, DeckRowCache, _engine_module
-from .inference_server import ask
+from .inference_server import ask, lead_tower_up
 from .live_conditions import GAPS, LIVE_GAPS, Conditions, LevelSampler, busy, give
 from .live_view import LiveView
 from .ppo_core import MAX_TOKENS, TOKEN_DIM, atomic_save, first_distribution, first_step, shaped_reward
@@ -296,7 +296,7 @@ class Match:
             (own.seen_from(own), enemy.seen_from(own)) for own, enemy in (levels, levels[::-1])]
         # Who is told about spells in flight and the units that used to be left out. Versions that never learned
         # with them (the base, an adopted one) keep the view they know.
-        self.full_view = [bool(settings.get("full_view")) and (i == seat or kind in ("current", "snapshot"))
+        self.full_view = [bool(settings.get("full_view")) and (i == seat or kind in ("current", "snapshot", "target"))
                           for i in range(2)]
         setups = {} if levels is None else {f"setup{i}": side.setup() for i, side in enumerate(levels)}
         self.game_seed = seed
@@ -507,6 +507,7 @@ def _opponent_kind(rng, league, snapshots, guest_share=0.):
 def _new_game(match, kind, snapshot, seed, rng, settings, deck_counts, extras):
     """Reset one match: decks, levels and reaction delays for a new battle."""
     levels, reactions = None, None
+    target = kind == "target"
     focus = FOCUS_DECKS[settings.get("focus_deck") or "account"] if settings.get("account_deck") else None
     deck_mix = settings.get("deck_mix", DEFAULT_DECK_MIX)
     if focus is None:
@@ -515,15 +516,15 @@ def _new_game(match, kind, snapshot, seed, rng, settings, deck_counts, extras):
     else:
         # A share of the battles is at the deck's own levels, where only cards that exist
         # that low can appear; the rest cover every card and level.
-        account = rng.random() < focus.share
+        account = target or rng.random() < focus.share
         own, live = focus.cards, False
         if kind == "guest":
             other, live = ACCOUNT_DECK, True
-        elif account and rng.random() >= deck_mix[0] / sum(deck_mix):
+        elif target or (account and rng.random() >= deck_mix[0] / sum(deck_mix)):
             share = extras["conditions"].live_decks
             live = bool(share) and rng.random() < share
-            other = (DEFAULT_POOL if not focus.low_arena else extras["live_pool" if live else "low_pool"]).sample(
-                rng, deck_counts)
+            pool = extras["live_pool" if live else "low_pool"] if target or focus.low_arena else DEFAULT_POOL
+            other = pool.sample(rng, deck_counts)
         else:
             other = own if account else sample_opponent_deck(rng, own, deck_mix, deck_counts)
     deck_counts.update(own)
@@ -540,9 +541,11 @@ def _new_game(match, kind, snapshot, seed, rng, settings, deck_counts, extras):
             levels = pair if seat == 0 else pair[::-1]
         else:
             levels = conditions.levels(extras["levels"], seed, *rows)
+    if target:
+        own, other, seat = other, own, 1 - seat
     match.reset(kind, snapshot, seat, seed, own, other, settings, levels=levels, reactions=reactions,
                 focus=focus)
-    match.style = SELF if kind in ("scripted", "guest") else draw(rng, settings.get("opponent_styles"))
+    match.style = SELF if kind in ("scripted", "guest", "target") else draw(rng, settings.get("opponent_styles"))
 
 
 def needs_reference(settings, record_policy) -> bool:
@@ -581,6 +584,8 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
     late_share, late_rush = settings.get("late_lead") or (0., 0.)
     late_hold = settings.get("late_hold")
     guest_share = (settings.get("guest") or (None, 0.))[1]
+    exploit = settings.get("exploit")
+    target_lead_up = exploit and settings.get("anchor_lead_tower_up")
     slowest = extras["conditions"].delays[-1][0] if settings.get("live_delay") else 0
     games_per_rollout = max(limits) * (1 + slowest)
     completed = [0] * len(matches)
@@ -602,7 +607,10 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
         for i, m in active:
             if m.done:
                 # Without a guest, keep the league draw before the take-up draw for old seeds.
-                kind = None if guest_share else _opponent_kind(rng, settings["league"], snapshots)
+                if exploit:
+                    kind = "target"
+                else:
+                    kind = None if guest_share else _opponent_kind(rng, settings["league"], snapshots)
                 if kind == "snapshot" and not served and not any(other.snapshot and not other.done for other in matches):
                     picked = rng.choice(snapshots)
                     if picked != active_snapshot:
@@ -665,7 +673,11 @@ def collect(matches, names, pools, settings, models, paths, rng, actor, iteratio
             elif m.kind == "scripted":
                 m.vector.actions[0, other] = m.bot(m.vector.observations[0, other], m.vector.masks[0, other], m.rng)
             else:
-                groups[m.kind].append((m, other, m.encode(other, names)))
+                obs = m.encode(other, names)
+                if m.kind == "target":
+                    groups["guest"].append((m, other, lead_tower_up(obs) if target_lead_up else obs))
+                else:
+                    groups[m.kind].append((m, other, obs))
         timing["encode_and_reset"] += perf_counter() - tick_start
         tick_start = perf_counter()
         initial = {}
