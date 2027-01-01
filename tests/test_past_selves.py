@@ -172,3 +172,12 @@ def test_old_battles_fade(tmp_path):
     for _ in range(20):
         tracker.finish_round({"snapshot": {"win": 20}})
     assert tracker.summary()["win_rate"] > .8
+
+
+def test_a_file_in_use_does_not_end_training(tmp_path, monkeypatch, capsys):
+    tracker = _tracker(tmp_path)
+    tracker.select(_snapshots(tmp_path, 1), 0)
+    monkeypatch.setattr(train_ppo.time, "sleep", lambda _: None)
+    monkeypatch.setattr(train_ppo.os, "replace", lambda *_: (_ for _ in ()).throw(PermissionError()))
+    _save(tracker, 0)
+    assert "in use" in capsys.readouterr().err

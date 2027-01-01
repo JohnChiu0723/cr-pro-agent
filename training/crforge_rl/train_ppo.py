@@ -997,7 +997,13 @@ class _PastSelves:
         self.pending.write_text(json.dumps(state), encoding="utf-8")
 
     def publish(self) -> None:
-        os.replace(self.pending, self.path)
+        for _ in range(20):  # Windows refuses for a moment while another program reads the file.
+            try:
+                os.replace(self.pending, self.path)
+                return
+            except PermissionError:
+                time.sleep(.1)
+        print("[train] past-selves.json is in use; the next round writes it again", file=sys.stderr, flush=True)
 
 
 def _iteration_snapshots(out: Path, past_selves: _PastSelves | None, iteration: int) -> list[Path]:
