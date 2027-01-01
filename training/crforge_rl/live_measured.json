@@ -45,6 +45,10 @@
         {"value": 0.5, "reason": "exam: half of the battles are wide, as in every exam so far, so that the scores can be compared"}
       ]
     },
+    "opponents' cards": {
+      "want": {"counted": "2026-12-31", "share": 0.7}, "live": "cards shown in the latest 130 ladder matches, 3,430 to 4,011 trophies", "date": "2026-12-31",
+      "source": "decks.LIVE_CARDS; the other battles draw from every card of the low arenas, so that rare cards appear too"
+    },
     "spells and units in view": {"want": true, "live": "run_live --full-view", "date": "2026-12-27", "source": "live branch a892645"},
     "tower levels in view": {"want": false, "live": "no view.json next to the version", "date": "2026-12-27"},
     "cells a cannon needs": {"want": 9, "live": "3 by 3, from placements of 86 matches", "date": "2026-12-26"},

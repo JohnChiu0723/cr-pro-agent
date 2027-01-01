@@ -257,23 +257,32 @@ def low_arena_pool(lowest: Mapping[str, int], resolve) -> CardPool:
     return CardPool([card for card in DEFAULT_POOL.cards if lowest[resolve(card.name)] <= LOW_ARENA_LEVEL])
 
 
-# In how many of the account's 30 live matches on 2026-12-24 the opponent showed each card,
-# read from the screen. Cards seen once are left out: some of those are misread.
-LIVE_MATCHES = 30
+# In how many of the account's latest 130 ladder matches (2026-12-31, 3,430 to 4,011 trophies) the opponent
+# showed each card, read from the screen. Cards seen once or twice are left out: some of those are misread.
+# Count again when the trophies have moved by several hundred, and change "opponents' cards" in live_measured.json.
+LIVE_CARDS_DATE = "2026-12-31"
+LIVE_MATCHES = 130
 LIVE_CARDS: dict[str, int] = {
-    "mini_pekka": 27, "minions": 18, "bomber": 17, "knight": 16, "valkyrie": 16, "archers": 15,
-    "giant": 14, "goblins": 13, "arrows": 12, "spear_goblins": 12, "barbarians": 11, "skeletons": 11,
-    "tombstone": 10, "goblin_cage": 8, "musketeer": 7, "mega_minion": 4, "fireball": 4, "goblin_hut": 3,
-    "bats": 3, "executioner": 3, "fisherman": 3, "firecracker": 2, "bomb_tower": 2, "zap": 2,
-    "cannon_cart": 2, "rocket": 2, "lumberjack": 2, "electro_dragon": 2, "wizard": 2,
+    "skeletons": 45, "goblin_barrel": 44, "wizard": 35, "hog_rider": 33, "skeleton_army": 32, "mini_pekka": 32,
+    "knight": 29, "fireball": 29, "ice_spirit": 27, "witch": 26, "spear_goblins": 26, "dart_goblin": 23, "valkyrie":
+    22, "baby_dragon": 22, "archers": 20, "prince": 20, "musketeer": 18, "minions": 17, "dark_prince": 17,
+    "inferno_tower": 17, "barbarians": 16, "bomb_tower": 15, "ice_golem": 15, "bats": 15, "the_log": 14,
+    "goblin_gang": 14, "skeleton_barrel": 13, "royal_hogs": 13, "cannon": 12, "tombstone": 11, "giant": 11,
+    "goblin_hut": 11, "goblins": 10, "zappies": 10, "electro_spirit": 10, "goblin_cage": 9, "skeleton_dragons": 9,
+    "tesla": 9, "royal_recruits": 8, "flying_machine": 8, "bomber": 8, "mega_minion": 6, "arrows": 6, "balloon": 5,
+    "giant_snowball": 5, "suspicious_bush": 5, "fire_spirit": 5, "guards": 5, "mortar": 5, "minion_horde": 5,
+    "x_bow": 5, "royal_giant": 4, "battle_ram": 4, "hunter": 3, "inferno_dragon": 3,
 }
 
 
 class LivePool:
-    """Decks whose cards turn up about as often as in the account's live matches."""
+    """Decks whose cards turn up in the proportions of the account's live matches."""
 
     def __init__(self, names):
-        self.shares = {name: count / LIVE_MATCHES for name, count in LIVE_CARDS.items() if name in names}
+        seen = {name: count / LIVE_MATCHES for name, count in LIVE_CARDS.items() if name in names}
+        # A match shows fewer than eight of the opponent's cards, so the shares are raised to add up to a deck.
+        raised = 8 / sum(seen.values())
+        self.shares = {name: min(.95, share * raised) for name, share in seen.items()}
 
     def sample(self, rng: Random, counts: Mapping[str, int] | None = None) -> Deck:
         """``counts`` is ignored: these decks are meant to repeat the common cards."""

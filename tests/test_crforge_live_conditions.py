@@ -224,9 +224,10 @@ def test_live_decks_repeat_the_cards_and_level_lead_of_live_opponents():
     rng, pool = Random(5), LivePool(LIVE_CARDS)
     decks = [pool.sample(rng) for _ in range(2000)]
     assert all(len(set(deck)) == 8 for deck in decks)
-    for card in ("mini_pekka", "bomber", "musketeer", "zap"):
-        assert abs(sum(card in deck for deck in decks) / 2000 - LIVE_CARDS[card] / LIVE_MATCHES) < .05
-    assert "zap" not in LivePool({"mini_pekka", "minions"}).shares
+    raised = 8 * LIVE_MATCHES / sum(LIVE_CARDS.values())
+    for card in ("goblin_barrel", "mini_pekka", "witch", "tesla"):
+        assert abs(sum(card in deck for deck in decks) / 2000 - LIVE_CARDS[card] / LIVE_MATCHES * raised) < .05
+    assert "witch" not in LivePool({"mini_pekka", "minions"}).shares
 
     sampler = LevelSampler.__new__(LevelSampler)
     sampler.lowest = dict.fromkeys(ACCOUNT_DECK, 1)

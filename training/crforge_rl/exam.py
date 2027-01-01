@@ -271,7 +271,7 @@ def main(argv=None):
     if args.paper == "hog":  # The other papers are for decks without live measurements.
         _, cards, tower, king = PAPERS[args.paper]
         fixed = [f"{item}=part of the paper, which stays the same so that versions can be compared"
-                 for item in ("play delay", "level lead of the opponent", "battles at our levels", "card levels")]
+                 for item in ("play delay", "level lead of the opponent", "battles at our levels", "card levels", "opponents' cards")]
         for path in versions:
             for view in dict.fromkeys(args.views):
                 live_check.require("exam", args.paper, live_check.settings_of(

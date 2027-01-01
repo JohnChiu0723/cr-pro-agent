@@ -51,7 +51,7 @@ def test_training_records_the_guest_in_settings_and_live_check(tmp_path, monkeyp
     assert train_ppo.main([
         "--base", str(policy), "--out", str(out), "--account-deck", "--focus-deck", "hog",
         "--actor-device", "server", "--guest", str(policy), ".2", "--live-delay", "--delay-mix", ".22", ".77", ".01",
-        "--live-levels", "1", "--vision-noise", "--live-noise", "measured", "--full-view",
+        "--live-levels", "1", "--live-decks", "0.7", "--vision-noise", "--live-noise", "measured", "--full-view",
     ]) == 0
     assert settings["guest"] == (str(policy.resolve()), .2)
     rows = json.loads((out / "live-check.json").read_text(encoding="utf-8"))["items"]

@@ -12,7 +12,7 @@ from pathlib import Path
 import time
 
 from . import duel
-from .decks import FOCUS_DECKS
+from .decks import FOCUS_DECKS, LIVE_CARDS_DATE
 from .vision_noise import NoiseConfig
 
 MEASURED = Path(__file__).with_name("live_measured.json")
@@ -43,6 +43,7 @@ def settings_of(*, noise, conditions, full_view, see_levels, focus, at_our_level
         "level lead of the opponent": {"live_levels": conditions.live_levels,
                                        "gaps": deck.gaps and {str(gap): weight for gap, weight in deck.gaps.items()}},
         "battles at our levels": at_our_levels * conditions.live_levels,
+        "opponents' cards": {"counted": LIVE_CARDS_DATE, "share": conditions.live_decks},
         "spells and units in view": bool(full_view),
         "tower levels in view": bool(see_levels),
         "cells a cannon needs": _cannon_cells(),
