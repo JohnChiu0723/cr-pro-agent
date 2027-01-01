@@ -446,7 +446,12 @@ class AutoBattle:
                     if self.idle_s and left_lobby and page == "lobby":
                         print("配對被取消，可能有人在用遊戲。", flush=True)
                         searching = left_lobby = False
+                        # 等的時候有人換頁，這個程式就要關掉，免得他自己開打時替他出牌。
+                        self.prepared = run_dir, child
                         self.wait_for_idle(somebody=True)
+                        if self.prepared is None:
+                            self.prepared = self.open_child()
+                        (run_dir, child), self.prepared = self.prepared, None
                         started = self.clock()
                         continue
                     name = self.navigator.step(page, now, ready=child.ready.is_set())

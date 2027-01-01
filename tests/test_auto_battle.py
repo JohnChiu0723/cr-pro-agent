@@ -606,6 +606,33 @@ def test_cancelled_search_means_somebody_is_there(tmp_path):
     assert tapped_at[1] - tapped_at[0] >= 60
 
 
+def test_program_is_closed_when_the_person_who_cancelled_starts_playing(tmp_path):
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    runner.start_child, opened = _loading_children(world, 9)
+    read, tap, tapped_at, theirs = world.page, world.tap, [], []
+
+    def tap_or_cancel(name):
+        tapped_at.append(world.now)
+        if len(tapped_at) > 1:
+            tap(name)
+
+    def page(image):
+        if len(tapped_at) == 1:
+            after = world.now - tapped_at[0]
+            if after < 3:
+                return "unknown"
+            if 10 <= after < 30:
+                theirs.append(opened[0][2].running())
+                return "battle"
+        return read(image)
+
+    runner.tap, world.page = tap_or_cancel, page
+    assert runner.run() == "已打完指定場數"
+    assert theirs and not any(theirs[1:]) and len(opened) == 2
+
+
 def test_account_name_moving_for_a_moment_is_not_a_new_account(tmp_path):
     world = _World(["victory"])
     runner = _runner(world, tmp_path, 1)
