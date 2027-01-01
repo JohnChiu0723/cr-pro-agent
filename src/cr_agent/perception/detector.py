@@ -240,6 +240,14 @@ def _ordered_names(names) -> list[str]:
     return [str(item) for item in names]
 
 
+def names_read_as(names, read_as: dict[str, str]):
+    """某一版權重把甲固定叫成乙時，照權重旁的對照表換回來，類別編號不變。"""
+    ordered = _ordered_names(names)
+    if unknown := (set(read_as) | set(read_as.values())) - set(ordered):
+        raise ValueError(f"對照表裡有權重沒有的名字：{sorted(unknown)}")
+    return [read_as.get(name, name) for name in ordered]
+
+
 def specs_from_names(names) -> list[ClassSpec]:
     known = {spec.name: spec for spec in DEFAULT_CLASSES}
     specs: list[ClassSpec] = []
@@ -299,6 +307,7 @@ class YOLODetector(Detector):
         self.imgsz = LIVE_IMGSZ if imgsz is None else int(imgsz)
         self._imgsz_fixed = imgsz is not None
         self._model = None
+        self._read_as: dict[str, str] = {}
         self._graphs_enabled = False
         self._graph = None
         self._graph_key = None
@@ -321,6 +330,12 @@ class YOLODetector(Detector):
             return
         if not os.path.isfile(self.weights_path):
             raise FileNotFoundError(f"找不到偵測權重：{self.weights_path}")
+        beside = os.path.splitext(self.weights_path)[0] + ".read_as.json"
+        if os.path.isfile(beside):
+            import json
+
+            with open(beside, encoding="utf-8") as file:
+                self._read_as = json.load(file)
         from ultralytics import YOLO
 
         model = YOLO(self.weights_path)
@@ -583,6 +598,8 @@ class YOLODetector(Detector):
             return []
         result = results[0]
         names = getattr(self._model, "names", None) or getattr(result, "names", None)
+        if names and self._read_as:
+            names = names_read_as(names, self._read_as)
         specs = specs_from_names(names) if names else list(self.classes)
         rows = self._rows_from_boxes(getattr(result, "boxes", None))
         found = suppress_overlaps(decode_yolo(rows, specs, threshold=min(self.threshold, FAINT_CONFIDENCE)))

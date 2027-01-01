@@ -6,7 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from cr_agent.estimator.belief_engine import BeliefEngine
 from cr_agent.loop.engine import Engine
-from cr_agent.perception.detector import ClassSpec, Detection, decode_yolo, mask_non_battlefield, specs_from_names, suppress_overlaps
+from cr_agent.perception.detector import ClassSpec, Detection, decode_yolo, mask_non_battlefield, names_read_as, specs_from_names, suppress_overlaps
 from cr_agent.perception.hp_reader import hp_ratio
 from cr_agent.perception.hud_reader import elixir_from_image, is_ready
 from cr_agent.perception.tracks import DeploymentTracker
@@ -99,6 +99,16 @@ class VisionMathTests(unittest.TestCase):
         live = specs_from_names({0: "enemy_princess", 1: "enemy_tower_princess"})
         self.assertEqual([(d.name, d.side) for d in decode_yolo([(*row, 0), (*row, 1)], live)], [("princess", "enemy")])
         self.assertEqual(decode_yolo([(*row, 0)], specs_from_names(["princess", "hog_rider"])), [])
+
+    def test_names_a_version_always_mixes_up_are_read_back(self):
+        # 第 11 版的練習圖把吹箭哥布林標成可疑草叢，實戰同一隻的名字來回跳。
+        names = {0: "enemy_suspicious_bush", 1: "enemy_dart_goblin", 2: "ally_suspicious_bush"}
+        specs = specs_from_names(names_read_as(names, {"enemy_suspicious_bush": "enemy_dart_goblin"}))
+        row = (0.50, 0.40, 0.10, 0.10, 0.90)
+        self.assertEqual([(d.name, d.side) for d in decode_yolo([(*row, 0)], specs)], [("dart_goblin", "enemy")])
+        self.assertEqual([(d.name, d.side) for d in decode_yolo([(*row, 2)], specs)], [("suspicious_bush", "ally")])
+        with self.assertRaises(ValueError):
+            names_read_as(names, {"enemy_bush": "enemy_dart_goblin"})
 
     def test_defense_towers_are_dropped_and_hud_is_masked(self):
         import numpy as np
