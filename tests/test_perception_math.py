@@ -6,7 +6,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "src"))
 
 from cr_agent.estimator.belief_engine import BeliefEngine
 from cr_agent.loop.engine import Engine
-from cr_agent.perception.detector import ClassSpec, Detection, decode_yolo, mask_non_battlefield, suppress_overlaps
+from cr_agent.perception.detector import ClassSpec, Detection, decode_yolo, mask_non_battlefield, specs_from_names, suppress_overlaps
 from cr_agent.perception.hp_reader import hp_ratio
 from cr_agent.perception.hud_reader import elixir_from_image, is_ready
 from cr_agent.perception.tracks import DeploymentTracker
@@ -92,6 +92,13 @@ class VisionMathTests(unittest.TestCase):
         self.assertEqual(sided[0].name, "skeletons")
         self.assertEqual(sided[0].side, "enemy")
         self.assertTrue(sided[0].evolved)
+
+    def test_princess_card_is_kept_when_the_tower_has_its_own_class(self):
+        # 實戰：公主走在場上，卻被當成公主塔丟掉，AI 收不到。
+        row = (0.50, 0.40, 0.10, 0.10, 0.90)
+        live = specs_from_names({0: "enemy_princess", 1: "enemy_tower_princess"})
+        self.assertEqual([(d.name, d.side) for d in decode_yolo([(*row, 0), (*row, 1)], live)], [("princess", "enemy")])
+        self.assertEqual(decode_yolo([(*row, 0)], specs_from_names(["princess", "hog_rider"])), [])
 
     def test_defense_towers_are_dropped_and_hud_is_masked(self):
         import numpy as np

@@ -47,7 +47,6 @@ DEFENSE_TOWER_NAMES = frozenset(
     {
         "tower_princess",
         "princess_tower",
-        "princess",
         "cannoneer",
         "dagger_duchess",
     }
@@ -244,9 +243,12 @@ def _ordered_names(names) -> list[str]:
 def specs_from_names(names) -> list[ClassSpec]:
     known = {spec.name: spec for spec in DEFAULT_CLASSES}
     specs: list[ClassSpec] = []
-    for raw in _ordered_names(names):
+    ordered = _ordered_names(names)
+    # 公主塔另有一類的權重，「公主」就是那張三費的牌，不是塔。
+    princess_is_card = any(_split_name(raw, False)[0] == "tower_princess" for raw in ordered)
+    for raw in ordered:
         base, side, evolved = _split_name(raw, False)
-        template = known.get(base)
+        template = None if base == "princess" and princess_is_card else known.get(base)
         if evolved:
             category = "evolution"
         elif base in DEFENSE_TOWER_NAMES or raw in DEFENSE_TOWER_NAMES:
