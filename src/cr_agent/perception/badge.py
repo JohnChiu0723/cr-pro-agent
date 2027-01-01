@@ -70,20 +70,27 @@ def find_badges(image_rgb) -> list[Badge]:
     digits = [(mask, _share(mask)) for mask in (white, gold)]
     lettered = [cv2.inRange(share, 26, 122) for _mask, share in digits]
     found: list[Badge] = []
+    tens = _find_tens(white)
     for side, warm, cold, gap in (("enemy", red, blue, 80), ("ally", blue, red, 95)):
         fill = cv2.bitwise_and(cv2.inRange(field, *_FILL[side]), cv2.inRange(cv2.subtract(warm, cold), gap, 255))
         filled = _share(fill)
         coloured = cv2.inRange(filled, 66, 255)
         framing = None
+        if tens:
+            edge = _edge(field, fill, side, red, green, blue)
+            for x, y in tens:
+                if side == "ally" and (
+                    _OWN_KING[0] <= x + left <= _OWN_KING[2] and _OWN_KING[1] <= y + top <= _OWN_KING[3]
+                ):
+                    continue
+                if filled[y, x] >= 8 and _frame_share(edge, x, y, (9, 10, 11)) >= 0.6:
+                    found.append(Badge(side, float(x + left), float(y + top)))
         for (digit, share), likely in zip(digits, lettered):
             rows, columns = np.nonzero(cv2.bitwise_and(likely, coloured))
             if not len(rows):
                 continue
             if framing is None:
-                contrast = cv2.inRange(cv2.subtract(red, green), 40, 255) if side == "enemy" else cv2.inRange(
-                    cv2.subtract(blue, red), 55, 255)
-                edge = cv2.bitwise_and(
-                    cv2.bitwise_and(cv2.inRange(field, *_EDGE[side]), contrast), cv2.bitwise_not(fill))
+                edge = _edge(field, fill, side, red, green, blue)
                 framing = _share(edge)
             framed = framing[rows, columns].astype(np.int32)
             colour = filled[rows, columns].astype(np.int32)
@@ -100,14 +107,47 @@ def find_badges(image_rgb) -> list[Badge]:
                     _OWN_KING[0] <= x + left <= _OWN_KING[2] and _OWN_KING[1] <= y + top <= _OWN_KING[3]
                 ):
                     continue
-                if digit is gold and (
-                    np.count_nonzero(pure[max(0, y - 9) : y + 10, max(0, x - 8) : x + 9]) < _MIN_PURE
-                    or any(abs(one.x - x - left) <= 9 and abs(one.y - y - top) <= 9 for one in found)
-                ):
+                if any(abs(one.x - x - left) <= 9 and abs(one.y - y - top) <= 9 for one in found):
+                    continue
+                if digit is gold and np.count_nonzero(
+                    pure[max(0, y - 9) : y + 10, max(0, x - 8) : x + 9]) < _MIN_PURE:
                     continue
                 if _is_framed_digit(digit, edge, x, y):
                     found.append(Badge(side, float(x + left), float(y + top)))
     return [replace(badge, health=unit_health(image, badge, found)) for badge in found]
+
+
+def _edge(field, fill, side: str, red, green, blue):
+    """牌子的深色外框。"""
+    import cv2
+
+    contrast = cv2.inRange(cv2.subtract(red, green), 40, 255) if side == "enemy" else cv2.inRange(
+        cv2.subtract(blue, red), 55, 255)
+    return cv2.bitwise_and(cv2.bitwise_and(cv2.inRange(field, *_EDGE[side]), contrast), cv2.bitwise_not(fill))
+
+
+def _find_tens(white) -> list[tuple[int, int]]:
+    """「10」兩個字把牌子填滿，底色只剩一點，用底色比例找不到，改找並排的 1 和 0。"""
+    import cv2
+
+    count, labels, stats, _centres = cv2.connectedComponentsWithStats(white, connectivity=8)
+    parts = [tuple(int(v) for v in row) for row in stats[1:count] if 9 <= row[3] <= 13 and 3 <= row[2] <= 18]
+    ones = [part for part in parts if part[2] <= 6]
+    found = []
+    for x, y, w, h, _area in parts:
+        if 9 <= w <= 13:
+            one = next((one for one in ones if abs(one[1] - y) <= 1 and abs(one[1] + one[3] - y - h) <= 1
+                        and 0 <= x - one[0] - one[2] + 1 <= 3), None)
+            if one is None:
+                continue
+            first, hole = one[0], white[y + h // 2 - 1 : y + h // 2 + 2, x + w // 2 - 1 : x + w // 2 + 2]
+        elif 14 <= w:
+            first, hole = x, white[y + h // 2 - 1 : y + h // 2 + 2, x + w - 7 : x + w - 4]
+        else:
+            continue
+        if hole.size and not hole.all():
+            found.append(((first + x + w) // 2, y + h // 2))
+    return found
 
 
 def _share(mask):
@@ -124,13 +164,7 @@ def _is_framed_digit(white, edge, x: int, y: int) -> bool:
     height, width = edge.shape
     if not (12 <= x < width - 12 and 12 <= y < height - 12):
         return False
-    sides = (
-        max(edge[y - far, x - 6 : x + 7].mean() for far in (9, 10, 11)),
-        max(edge[y + far, x - 6 : x + 7].mean() for far in (9, 10, 11)),
-        max(edge[y - 6 : y + 7, x - far].mean() for far in (8, 9, 10)),
-        max(edge[y - 6 : y + 7, x + far].mean() for far in (8, 9, 10)),
-    )
-    framed = sum(sorted(sides)[1:]) / 3 / 255
+    framed = _frame_share(edge, x, y, (8, 9, 10))
     if framed < 0.6:
         return False
     patch = (white[y - 9 : y + 10, x - 8 : x + 9] > 0).astype("uint8")
@@ -140,6 +174,20 @@ def _is_framed_digit(white, edge, x: int, y: int) -> bool:
     digit = max(stats[1:], key=lambda row: row[4])
     # 被別的牌或血條蓋住一截時數字會變矮，外框要更完整才算。
     return (9 if framed < 0.8 else 5) <= digit[3] <= 14 and 4 <= digit[2] <= 13
+
+
+def _frame_share(edge, x: int, y: int, across: tuple[int, ...]) -> float:
+    """四邊裡最完整的三邊，深色外框占多少。"""
+    height, width = edge.shape
+    if not (12 <= x < width - 12 and 12 <= y < height - 12):
+        return 0.0
+    sides = (
+        max(edge[y - far, x - 6 : x + 7].mean() for far in (9, 10, 11)),
+        max(edge[y + far, x - 6 : x + 7].mean() for far in (9, 10, 11)),
+        max(edge[y - 6 : y + 7, x - far].mean() for far in across),
+        max(edge[y - 6 : y + 7, x + far].mean() for far in across),
+    )
+    return float(sum(sorted(sides)[1:]) / 3 / 255)
 
 
 def badge_side(image_rgb, bbox_norm) -> str | None:

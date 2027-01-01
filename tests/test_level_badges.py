@@ -252,3 +252,29 @@ def test_a_badge_alone_cannot_hold_a_unit_forever():
     look(tracker, [seen], [over(seen)])
     shown = [bool(look(tracker, [], [over(seen)])) for _ in range(BADGE_ONLY_FRAMES + 2)]
     assert shown[: BADGE_ONLY_FRAMES] == [True] * BADGE_ONLY_FRAMES and not shown[-1]
+
+
+def draw_ten(image, x, y, side="enemy"):
+    """照實機的尺寸畫一塊「10」：兩個字把 17 像素寬的牌子幾乎填滿，底色只剩上下兩條和 0 的中間。"""
+    fill, edge = ((210, 35, 90), (110, 15, 40)) if side == "enemy" else ((80, 170, 235), (25, 80, 160))
+    image[y - 11 : y + 12, x - 11 : x + 12] = edge
+    image[y - 8 : y + 9, x - 8 : x + 9] = fill
+    image[y - 7 : y + 8, x - 8 : x + 9] = (235, 150, 180) if side == "enemy" else (170, 215, 250)  # 字邊的暈色
+    image[y - 5 : y + 6, x - 7 : x - 3] = 255
+    image[y - 5 : y + 6, x - 2 : x + 9] = 255
+    image[y - 2 : y + 3, x + 2 : x + 5] = fill
+
+
+def test_a_level_ten_badge_is_found_once_on_either_side():
+    """2027-01-01：對手整場都是 10 級時，幾乎一塊牌都沒找到。"""
+    image = np.full((1280, 720, 3), 120, np.uint8)
+    draw_ten(image, 300, 500)
+    draw_ten(image, 450, 600, "ally")
+    assert near(spots(image), [("enemy", 300, 500), ("ally", 450, 600)])
+
+
+def test_a_white_one_and_zero_without_a_badge_are_not_a_unit():
+    image = np.full((1280, 720, 3), 120, np.uint8)
+    draw_ten(image, 300, 500)
+    image[(image == (110, 15, 40)).all(-1)] = 120
+    assert spots(image) == []

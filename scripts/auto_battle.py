@@ -41,6 +41,8 @@ CHILD_BOOT = (
 RESTING = ("lobby", "trophy_road", "battle_result")
 CLOSABLE = ("chest", "news")
 SETTLED_S, RESCUE_S = 8.0, 180.0
+# 出牌程式載入模型要 7 到 10 秒，和等大廳安靜同時進行；大廳先穩定這麼久才開始載入。
+PREPARE_S = 1.0
 
 
 def player_active(within_s: float = 60.0) -> bool:
@@ -250,6 +252,7 @@ class AutoBattle:
         self.outcomes: list[str | None] = []
         self._last_page = ""
         self.problem: str | None = None
+        self.prepared = None  # 等大廳安靜時先開好的 (資料夾, 出牌程式)
 
     def read_page(self, image) -> str:
         page = self.reader.page(image)
@@ -261,20 +264,35 @@ class AutoBattle:
         return page
 
     def run(self) -> str:
+        try:
+            reason = self._run()
+        except BaseException:
+            # 截圖失敗或 Ctrl+C 也不能留下一支沒人管的出牌程式。
+            self.drop_prepared()
+            raise
+        try:
+            self.drop_prepared()
+        except StopRun as unfinished:
+            return f"{reason}；{unfinished}"
+        return reason
+
+    def _run(self) -> str:
         failures = 0
         try:
             if not self.start_now:
-                self.wait_for_idle()
+                self.wait_for_idle(prepare=True)
         except StopRun as exc:
             return str(exc)
         while len(self.outcomes) < self.matches:
-            if self.clock() >= self.deadline:
-                self.collect_result()
-                return "到了指定時間"
-            if (self.out / "STOP").exists():
-                self.collect_result()
-                return "收到 STOP 檔"
             try:
+                if self.clock() >= self.deadline:
+                    self.drop_prepared()
+                    self.collect_result()
+                    return "到了指定時間"
+                if (self.out / "STOP").exists():
+                    self.drop_prepared()
+                    self.collect_result()
+                    return "收到 STOP 檔"
                 self.play_one()
                 failures = 0
                 if self.problem:
@@ -321,7 +339,26 @@ class AutoBattle:
             if self.emergency():
                 raise StopRun("使用者按了緊急停止")
 
-    def wait_for_idle(self, timeout_s: float = 7200.0, somebody: bool = False) -> None:
+    def open_child(self):
+        self.attempts += 1
+        run_dir = self.out / f"match{self.attempts:03d}"
+        run_dir.mkdir(parents=True, exist_ok=True)
+        return run_dir, self.start_child(run_dir)
+
+    def drop_prepared(self) -> None:
+        """有人在用遊戲：先開好的出牌程式要關掉，免得替他出牌。"""
+        if self.prepared is None:
+            return
+        (_run_dir, child), self.prepared = self.prepared, None
+        self.attempts -= 1
+        if not child.stop():
+            raise StopRun("出牌程式沒有在時限內結束，請手動確認")
+
+    def enough_memory(self) -> bool:
+        ram, commit, vram = self.memory()
+        return ram >= MIN_RAM_GB and commit >= MIN_COMMIT_GB and vram >= MIN_VRAM_GB
+
+    def wait_for_idle(self, timeout_s: float = 7200.0, somebody: bool = False, prepare: bool = False) -> None:
         """有人在用遊戲時不搶，沒人用就馬上接著打。
 
         停在大廳、獎盃之路或上一場的結算頁 SETTLED_S 秒沒換過畫面就開打。等待中有人換過頁，
@@ -347,7 +384,11 @@ class AutoBattle:
                 elif now - since >= need:
                     self.navigator.reset()
                     return
+                if (prepare and self.prepared is None and page == "lobby"
+                        and need - PREPARE_S - SETTLED_S <= now - since >= PREPARE_S and self.enough_memory()):
+                    self.prepared = self.open_child()
             else:
+                self.drop_prepared()
                 if resting is not None and need < self.idle_s:
                     need = self.idle_s
                     print("畫面被換過，可能有人在用遊戲，等久一點。", flush=True)
@@ -369,12 +410,11 @@ class AutoBattle:
         raise StopRun(f"等了 {timeout_s / 60:.0f} 分鐘，遊戲一直沒有停在大廳")
 
     def play_one(self) -> None:
-        self.wait_for_memory()
         index = len(self.outcomes) + 1
-        self.attempts += 1
-        run_dir = self.out / f"match{self.attempts:03d}"
-        run_dir.mkdir(parents=True, exist_ok=True)
-        child = self.start_child(run_dir)
+        if self.prepared is None:
+            self.wait_for_memory()
+            self.prepared = self.open_child()
+        (run_dir, child), self.prepared = self.prepared, None
         started = self.clock()
         fought = False
         clean = False

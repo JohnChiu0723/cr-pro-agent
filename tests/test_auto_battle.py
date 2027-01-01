@@ -465,6 +465,78 @@ def test_quiet_lobby_starts_the_next_match_within_seconds(tmp_path):
     assert tapped_at[0] <= 12
 
 
+def _loading_children(world, seconds):
+    """出牌程式要載入一陣子才就緒。"""
+    start, opened = world.start_child, []
+
+    def start_child(run_dir):
+        child, at = start(run_dir), world.now
+        child.ready = type("Ready", (), {"is_set": staticmethod(lambda: world.now >= at + seconds)})
+        opened.append((run_dir.name, at, child))
+        return child
+
+    return start_child, opened
+
+
+def test_the_player_program_loads_while_the_lobby_settles(tmp_path):
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    runner.start_child, opened = _loading_children(world, 9)
+    tap, tapped_at = world.tap, []
+    runner.tap = lambda name: (tapped_at.append(world.now), tap(name))
+    assert runner.run() == "已打完指定場數"
+    assert len(opened) == 1 and 8 <= tapped_at[0] <= 12
+
+
+def test_a_program_loaded_early_is_closed_when_somebody_turns_the_page(tmp_path):
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    runner.start_child, opened = _loading_children(world, 9)
+    read, tap, tapped_at = world.page, world.tap, []
+
+    def page(image):
+        if 4 <= world.now < 7:
+            return "shop"
+        if world.now >= 8:
+            assert not opened[0][2].running()
+        return read(image)
+
+    world.page = page
+    runner.tap = lambda name: (tapped_at.append(world.now), tap(name))
+    assert runner.run() == "已打完指定場數"
+    assert [name for name, _at, _child in opened] == ["match001", "match001"] and tapped_at[0] >= 67
+
+
+def test_a_program_loaded_early_is_closed_when_told_to_stop(tmp_path):
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    runner.start_child, opened = _loading_children(world, 9)
+    runner.emergency = lambda: world.now > 5
+    assert runner.run() == "使用者按了緊急停止"
+    assert len(opened) == 1 and not opened[0][2].running() and world.taps == []
+
+
+def test_a_program_loaded_early_is_closed_when_the_screen_cannot_be_read(tmp_path):
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    runner.start_child, opened = _loading_children(world, 9)
+    read = world.page
+
+    def page(image):
+        if world.now > 5:
+            raise OSError("截圖失敗")
+        return read(image)
+
+    world.page = page
+    with pytest.raises(OSError):
+        runner.run()
+    assert len(opened) == 1 and not opened[0][2].running()
+
+
 @pytest.mark.parametrize("page", ["unknown", "shop"])
 def test_any_other_page_left_open_is_rescued_without_tapping_it(tmp_path, page):
     world = _World(["victory"])
