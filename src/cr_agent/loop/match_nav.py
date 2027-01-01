@@ -33,13 +33,15 @@ PAGE_PATCHES = {
     # 另一款比較大、會左右搖的吊飾，兩個擺動位置各一張。重開遊戲後它還在，不收掉就回不了大廳。
     "ornament_big": ((318, 390, 402, 450),),
     "ornament_big_swung": ((318, 390, 402, 450),),
+    # 徽章升級（對戰勝利、卡牌收藏等級）：藍格底加徽章兩側的青色光。選獎勵的頁底色一樣但沒有光，不能混。
+    "badge_up": ((0, 900, 200, 1130), (185, 440, 240, 560), (480, 440, 535, 560)),
     # 「失去連線，請重新登入」。不按它，重開遊戲就會重新連線。
     "offline": ((112, 568, 216, 602),),
 }
 # 每日任務重置後「對戰」按鈕少了下面兩行字，標題往下移 21 像素。
 MOVED_DOWN = {"lobby": ((0, 21),)}
 # 和寶箱一樣點中間就好的頁。
-LIKE_CHEST = ("ornament", "ornament_open", "ornament_open_purple", "ornament_big", "ornament_big_swung")
+LIKE_CHEST = ("ornament", "ornament_open", "ornament_open_purple", "ornament_big", "ornament_big_swung", "badge_up")
 # 開寶箱：底色隨等級變，地板花紋不變。實機寶箱畫面 0.66 以上，其他畫面最高 0.10。
 CHEST_FLOOR = ((0, 900, 200, 1130), (520, 900, 720, 1130))
 MIN_FLOOR = 0.45

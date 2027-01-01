@@ -89,6 +89,14 @@ def test_chest_is_read_by_floor_pattern_whatever_its_colour():
     assert reader.page(np.full((1280, 720, 3), 90, np.uint8)) == "unknown"
 
 
+def test_choose_a_reward_page_is_not_taken_for_a_badge_page():
+    """兩頁的藍格底一樣，只差徽章兩側的光；點中間可能替人選了獎勵。"""
+    x0, y0, x1, y1 = PAGE_PATCHES["badge_up"][0]
+    image = np.full((1280, 720, 3), (10, 60, 130), np.uint8)
+    image[y0:y1, x0:x1] = cv2.cvtColor(cv2.imread(str(ASSETS / "badge_up_0.png")), cv2.COLOR_BGR2RGB)
+    assert PageReader().page(image) == "unknown"
+
+
 def test_chest_takes_many_taps_and_match_pages_do_not_need_a_player():
     nav = Navigator("battle")
     taps = [nav.step("chest", t, ready=False) for t in range(0, 20)]
