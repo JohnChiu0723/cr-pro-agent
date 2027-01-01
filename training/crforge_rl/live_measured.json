@@ -4,8 +4,8 @@
             "levels": [11, 9, 10, 8, 9, 8, 9, 7], "tower": 9, "king": 9, "evolutions": ["cannon"], "hero": "musketeer",
             "date": "2026-12-31", "source": "deck page before hogclimb15; towers from recordings"},
     "hog_cycle": {"cards": ["hog_rider", "musketeer", "cannon", "skeletons", "ice_spirit", "ice_golem", "fireball", "the_log"],
-            "levels": [11, 9, 10, 9, 10, 9, 9, 9], "tower": 9, "king": 9, "evolutions": ["cannon"], "hero": "musketeer",
-            "date": "2026-12-31", "source": "deck page before hogclimb15; the log is assumed, not read"}
+            "levels": [11, 9, 10, 9, 11, 9, 9, 9], "tower": 10, "king": 10, "evolutions": ["cannon"], "hero": "musketeer",
+            "date": "2027-01-01", "source": "collection page at 14:10; the log is assumed, not read"}
   },
   "items": {
     "recognition errors on": {"want": true, "live": "always", "date": "2026-12-26"},
