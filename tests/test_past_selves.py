@@ -161,3 +161,14 @@ def test_snapshot_from_uncheckpointed_round_is_not_in_pool(tmp_path):
     (tmp_path / "snapshot-0.pt").unlink()
     assert train_ppo._iteration_snapshots(tmp_path, _tracker(tmp_path), 1) == []
     assert train_ppo._iteration_snapshots(tmp_path, _tracker(tmp_path), 2) == [orphan]
+
+
+def test_old_battles_fade(tmp_path):
+    first, = _snapshots(tmp_path, 1)
+    tracker = _tracker(tmp_path)
+    tracker.select([first], 0)
+    tracker.finish_round({"snapshot": {"loss": 2000}})
+    assert tracker.summary()["games"] == train_ppo.PAST_SELF_MEMORY
+    for _ in range(20):
+        tracker.finish_round({"snapshot": {"win": 20}})
+    assert tracker.summary()["win_rate"] > .8

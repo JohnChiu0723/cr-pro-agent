@@ -79,6 +79,17 @@ def test_reference_after_collection_matches_every_tick(anchor, explore, block):
         torch.testing.assert_close(server.cell[server.references], after[1], rtol=1e-3, atol=1e-4)
 
 
+def test_no_pass_is_larger_than_a_block(monkeypatch):
+    # 960 battles used to go into one pass of 30,720 rows, which does not fit on the graphics card.
+    server, sizes = _server(True, None), []
+    streams = _play(server, late=True, number=0)
+    encode = server.anchor.encode_observation
+    monkeypatch.setattr(server.anchor, "encode_observation",
+                        lambda obs, **kw: sizes.append(obs.batch_size) or encode(obs, **kw))
+    server.add_reference(streams, block=8)
+    assert max(sizes) <= 8 and sum(sizes) == ACTORS * ENVS * sum(LENGTHS)
+
+
 def test_late_reference_plays_the_same_battle_with_fewer_network_calls():
     from training.crforge_rl import inference_server
 

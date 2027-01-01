@@ -169,7 +169,10 @@ class PolicyServer:
             if any("taken_up" in seg for seg in segments):
                 raise ValueError("battles taken up again need the reference during collection")
             alike.setdefault(tuple(len(seg["start"]) for seg in segments), []).append(i)
-        for lengths, members in alike.items():
+        # Few enough battles at a time that one segment of each fits in a block.
+        groups = [(lengths, members[i:i + width]) for lengths, members in alike.items()
+                  for width in [max(1, block // max(lengths, default=1))] for i in range(0, len(members), width)]
+        for lengths, members in groups:
             slots = self.references[members]
             state = RecurrentPolicyStateV4(*(table[members] for table in self.reference_before))
             width, first = len(members), 0

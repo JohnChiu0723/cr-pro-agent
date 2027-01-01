@@ -104,6 +104,7 @@ READY_TIMEOUT = 900.0  # seconds for actor JVM + model startup
 COLLECT_TIMEOUT = 4 * 3600.0  # generous per-iteration safety net
 MAX_SNAPSHOTS = 8
 PAST_SELF_CARRYOVER = 5  # Battles ending just after a switch likely started against the previous self.
+PAST_SELF_MEMORY = 200  # Older battles fade: over days the learner outgrows its first results.
 ADAM_EPS = 1e-5
 POLICY_LR_WARMUP_STEPS = 20
 KL_STOP_MULTIPLIER = 1.5
@@ -957,7 +958,7 @@ class _PastSelves:
         counts = self.stats.get(name, {})
         games = sum(counts.values())
         rate = (counts.get("win", 0) + .5 * counts.get("draw", 0) + 1) / (games + 2)
-        return {"name": name, "games": games, "win_rate": rate if name is not None else None}
+        return {"name": name, "games": round(games, 1), "win_rate": rate if name is not None else None}
 
     def _pick(self, snapshots: list[Path], iteration: int) -> Path:
         rng = random.Random(f"{self.seed}:{iteration}")
@@ -984,6 +985,9 @@ class _PastSelves:
             counts = self.stats.setdefault(name, {})
             for outcome in ("win", "loss", "draw"):
                 counts[outcome] = counts.get(outcome, 0) + results.get(outcome, 0)
+            games = sum(counts.values())
+            if games > PAST_SELF_MEMORY:
+                self.stats[name] = {outcome: n * PAST_SELF_MEMORY / games for outcome, n in counts.items()}
         if self.current is not None or self.previous is not None:
             self.rounds_elapsed += 1
 
