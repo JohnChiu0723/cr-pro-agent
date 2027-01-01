@@ -633,6 +633,38 @@ def test_program_is_closed_when_the_person_who_cancelled_starts_playing(tmp_path
     assert theirs and not any(theirs[1:]) and len(opened) == 2
 
 
+def test_a_lost_connection_is_waited_out_however_long_it_takes(tmp_path):
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    runner.start_child, opened = _loading_children(world, 9)
+    read, restarts = world.page, []
+    # 圖示會閃，暗的那幾張看起來就是大廳。
+    world.page = lambda image: "offline" if 4 <= world.now < 1000 and world.now % 4 < 2 else read(image)
+    runner.recover = lambda: restarts.append(world.now)
+    assert runner.run() == "已打完指定場數"
+    assert len(restarts) > auto_battle.MAX_FAILURES and not opened[0][2].running()
+    assert world.now < 1100
+
+
+def test_a_connection_lost_while_searching_is_waited_out(tmp_path):
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    read, tap, tapped_at = world.page, world.tap, []
+    runner.recover = lambda: None
+
+    def tap_while_offline(name):
+        tapped_at.append(world.now)
+        if len(tapped_at) > 1:
+            tap(name)
+
+    runner.tap = tap_while_offline
+    world.page = lambda image: "offline" if len(tapped_at) == 1 and world.now < tapped_at[0] + 300 else read(image)
+    assert runner.run() == "已打完指定場數"
+    assert len(tapped_at) >= 2 and tapped_at[1] - tapped_at[0] >= 300
+
+
 def test_account_name_moving_for_a_moment_is_not_a_new_account(tmp_path):
     world = _World(["victory"])
     runner = _runner(world, tmp_path, 1)
