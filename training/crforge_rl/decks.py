@@ -68,8 +68,9 @@ FOCUS_DECKS: dict[str, FocusDeck] = {
     "hog": FocusDeck(
         ("hog_rider", "skeletons", "cannon", "zap", "fireball", "electro_spirit", "musketeer", "valkyrie"),
         # Read on its deck page on 2026-12-31. Runs before that day used 7, 7, 8, 7, 6, 7, 6, 6 with towers 6 and
-        # king 7, and neither the evolution nor the ability.
-        (11, 9, 10, 8, 9, 8, 9, 7), 9, 9, evolutions=("cannon",), hero="musketeer",
+        # king 7, and neither the evolution nor the ability. On 2027-01-01 the towers and king were 10 and the electro
+        # spirit 9.
+        (11, 9, 10, 8, 9, 9, 9, 7), 10, 10, evolutions=("cannon",), hero="musketeer",
         gaps={-1: .15, 0: .3, 1: .35, 2: .2}, share=.75, low_arena=True, foe_evolutions=(.6, .25, .15),
     ),
     # The deck the account changes to once it has The Log (user, 2026-12-31): Hog 2.6. The skeletons have no

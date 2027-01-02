@@ -129,7 +129,7 @@ def test_the_hog_deck_meets_stronger_opponents():
     sampler.lowest = dict.fromkeys(ACCOUNT_DECK, 1)
     pairs = [sampler.sample_account(random.Random(i), hog.levels, ACCOUNT_DECK, tower=hog.tower, king=hog.king,
                                     gaps=hog.gaps) for i in range(300)]
-    assert hog.slotted and {own.tower for own, _ in pairs} == {9, 10, 11}
+    assert hog.slotted and {own.tower for own, _ in pairs} == {10, 11, 12}
     assert {other.tower - own.tower for own, other in pairs} == {-1, 0, 1, 2}
     assert all(own.king == own.tower for own, _ in pairs)
 
