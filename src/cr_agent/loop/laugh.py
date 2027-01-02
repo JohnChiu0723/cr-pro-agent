@@ -40,6 +40,8 @@ OPENS_BY_S, CLOSES_BY_S = 1.2, 1.2
 MAX_FAILS = 2
 # 選單關不掉時依序點這些地方：按鈕、河中間（不能放兵）、按鈕。還關不掉就放 AI 出牌，不能一直等。
 CLOSE_TAPS = (BUTTON, (360, 541), BUTTON)
+# 剛發完時泡泡按鈕可能還沒恢復原樣；文字按鈕消失這麼久就算關好了。
+CLEAR_S = 0.25
 # 錄影時選單打開後多等一下，讓它的動畫停下來。
 RECORD_S = 0.4
 # 聖水不到這麼多、我方半場又沒有敵人時才發：30 場實戰裡，這時 1 秒內會出牌的機會約 5%，隨便挑時間是 17%。
@@ -122,6 +124,7 @@ class Laugh:
         self._since = self._opened = 0.0
         self._before = None  # 最近一次點開選單前的畫面
         self._close_taps = 0
+        self._clear_since: float | None = None  # 關選單時，從哪一刻起看不到文字按鈕
         self._shots: list[tuple[float, object]] = []
 
     @property
@@ -178,7 +181,7 @@ class Laugh:
             if menu_gone(image):
                 return None
             self._stage = "closing"
-        elif menu_gone(image):
+        elif self._closed(now, image):
             self.log(f"大笑：已發 {self.sent} 次，這次選單開了 {now - self._opened:.2f} 秒")
             self._close_taps = 0
             self._save_shots()
@@ -195,6 +198,14 @@ class Laugh:
         self._rest(now)
         return None
 
+    def _closed(self, now: float, image) -> bool:
+        if words_shown(image):
+            self._clear_since = None
+            return False
+        if self._clear_since is None:
+            self._clear_since = now
+        return button_shown(image) or now - self._clear_since >= CLEAR_S
+
     def _save_shots(self) -> None:
         """在背景存檔，不耽誤下一次判斷。"""
         shots, self._shots = self._shots, []
@@ -205,6 +216,7 @@ class Laugh:
     def _rest(self, now: float) -> None:
         self._due = now + self.rng.uniform(*GAP_S)
         self._stage = "idle"
+        self._clear_since = None
 
     def _failed(self, why: str) -> None:
         self.fails += 1

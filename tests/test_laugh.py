@@ -15,7 +15,7 @@ from cr_agent.exec.humanizer import Humanizer
 from cr_agent.loop import engine as engine_module
 from cr_agent.loop.engine import Engine
 from cr_agent.loop.laugh import (
-    BUBBLE, BUTTON, BUTTON_LOOK_AT, CLOSE_TAPS, COVERED, FIRST_S, GAP_S, MAX_FAILS, Laugh, button_shown, load_face, quiet, words_shown,
+    BUBBLE, BUTTON, BUTTON_LOOK_AT, CLOSE_TAPS, COVERED, FIRST_S, GAP_S, MAX_FAILS, Laugh, button_shown, find_face, load_face, quiet, words_shown,
 )
 from cr_agent.perception.capture import Frame
 from cr_agent.state.schemas import CardSlot, UnitState, play_action, wait_action
@@ -108,6 +108,34 @@ def test_the_button_is_recognised_where_a_real_match_shows_it():
     assert not button_shown(corner("camp"))
     x, y = BUTTON
     assert (real[y - 4:y + 4, x - 4:x + 4].min(axis=-1) < 60).any()  # 點的是泡泡中間的三個點
+
+
+def test_only_the_laugh_is_found_in_a_real_menu():
+    import cv2
+
+    menu = np.full((1280, 720, 3), 90, np.uint8)
+    menu[740:1216, 100:715] = cv2.imread(str(FIXTURES / "emote_menu.png"))[:, :, ::-1]
+    assert words_shown(menu) and not button_shown(menu)
+    x, y = find_face(menu, load_face())
+    assert abs(x - 568) <= 1 and abs(y - 847) <= 1
+    menu[780:890, 510:625] = 90  # 其他七個表情，包含也在笑的國王，都不能當成大笑
+    assert find_face(menu, load_face()) is None
+
+
+def test_cards_come_back_even_if_the_bubble_looks_different_after_a_laugh():
+    laugh, game = sender(), Game()
+    bubble, held = game.bubble, 0.0
+    for step in range(1500):
+        t = step * 0.13
+        if game.laughs and not game.open:
+            game.bubble = None
+            held += 0.13 * laugh.busy
+        spot = laugh.next_tap(t, game.screen(), True)
+        if spot is not None:
+            game.send(Humanizer(random.Random(0)).tap(spot, reaction_s=0.0))
+    assert game.laughs == 1 and len(game.taps) == 2 and held < 0.6 and not laugh.off
+    game.bubble = bubble
+    assert run(laugh, game, start=200.0, seconds=30.0)
 
 
 def test_never_taps_where_training_camp_has_its_leave_button():
