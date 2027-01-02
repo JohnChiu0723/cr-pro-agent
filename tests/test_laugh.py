@@ -15,7 +15,7 @@ from cr_agent.exec.humanizer import Humanizer
 from cr_agent.loop import engine as engine_module
 from cr_agent.loop.engine import Engine
 from cr_agent.loop.laugh import (
-    BUBBLE, BUTTON, BUTTON_LOOK_AT, CLOSE_TAPS, COVERED, FIRST_S, GAP_S, MAX_FAILS, Laugh, button_shown, find_face, load_face, quiet, words_shown,
+    BUBBLE, BUTTON, BUTTON_LOOK_AT, CALM_S, CLOSE_TAPS, COVERED, FIRST_S, GAP_S, MAX_FAILS, Laugh, button_shown, find_face, load_face, quiet, words_shown,
 )
 from cr_agent.perception.capture import Frame
 from cr_agent.state.schemas import CardSlot, UnitState, play_action, wait_action
@@ -68,6 +68,11 @@ class Game:
 
 def sender(face=FACE, **options):
     return Laugh(face, random.Random(1), log=lambda text: None, **options)
+
+
+def ready(laugh):
+    """時間到了，也已經平靜夠久。"""
+    laugh._due, laugh._calm_since = 0.0, -CALM_S
 
 
 def run(laugh, game, start=0.0, seconds=200.0, calm=lambda t: True):
@@ -168,6 +173,12 @@ def test_waits_for_a_calm_moment():
     assert quiet((UnitState("knight", "unit", "enemy", 9.0, 25.0),), 2.0)
 
 
+def test_one_glimpse_without_enemies_is_not_calm():
+    laugh, game = sender(), Game()
+    assert run(laugh, game, calm=lambda t: t % 1.0 < 0.5) == []  # 爆炸蓋住敵人時，會有一瞬間看不到
+    assert run(laugh, game, start=200.0, calm=lambda t: t > 300)[0] >= 300 + CALM_S
+
+
 def test_no_second_tap_when_the_menu_does_not_open():
     laugh, game = sender(), Game(opens=False)
     run(laugh, game)
@@ -183,7 +194,7 @@ def test_a_menu_without_the_laugh_is_closed_and_nothing_else_is_tapped():
 
 def test_the_covered_part_shows_the_screen_from_before():
     laugh, game = sender(), Game()
-    laugh._due = 0.0
+    ready(laugh)
     assert laugh.clear_view(before := game.screen(50), 0.0) is before
     assert laugh.next_tap(0.0, before, True) == BUTTON and laugh.busy
     game.open = True
@@ -198,7 +209,7 @@ def test_the_covered_part_shows_the_screen_from_before():
 
 def test_a_menu_that_opens_late_is_closed_before_any_card():
     laugh, game = sender(), Game(opens=False)
-    laugh._due = 0.0
+    ready(laugh)
     times = run(laugh, game, seconds=3.0)
     assert len(times) == 1 and not laugh.busy
     game.open = game.opens = True
@@ -254,7 +265,7 @@ def battle(monkeypatch):
 def test_cards_wait_until_the_menu_is_gone(battle):
     game, laugh = Game(), sender()
     engine, tick, seen = battle(game, laugh)
-    laugh._due = 1.0
+    ready(laugh)
     tick(1.0)
     assert laugh.busy and game.open
     Policy.plays = True
@@ -273,7 +284,7 @@ def test_cards_wait_until_the_menu_is_gone(battle):
 def test_never_opens_the_menu_in_the_same_tick_as_a_play_or_with_elixir_to_spend(battle):
     game, laugh = Game(), sender()
     engine, tick, _ = battle(game, laugh, elixir=6.0)
-    laugh._due = 0.0
+    ready(laugh)
     tick(1.0)
     assert game.taps == []
     Policy.plays = True
@@ -287,7 +298,7 @@ def test_never_opens_the_menu_in_the_same_tick_as_a_play_or_with_elixir_to_spend
 def test_a_touch_error_only_turns_the_laugh_off(battle):
     game, laugh = Game(broken=True), sender()
     engine, tick, _ = battle(game, laugh)
-    laugh._due = 0.0
+    ready(laugh)
     assert tick(1.0).state.screen == "battle"
     assert laugh.off and not laugh.busy
     game.broken = False

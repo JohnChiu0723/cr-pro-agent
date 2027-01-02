@@ -46,6 +46,8 @@ CLEAR_S = 0.25
 RECORD_S = 0.4
 # 聖水不到這麼多、我方半場又沒有敵人時才發：30 場實戰裡，這時 1 秒內會出牌的機會約 5%，隨便挑時間是 17%。
 LOW_ELIXIR = 3.0
+# 要連續平靜這麼久才算：爆炸蓋住敵人時，辨識會有一瞬間看不到牠們（g523 就在塔被打的時候發了一次）。
+CALM_S = 1.0
 OUR_HALF_Y = 17.0
 
 
@@ -120,6 +122,7 @@ class Laugh:
         self.sent = self.fails = 0
         self.off = False
         self._due: float | None = None
+        self._calm_since: float | None = None
         self._stage = "idle"
         self._since = self._opened = 0.0
         self._before = None  # 最近一次點開選單前的畫面
@@ -148,8 +151,14 @@ class Laugh:
         """這一刻要點哪裡；不用點就回 None。image 是真正的畫面，不是 clear_view 換過的。"""
         if self._due is None:
             self._due = now + self.rng.uniform(*FIRST_S)
+        if not calm:
+            self._calm_since = None
+        elif self._calm_since is None:
+            self._calm_since = now
         if self._stage == "idle":
-            if self.off or now < self._due or not calm or self._close_taps or not button_shown(image):
+            if self.off or now < self._due or self._close_taps:
+                return None
+            if self._calm_since is None or now - self._calm_since < CALM_S or not button_shown(image):
                 return None
             self._stage, self._since, self._opened, self._before = "opening", now, now, image.copy()
             return BUTTON
