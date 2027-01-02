@@ -158,6 +158,10 @@ class Laugh:
             elif waited < RECORD_S:
                 return None
             self.off = True  # 整場只錄一次
+            if menu_gone(image):
+                self._save_shots()
+                self._rest(now)
+                return None
             self._stage = "closing"
         elif self._stage == "opening":
             spot = find_face(image, self.face)

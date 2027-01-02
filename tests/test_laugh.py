@@ -107,6 +107,11 @@ def test_without_a_face_it_records_the_menu_once_and_closes_it(tmp_path):
     assert len(list((tmp_path / "emote").glob("menu_*.png"))) >= 3
 
 
+def test_recording_does_not_tap_again_when_the_menu_did_not_open():
+    laugh, game = sender(None), Game(opens=False)
+    assert len(run(laugh, game)) == 1 and laugh.off and not laugh.busy
+
+
 def test_waits_for_a_calm_moment():
     laugh, game = sender(), Game()
     assert run(laugh, game, calm=lambda t: t > 120)[0] > 120
