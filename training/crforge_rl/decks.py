@@ -69,17 +69,17 @@ FOCUS_DECKS: dict[str, FocusDeck] = {
         ("hog_rider", "skeletons", "cannon", "zap", "fireball", "electro_spirit", "musketeer", "valkyrie"),
         # Read on its deck page on 2026-12-31. Runs before that day used 7, 7, 8, 7, 6, 7, 6, 6 with towers 6 and
         # king 7, and neither the evolution nor the ability. On 2027-01-01 the towers and king were 10 and the electro
-        # spirit 9.
-        (11, 9, 10, 8, 9, 9, 9, 7), 10, 10, evolutions=("cannon",), hero="musketeer",
+        # spirit 9; on 2027-01-02 the skeletons were 11.
+        (11, 11, 10, 8, 9, 9, 9, 7), 10, 10, evolutions=("cannon",), hero="musketeer",
         gaps={-1: .15, 0: .3, 1: .35, 2: .2}, share=.75, low_arena=True, foe_evolutions=(.6, .25, .15),
     ),
     # The deck the account changes to once it has The Log (user, 2026-12-31): Hog 2.6. The skeletons have no
-    # evolution. The Log is assumed to be at 9 until its level can be read. Levels and towers read on 2027-01-01.
+    # evolution. The Log is assumed to be at 9 until its level can be read. Levels and towers read on 2027-01-01, the skeletons' on 2027-01-02.
     # Opponents showed 0, 1 or 2 evolutions in 46, 9 and 5 of 60 matches (hogclimb12 to 14). Some never came up,
     # so the weights here are a little higher.
     "hog_cycle": FocusDeck(
         ("hog_rider", "musketeer", "cannon", "skeletons", "ice_spirit", "ice_golem", "fireball", "the_log"),
-        (11, 9, 10, 9, 11, 9, 9, 9), 10, 10, evolutions=("cannon",), hero="musketeer",
+        (11, 9, 10, 11, 11, 9, 9, 9), 10, 10, evolutions=("cannon",), hero="musketeer",
         gaps={-1: .15, 0: .3, 1: .35, 2: .2}, share=.75, low_arena=True, foe_evolutions=(.6, .25, .15),
     ),
     # The deck before that one with the upgrades known by then, to compare the two against the same opponents.

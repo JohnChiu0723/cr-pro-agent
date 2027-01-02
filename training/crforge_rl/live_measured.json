@@ -1,11 +1,11 @@
 {
   "decks": {
     "hog": {"cards": ["hog_rider", "skeletons", "cannon", "zap", "fireball", "electro_spirit", "musketeer", "valkyrie"],
-            "levels": [11, 9, 10, 8, 9, 9, 9, 7], "tower": 10, "king": 10, "evolutions": ["cannon"], "hero": "musketeer",
-            "date": "2027-01-01", "source": "deck page before hogclimb15; towers, king and electro spirit read on 2027-01-01"},
+            "levels": [11, 11, 10, 8, 9, 9, 9, 7], "tower": 10, "king": 10, "evolutions": ["cannon"], "hero": "musketeer",
+            "date": "2027-01-02", "source": "recordings of hogclimb up to match 518; the fireball's level was seen without its name"},
     "hog_cycle": {"cards": ["hog_rider", "musketeer", "cannon", "skeletons", "ice_spirit", "ice_golem", "fireball", "the_log"],
-            "levels": [11, 9, 10, 9, 11, 9, 9, 9], "tower": 10, "king": 10, "evolutions": ["cannon"], "hero": "musketeer",
-            "date": "2027-01-01", "source": "collection page at 14:10; the log is assumed, not read"}
+            "levels": [11, 9, 10, 11, 11, 9, 9, 9], "tower": 10, "king": 10, "evolutions": ["cannon"], "hero": "musketeer",
+            "date": "2027-01-02", "source": "collection page on 2027-01-01 at 14:10; skeletons from a recording on 2027-01-02; the log is assumed, not read"}
   },
   "items": {
     "recognition errors on": {"want": true, "live": "always", "date": "2026-12-26"},
