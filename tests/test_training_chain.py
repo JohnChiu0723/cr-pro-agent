@@ -325,3 +325,10 @@ def test_normal_win_rates_start_again_when_the_levels_change(tmp_path):
     assert len(c.problems(tmp_path, rows, "old")) == 9
     (tmp_path / "profiles.txt").write_text("0 old\n200 live\n")
     assert c.problems(tmp_path, rows, "live") == [] == c.problems(tmp_path, rows[:250], "live")
+
+
+def test_autostart_is_one_file_that_can_be_taken_away(tmp_path):
+    assert tc.autostart(True, tmp_path).startswith("on")
+    file, = tmp_path.iterdir()
+    assert "training_chain.py" in file.read_text(encoding="mbcs")
+    assert tc.autostart(False, tmp_path).startswith("off") and not list(tmp_path.iterdir())

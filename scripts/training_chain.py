@@ -760,12 +760,27 @@ def clear_orphans():
     stop_script("chain_run.py")
 
 
+def autostart(on, startup=None) -> str:
+    """Start the chain when this Windows account signs in: one small file in its own Startup folder, no administrator needed."""
+    startup = Path(startup or Path(os.environ["APPDATA"]) / "Microsoft/Windows/Start Menu/Programs/Startup")
+    file = startup / "cr-training-chain.cmd"
+    if on:
+        file.write_text(f'@echo off\ncd /d "{ROOT}"\nset PYTHONUTF8=1\nstart "training chain" /min cmd /c ""{sys.executable}" -u scripts\\training_chain.py >> runs\\chain\\chain.log 2>&1"\n', encoding="mbcs")
+    else:
+        file.unlink(missing_ok=True)
+    return f"{'on' if file.is_file() else 'off'}: {file}"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--status", action="store_true")
     parser.add_argument("--retry", action="store_true", help="the cause of a stop is solved: do that step again")
     parser.add_argument("--resume-tests", action="store_true", help="the review is done: try things from the list again")
+    parser.add_argument("--autostart", choices=("on", "off"), help="start by itself after signing in to Windows, or no longer")
     args = parser.parse_args()
+    if args.autostart:
+        print(autostart(args.autostart == "on"))
+        return 0
     sys.stdout.reconfigure(encoding="utf-8", errors="replace")
     if args.status:
         print((CHAIN / "status.md").read_text(encoding="utf-8"))

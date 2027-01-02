@@ -45,6 +45,7 @@
 
 ## 中斷和接續
 - 每做完一步就存 `runs/chain/state.json`。再執行一次 `py -3.12 scripts/training_chain.py` 就從那一步接下去，訓練從最後一輪的存檔接。
+- 登入 Windows 後自動接回：`py -3.12 scripts/training_chain.py --autostart on` 會在自己的「啟動」資料夾放一個小檔案，不需要系統權限。關掉用 `--autostart off`。這是長期設定，使用者同意才開。電腦開機後仍要有人登入。
 - 同時只會有一個在跑。沒人管的舊程式會先關掉。
 - 暫停：建立 `runs/chain/PAUSE`，刪掉就繼續。
 - 存檔只增加，不刪、不覆蓋。硬碟剩不到 5 GB 會停下留言。

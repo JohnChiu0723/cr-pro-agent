@@ -33,7 +33,8 @@ def use_profile(name) -> None:
     gaps, steps = PROFILES[name]
     if name == "old":
         return
-    FOCUS_DECKS["hog_cycle"] = replace(FOCUS_DECKS["hog_cycle"], gaps=gaps)
+    for deck in ("hog", "hog_cycle"):
+        FOCUS_DECKS[deck] = replace(FOCUS_DECKS[deck], gaps=gaps)
     before = LevelSampler.sample_account
 
     def sample_account(self, rng, own_levels, other_rows, **more):
