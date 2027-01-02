@@ -41,6 +41,7 @@ CHILD_BOOT = (
 RESTING = ("lobby", "trophy_road", "battle_result")
 CLOSABLE = ("chest", "news")
 SETTLED_S, RESCUE_S = 8.0, 180.0
+RELEASE_S = 10.0  # 停在不認得的畫面這麼久，就再送一次「放開」
 # 出牌程式載入模型要 7 到 10 秒，和等大廳安靜同時進行；大廳先穩定這麼久才開始載入。
 PREPARE_S = 1.0
 BLINK_S = 5.0  # 斷線圖示會閃，這麼久沒看到才算連上了。
@@ -238,8 +239,9 @@ class AutoBattle:
                  clock=time.monotonic, sleep=time.sleep, emergency=lambda: False, save=None,
                  recover=None, record=None, frame_s=1.0, memory=lambda: (1e9, 1e9, 1e9),
                  idle_s: float = 0.0, start_now: bool = False, player_active=lambda: False,
-                 check=lambda run_dir: None) -> None:
+                 check=lambda run_dir: None, release=lambda: None) -> None:
         self.check = check
+        self.release = release
         self.reader, self.navigator = reader, navigator
         self.grab, self.tap, self.screen_state = grab, tap, screen_state
         self.start_child, self.out = start_child, Path(out)
@@ -378,6 +380,7 @@ class AutoBattle:
         settled = self.idle_s if somebody else min(SETTLED_S, self.idle_s)
         print(f"大廳安靜 {settled:.0f} 秒就開打；有人在換頁就等滿 {self.idle_s / 60:g} 分鐘。", flush=True)
         since, resting, lost, need, rescues = None, None, None, settled, 0
+        released = False
         end = self.clock() + timeout_s
         while self.clock() < end:
             if self.emergency():
@@ -417,6 +420,11 @@ class AutoBattle:
                     print("畫面被換過，可能有人在用遊戲，等久一點。", flush=True)
                 since = None
                 lost = now if lost is None or page == "battle" or self.player_active() else lost
+                if page == "unknown" and not released and now - lost >= RELEASE_S:
+                    # 上一下的「放開」偶爾沒送到，按鈕會一直停在按住的樣子。只放開，不點任何東西。
+                    released = True
+                    print("停在不認得的畫面，再送一次放開。", flush=True)
+                    self.release()
                 if now - lost >= RESCUE_S and self.recover is not None:
                     if rescues >= MAX_FAILURES:
                         raise StopRun(f"重開遊戲 {rescues} 次，還是回不到大廳")
@@ -653,6 +661,12 @@ def main(argv=None) -> int:
             time.sleep(0.08)
             mumu.touch_up()
 
+        def release():
+            try:
+                mumu.touch_up()
+            except MumuError as error:
+                print(f"放開沒有成功：{error}", flush=True)
+
         def start_child(run_dir):
             command = child_command(start.play_command("live"), run_dir, args.training, args.policy_device,
                                     args.weights, args.deck, args.evolutions, args.full_view, args.lead_tower_up,
@@ -671,6 +685,7 @@ def main(argv=None) -> int:
             record=None if args.no_frames else record, frame_s=args.frame_seconds,
             idle_s=0.0 if args.mode == "friend" else args.idle_minutes * 60,
             start_now=args.start_now, check=reading_problem, player_active=player_active,
+            release=release,
             memory=(lambda: (*free_memory_gb()[:2], float("inf"))) if args.cpu else free_memory_gb,
         )
         reason = runner.run()

@@ -563,6 +563,32 @@ def test_any_other_page_left_open_is_rescued_without_tapping_it(tmp_path, page):
     assert len(rescued_at) == 1 and 170 <= rescued_at[0] <= 200
 
 
+def test_a_button_left_pressed_is_released_without_restarting(tmp_path):
+    """2027-01-02 第 590 場：結算頁的「確定」一直停在按住的樣子，等 3 分鐘才重開遊戲。"""
+    world = _World(["victory"])
+    world.page_name = "unknown"
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    released_at = []
+    runner.release = lambda: (released_at.append(world.now), setattr(world, "page_name", "lobby"))
+    runner.recover = lambda: pytest.fail("不該重開遊戲")
+    assert runner.run() == "已打完指定場數"
+    assert len(released_at) == 1 and 10 <= released_at[0] <= 20
+
+
+def test_nothing_is_released_while_somebody_is_using_the_game(tmp_path):
+    world = _World(["victory"])
+    world.page_name = "unknown"
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    runner.player_active = lambda: world.now < 1000
+    released_at = []
+    runner.release = lambda: (released_at.append(world.now), setattr(world, "page_name", "lobby"))
+    runner.recover = lambda: pytest.fail("不該重開遊戲")
+    assert runner.run() == "已打完指定場數"
+    assert len(released_at) == 1 and released_at[0] >= 1000
+
+
 @pytest.mark.parametrize("page,target", [("chest", "chest"), ("news", "news_close")])
 @pytest.mark.parametrize("busy_until,opens", [(0, (8, 20)), (500, (508, 520))])
 def test_known_page_over_the_lobby_is_closed_when_nobody_is_there(tmp_path, busy_until, opens, page, target):
