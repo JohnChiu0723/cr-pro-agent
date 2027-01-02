@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import random
+import threading
 from types import SimpleNamespace
 
 import numpy as np
@@ -13,7 +14,7 @@ from cr_agent.exec.humanizer import Humanizer
 from cr_agent.loop import engine as engine_module
 from cr_agent.loop.engine import Engine
 from cr_agent.loop.laugh import (
-    BUTTON, COVERED, FIRST_S, GAP_S, MAX_CLOSE_TAPS, MAX_FAILS, Laugh, load_face, quiet, words_shown,
+    BUBBLE, BUTTON, CLOSE_TAPS, COVERED, FIRST_S, GAP_S, MAX_FAILS, Laugh, button_shown, load_face, quiet, words_shown,
 )
 from cr_agent.perception.capture import Frame
 from cr_agent.state.schemas import CardSlot, UnitState, play_action, wait_action
@@ -28,7 +29,10 @@ FACE = np.random.default_rng(3).integers(0, 255, (60, 70, 3), np.uint8)
 class Game:
     """會打開、關上選單的假遊戲；兼當觸控。"""
 
-    def __init__(self, opens=True, face=True, broken=False, closes=True):
+    def __init__(self, opens=True, face=True, broken=False, closes=True, camp=False):
+        import cv2
+
+        self.bubble = None if camp else cv2.imread(str(BUBBLE))[:, :, ::-1]
         self.opens, self.face, self.broken, self.closes = opens, face, broken, closes
         self.open, self.taps, self.laughs, self.cards_hit = False, [], 0, 0
 
@@ -53,11 +57,15 @@ class Game:
             if self.face:
                 x, y = LAUGH_AT[0] - 35, LAUGH_AT[1] - 30
                 image[y:y + 60, x:x + 70] = FACE
+        elif self.bubble is not None:
+            high, wide = self.bubble.shape[:2]
+            x, y = BUTTON[0] - wide // 2, BUTTON[1] - high // 2
+            image[y:y + high, x:x + wide] = self.bubble
         return image
 
 
-def sender():
-    return Laugh(FACE, random.Random(1), log=lambda text: None)
+def sender(face=FACE, **options):
+    return Laugh(face, random.Random(1), log=lambda text: None, **options)
 
 
 def run(laugh, game, start=0.0, seconds=200.0, calm=lambda t: True):
@@ -80,6 +88,23 @@ def test_laughs_at_random_times_with_two_taps_each():
     gaps = np.diff(times[::2])
     assert (gaps >= GAP_S[0]).all() and (gaps <= GAP_S[1] + 1).all() and np.ptp(gaps) > 1
     assert not game.open and not laugh.busy
+
+
+def test_never_taps_where_training_camp_has_its_leave_button():
+    laugh, game = sender(), Game(camp=True)
+    assert not button_shown(game.screen())
+    assert run(laugh, game) == []
+
+
+def test_without_a_face_it_records_the_menu_once_and_closes_it(tmp_path):
+    laugh, game = sender(None, record_to=tmp_path / "emote"), Game()
+    times = run(laugh, game)
+    assert len(times) == 2 and not game.open and not laugh.busy and game.laughs == 0
+    assert times[1] - times[0] < 1.0
+    for thread in threading.enumerate():
+        if thread is not threading.main_thread() and not thread.daemon:
+            thread.join(5)
+    assert len(list((tmp_path / "emote").glob("menu_*.png"))) >= 3
 
 
 def test_waits_for_a_calm_moment():
@@ -113,8 +138,8 @@ def test_the_covered_part_shows_the_screen_from_before():
     seen = laugh.clear_view(now, 0.1)
     assert words_shown(now) and not words_shown(seen)
     for left, top, right, bottom in COVERED:
-        assert (seen[top:bottom, left:right] == 50).all()
-    assert (seen[1220:] == 120).all() and (seen[:700] == 120).all() and (seen[1100:, :120] == 120).all()
+        assert (seen[top:bottom, left:right] == before[top:bottom, left:right]).all()
+    assert (seen[1220:] == 120).all() and (seen[:700] == 120).all() and (seen[1140:, :120] == 120).all()
     assert (now[1000, 50] == 120).all()
 
 
@@ -134,7 +159,7 @@ def test_a_menu_that_opens_late_is_closed_before_any_card():
 def test_a_menu_that_never_closes_does_not_block_cards_forever():
     laugh, game = sender(), Game(face=False, closes=False)
     times = run(laugh, game, seconds=120)
-    assert len(times) == 1 + MAX_CLOSE_TAPS and laugh.off and not laugh.busy
+    assert len(times) == 1 + len(CLOSE_TAPS) and laugh.off and not laugh.busy
     laugh.clear_view(game.screen(), 121.0)
     assert not laugh.busy
 
@@ -219,12 +244,11 @@ def test_a_touch_error_only_turns_the_laugh_off(battle):
     assert not laugh.off
 
 
-def test_off_unless_asked_for(tmp_path, capsys, monkeypatch):
+def test_off_unless_asked_for(tmp_path):
     base = ["py", "scripts/run_live.py", "--metrics-log", "x"]
     assert "--laugh" not in child_command(base, tmp_path)
     assert child_command(base, tmp_path, laugh=True).count("--laugh") == 1
     assert not build_parser().parse_args([]).laugh and build_parser().parse_args(["--laugh"]).laugh
     assert laugh_sender(False) is None
     assert load_face(tmp_path / "none.png") is None
-    monkeypatch.setattr("cr_agent.loop.laugh.load_face", lambda: None)
-    assert laugh_sender(True) is None and "找不到樣板" in capsys.readouterr().out
+    assert laugh_sender(True, tmp_path).record_to == tmp_path

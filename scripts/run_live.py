@@ -56,18 +56,15 @@ def build_driver(kind: str, arena, host: str, port: int, window_title: str, adb_
     return SendInputDriver(window_title, arena.viewport_crop)
 
 
-def laugh_sender(wanted: bool):
-    """--laugh 才有。缺樣板時照常對戰，只是不發。"""
+def laugh_sender(wanted: bool, record_to: Path | None = None):
+    """--laugh 才有。還沒有大笑的樣板時，只打開一次選單錄下來，不發。"""
     if not wanted:
         return None
-    from cr_agent.loop.laugh import FACE, Laugh, load_face
+    from cr_agent.loop.laugh import Laugh, load_face
 
     face = load_face()
-    if face is None:
-        print(f"大笑：找不到樣板 {FACE}，這次不發", flush=True)
-        return None
-    print("大笑：開", flush=True)
-    return Laugh(face)
+    print("大笑：開" if face is not None else f"大笑：還沒有樣板，這場只錄一次選單到 {record_to}，不發", flush=True)
+    return Laugh(face, record_to=record_to)
 
 
 def release_all(driver) -> None:
@@ -1044,7 +1041,8 @@ def _run(args, mumu) -> int:
         own_deck=deck or hand_reader.deck,
         detector=load_detector(args.detector, args.detector_conf, args.extra_detector),
         full_view=sees_all(resolve_firstlight_path(root, args), args),
-        laugh=laugh_sender(live and getattr(args, "laugh", False)),
+        laugh=laugh_sender(live and getattr(args, "laugh", False),
+                           (Path(args.decision_trace).parent if args.decision_trace else root / "runs") / "emote"),
     )
     if decision_trace.path is not None:
         def trace_execution_failure(state, action, gesture, driver_called: bool, error: Exception) -> None:
