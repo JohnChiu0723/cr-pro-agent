@@ -755,7 +755,7 @@ def clear_orphans():
     """
     if running("long.sh"):
         return
-    for script in ("after_exam.sh", "easier.sh", "go.sh", "go_easier.sh", "run_decks.py", "run_easier.py"):
+    for script in ("after_exam.sh", "easier.sh", "go.sh", "go_easier.sh", "run_decks.py", "run_easier.py", "go.py", "scene.py"):
         stop_script(script)
     stop_script("chain_run.py")
 

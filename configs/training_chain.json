@@ -15,6 +15,7 @@
      "steps": [{"kind": "seeker", "name": "train1", "rounds": 55}, {"kind": "versus", "name": "look1", "pairs": 700, "stop_below_itself": 5},
                {"kind": "seeker", "name": "train2", "rounds": 110}, {"kind": "versus", "name": "look2", "pairs": 700}],
      "decide": "versus", "adopt": {"extra": ["--guest", "{out}/seeker/policy.pt", "0.15"]}},
+    {"id": "hog_defence", "title": "擋野豬騎士", "kind": "test", "why": "實機 541 場：每場走過來 0.66 次，平均每場掉 0.124 座塔", "pass_line": "模擬像實機（差 25% 以內），而且換掉第一張的勝率多 2 個百分點以上、95% 下緣大於 0、少掉 0.04 座塔以上（runs/verify/scene/standard.md）", "hours": 3.5, "steps": [{"kind": "run", "name": "scene", "cmd": ["py", "-3.12", "-u", "runs/verify/scene/go.py", "{version}", "{out}"], "done": "{out}/done"}], "decide": ["py", "-3.12", "runs/verify/scene/go.py", "decide", "{out}"], "adopt": {"extra": ["--practise", "hog_rider", "0.3"]}},
     {"id": "after_spending", "title": "剛花完聖水就被大牌攻擊", "kind": "test", "blocked_by": "要先寫能在模擬裡重現的局面", "steps": [],
      "why": "實機弱點表第一名：贏 40%，沒遇到時 62%", "pass_line": "重現後再寫", "hours": null},
     {"id": "late_defence", "title": "防守太晚，或有聖水卻沒防守", "kind": "test", "blocked_by": "要先寫能在模擬裡重現的局面", "steps": [],

@@ -1,5 +1,8 @@
 """chain_run.py train|seeker|exam|signal <arguments of that program> : one step of scripts/training_chain.py.
 
+"--practise <card> <share>" among the arguments of a training gives that share of its matches an opponent who carries
+the card, on top of those who carry it anyway (at most 0.3 in all).
+
 CHAIN_PROFILE names the levels that the opponents have in the battles at our own levels. They change only for this
 process and the workers it starts, so that training and exams can differ. Runs below normal priority.
 """
@@ -15,10 +18,16 @@ os.chdir(ROOT)
 MODE = os.environ.get("CHAIN_MODE") or (sys.argv[1] if len(sys.argv) > 1 else "")
 if __name__ == "__main__":
     os.environ["CHAIN_MODE"] = MODE
+    wanted = []
+    while "--practise" in sys.argv:
+        at = sys.argv.index("--practise")
+        wanted.append(":".join(sys.argv[at + 1:at + 3]))
+        del sys.argv[at:at + 3]
+    os.environ["CHAIN_PRACTISE"] = " ".join(wanted)
 sys.path[:0] = [str(ROOT), str(ROOT / "src"), str(ROOT / "runs/verify/hog_cycle"), str(ROOT / "runs/verify/grad_noise")]
 
 from training.crforge_rl import rollout  # noqa: E402
-from training.crforge_rl.decks import FOCUS_DECKS  # noqa: E402
+from training.crforge_rl.decks import FOCUS_DECKS, LIVE_CARDS, LivePool  # noqa: E402
 from training.crforge_rl.live_conditions import MAX_LEVEL, LevelSampler, Levels, _clamp  # noqa: E402
 
 # Weights of the opponent's towers being so many levels above ours, and of each of its cards being so far from its towers.
@@ -65,9 +74,32 @@ def patch_matches() -> None:
     rollout._new_game, rollout.Match.reset = drawn, begun
 
 
+def practise(wanted, live_decks=.7) -> None:
+    """More of the opponents who carry a card that the AI loses to. Nothing is said about how to answer it."""
+    shares = [(card, float(share) / live_decks) for card, share in wanted]
+    if not shares:
+        return
+    assert sum(share for _, share in shares) <= .3 / live_decks + 1e-9, shares
+    assert all(card in LIVE_CARDS for card, _ in shares), shares
+    plain = LivePool.sample
+
+    def sample(self, rng, counts=None):
+        roll, deck = rng.random(), plain(self, rng, counts)
+        for card, share in shares:
+            if 0 <= roll < share:
+                while card not in deck:
+                    deck = plain(self, rng, counts)
+                break
+            roll -= share
+        return deck
+
+    LivePool.sample = sample
+
+
 use_profile(os.environ.get("CHAIN_PROFILE") or "old")
 if MODE in ("train", "seeker", "signal"):
     patch_matches()
+    practise([one.split(":") for one in os.environ.get("CHAIN_PRACTISE", "").split()])
 elif MODE in ("exam", "versus"):
     import run as exam  # noqa: F401  Counts, and "plain" versions.
     if MODE == "versus":  # Several opponents of one frozen version, see runs/verify/seeker.
