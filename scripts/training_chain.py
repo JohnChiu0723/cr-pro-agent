@@ -457,9 +457,9 @@ class Chain:
     def weakest(self):
         """Tell once what the newest live matches show; a cause has to be made in the simulator before it can be practised."""
         found = read(LIVE / "training.json") or {}
-        likely = [w for w in found.get("weaknesses", ()) if w.get("confidence") in ("確定有關", "可能有關")]
+        likely = [w for w in found.get("weaknesses", ()) if w.get("confidence") in ("確定有關", "可能有關") and (w.get("loses") or 0) > 0]
         if likely:
-            top = max(likely, key=lambda w: w.get("loses") or 0)
+            top = max(likely, key=lambda w: w["loses"])
             self.tell(f"實機最明顯的弱點：{top['name']}，少贏 {100 * top['loses']:.0f} 個百分點（{top['confidence']}，不等於造成）。要先寫出能重現的局面才能練", once=f"weak-{top['id']}-{top['confidence']}")
 
     def fits(self, item) -> bool:

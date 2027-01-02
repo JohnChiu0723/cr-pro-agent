@@ -158,7 +158,7 @@ def test_a_formal_pass_becomes_the_version_to_beat(chain, tmp_path):
 def test_an_offer_waits_for_the_live_trial_and_the_weakness_is_told_once(chain, tmp_path):
     c = chain()
     tc.write(tmp_path / "live/trial.json", {"state": "compare"})
-    tc.write(tmp_path / "live/training.json", {"weaknesses": [{"id": "a", "name": "甲", "loses": .2, "confidence": "可能有關"}, {"id": "b", "name": "乙", "loses": .3, "confidence": "還不確定"}]})
+    tc.write(tmp_path / "live/training.json", {"weaknesses": [{"id": "c", "name": "丙", "confidence": "確定有關"}, {"id": "d", "name": "丁", "loses": -.1, "confidence": "確定有關"}, {"id": "a", "name": "甲", "loses": .2, "confidence": "可能有關"}, {"id": "b", "name": "乙", "loses": .3, "confidence": "還不確定"}]})
     c.state["offer"] = {"sha256": "x"}
     c.turn()
     c.weakest()
