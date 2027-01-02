@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import math
 import sys
 import tempfile
 import unittest
 from pathlib import Path
+from unittest.mock import patch
 
 ROOT = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(ROOT / "src"))
@@ -242,22 +244,97 @@ class PolicyTests(unittest.TestCase):
         if not torch.cuda.is_available():
             self.skipTest("沒有 CUDA")
         for index in range(3):
-            self.hog.choose(_state(elapsed_s=11.0 + index * 0.05))
+            self.hog.choose(_state(elapsed_s=11.0 + index * 0.25))
+        steps = self.hog.policy_steps
         samples = []
         for index in range(8):
             started = torch.cuda.Event(enable_timing=True)
             finished = torch.cuda.Event(enable_timing=True)
             started.record()
-            self.hog.choose(_state(elapsed_s=12.0 + index * 0.05))
+            self.hog.choose(_state(elapsed_s=12.0 + index * 0.25))
             finished.record()
             torch.cuda.synchronize()
             samples.append(started.elapsed_time(finished))
+        self.assertEqual(self.hog.policy_steps, steps + len(samples))
         samples.sort()
         median = samples[len(samples) // 2]
         # Eager V4 is ~40 ms. The captured CUDA graph plus host packing lands
         # around 6 ms on this 4070, which still leaves the 11.5+7.7+5.45 ms
         # perception stack inside a 30 FPS frame. 8 ms fails a graph miss.
         self.assertLess(median, 8.0, f"FirstLight 前向中位數 {median:.2f} ms")
+
+
+class GateTraceTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        import torch
+
+        if not all((WEIGHTS / name).is_file() for name in ("hog26.pt", "catalog_bundle.pt")):
+            raise unittest.SkipTest("需要 models/firstlight 權重")
+        previous_threads = torch.get_num_threads()
+        torch.set_num_threads(1)
+        cls.addClassCleanup(torch.set_num_threads, previous_threads)
+        cls.policy = FirstLightPolicy.load(str(WEIGHTS / "hog26.pt"), device="cpu")
+
+    def test_eager_trace_uses_same_forward_and_masked_gate_softmax(self):
+        import torch
+
+        policy = self.policy
+        net = policy.net
+        for state, expected_gate_play_prob in (
+            (_state(), 0.75),
+            (_state(hand=_hand()), 0.0),
+        ):
+            with self.subTest(play_probability=expected_gate_play_prob):
+                policy._reset_memory()
+                policy.trace_enabled = False
+                policy.last_trace = {}
+                with patch.object(net.gate_head, "forward", return_value=torch.tensor([[0.0, math.log(3)]])):
+                    with patch.object(net, "forward", wraps=net.forward) as forward:
+                        untraced = policy.choose(state)
+                        self.assertEqual(forward.call_count, 1)
+                        self.assertEqual(policy.last_trace, {})
+                        policy._reset_memory()
+                        policy.trace_enabled = True
+                        self.addCleanup(setattr, policy, "trace_enabled", False)
+                        traced = policy.choose(state)
+                        self.assertEqual(forward.call_count, 2)
+                self.assertEqual(traced, untraced)
+                self.assertEqual(policy.last_trace["backend"], "cpu")
+                self.assertAlmostEqual(policy.last_trace["gate_play_prob"], expected_gate_play_prob, delta=1e-7)
+                self.assertIsNone(policy.last_trace["gate_play_prob_reason"])
+                self.assertEqual(policy.choose(_state(elapsed_s=state.elapsed_s + 0.01)).reason, "policy_clock")
+                self.assertFalse(policy.last_trace["inferred"])
+                self.assertNotIn("gate_play_prob", policy.last_trace)
+
+    def test_sampled_gate_trace_uses_the_sampling_temperature(self):
+        import torch
+
+        policy = self.policy
+        policy._reset_memory()
+        policy.trace_enabled = True
+        policy.temperature = 0.5
+        self.addCleanup(setattr, policy, "temperature", 0.0)
+        self.addCleanup(setattr, policy, "trace_enabled", False)
+        with torch.random.fork_rng(devices=[]), patch.object(
+            policy.net.gate_head, "forward", return_value=torch.tensor([[math.log(3), 0.0]])
+        ):
+            policy.choose(_state())
+        self.assertAlmostEqual(policy.last_trace["gate_play_prob"], 0.1)
+
+    def test_graph_without_gate_play_probability_reports_null_and_reason(self):
+        import torch
+
+        policy = self.policy
+        policy._reset_memory()
+        with torch.inference_mode():
+            batch, plan = policy.adapter.encode(_state())
+            output = policy.net.act(batch, policy._recurrent, validate=False)
+        self.assertIsNone(getattr(output, "gate_play_prob", None))
+        with patch.object(policy, "_last_backend", "cuda_graph"):
+            trace = policy._decision_trace(batch, output, policy.adapter.command_from(output, plan))
+        self.assertIsNone(trace["gate_play_prob"])
+        self.assertEqual(trace["gate_play_prob_reason"], "cuda_graph_not_captured")
 
 
 class ReplayImportTests(unittest.TestCase):

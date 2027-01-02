@@ -31,6 +31,8 @@ class Detection:
 
 # 實機預設。手牌與聖水條在這個門檻以下常被看成士兵。
 DEFAULT_CONFIDENCE = 0.50
+# 信心在這個數字和門檻之間的框另外放在 faint：頭上有等級牌、確定那裡有單位時才拿來用。
+FAINT_CONFIDENCE = 0.10
 # 每次重走 ultralytics predict() 在這台 4070 上大約 20ms。固定 720×1280 的 FP16 forward
 # 收成 CUDA graph 之後，imgsz 640 的整段 detect 實測平均約 6ms。
 LIVE_IMGSZ = 640
@@ -282,21 +284,25 @@ class YOLODetector(Detector):
         threshold: float = DEFAULT_CONFIDENCE,
         device: int | str = 0,
         half: bool = True,
-        imgsz: int = 640,
+        imgsz: int | None = None,
     ) -> None:
         self.weights_path = weights_path
         self.engine_path = weights_path
         self.classes = classes
         self.threshold = threshold
+        self.faint: list[Detection] = []
         self.device = device
         self.half = half
-        self.imgsz = imgsz
+        # 沒指定就用權重訓練時的尺寸，讀不到才用 LIVE_IMGSZ。
+        self.imgsz = LIVE_IMGSZ if imgsz is None else int(imgsz)
+        self._imgsz_fixed = imgsz is not None
         self._model = None
         self._graphs_enabled = False
         self._graph = None
         self._graph_key = None
         self._static_in = None
         self._static_out = None
+        self._cpu_session = None  # False 代表試過、用不了
 
     def inference_settings(self) -> tuple[object, bool]:
         # .pt 強制 RTX 上的 PyTorch CUDA FP16，避免落到 CPU onnx。
@@ -323,11 +329,15 @@ class YOLODetector(Detector):
                 model.fuse()
             except Exception:
                 pass
+        if not self._imgsz_fixed:
+            trained = (getattr(model, "overrides", None) or {}).get("imgsz")
+            if isinstance(trained, int) and trained > 0:
+                self.imgsz = trained
         self._model = model
         self._warm_predictor()
 
     def _warm_predictor(self) -> None:
-        """第一次 predict 會建 predictor，順便把 LIVE_IMGSZ 的 cuDNN kernel 暖好。"""
+        """第一次 predict 會建 predictor，順便把 self.imgsz 的 cuDNN kernel 暖好。"""
         import numpy as np
 
         try:
@@ -412,7 +422,7 @@ class YOLODetector(Detector):
         device, half = self.inference_settings()
         kwargs = {
             "source": bgr,
-            "conf": self.threshold,
+            "conf": min(self.threshold, FAINT_CONFIDENCE),
             "verbose": False,
             "device": device,
             "half": half,
@@ -437,9 +447,9 @@ class YOLODetector(Detector):
         )
 
     def _reuse_predict(self, predictor, bgr):
-        predictor.args.imgsz = LIVE_IMGSZ
-        predictor.imgsz = [LIVE_IMGSZ, LIVE_IMGSZ]
-        predictor.args.conf = self.threshold
+        predictor.args.imgsz = self.imgsz
+        predictor.imgsz = [self.imgsz, self.imgsz]
+        predictor.args.conf = min(self.threshold, FAINT_CONFIDENCE)
         predictor.args.agnostic_nms = True
         predictor.batch = (["frame"], [bgr], [""])
         tensor = predictor.preprocess([bgr])
@@ -447,7 +457,9 @@ class YOLODetector(Detector):
         return predictor.postprocess(preds, tensor, [bgr])
 
     def _forward(self, predictor, tensor):
-        if not self._graphs_enabled or not getattr(tensor, "is_cuda", False):
+        if not getattr(tensor, "is_cuda", False):
+            return self._forward_on_cpu(predictor, tensor)
+        if not self._graphs_enabled:
             return predictor.inference(tensor)
         key = (tuple(int(v) for v in tensor.shape), str(tensor.dtype), str(tensor.device))
         if self._graph_key != key:
@@ -463,6 +475,25 @@ class YOLODetector(Detector):
             self._reuse_error = exc
             return predictor.inference(tensor)
         return self._static_out
+
+    def _forward_on_cpu(self, predictor, tensor):
+        import os
+
+        weights = str(self.weights_path)
+        if self._cpu_session is None:
+            self._cpu_session = False
+            if weights.lower().endswith(".pt") and os.path.isfile(weights):
+                try:
+                    from cr_agent.perception.cpu_onnx import CpuSession
+
+                    self._cpu_session = CpuSession(weights, tuple(tensor.shape))
+                except Exception as exc:
+                    # 少了套件或轉檔失敗時照舊用 PyTorch，只是比較慢。
+                    self._reuse_error = exc
+                    print(f"偵測模型沒辦法改用 ONNX Runtime，照舊用 PyTorch：{exc}", flush=True)
+        if self._cpu_session and self._cpu_session.shape == tuple(tensor.shape):
+            return self._cpu_session(tensor)
+        return predictor.inference(tensor)
 
     def _capture_graph(self, predictor, tensor) -> None:
         import torch
@@ -526,6 +557,7 @@ class YOLODetector(Detector):
     def detect(self, frame) -> list[Detection]:
         if self._model is None:
             self.load()
+        self.faint = []
         image = getattr(frame, "image", frame)
         if image is None:
             return []
@@ -551,13 +583,72 @@ class YOLODetector(Detector):
         names = getattr(self._model, "names", None) or getattr(result, "names", None)
         specs = specs_from_names(names) if names else list(self.classes)
         rows = self._rows_from_boxes(getattr(result, "boxes", None))
-        found = suppress_overlaps(decode_yolo(rows, specs, threshold=self.threshold))
+        found = suppress_overlaps(decode_yolo(rows, specs, threshold=min(self.threshold, FAINT_CONFIDENCE)))
         full_h, full_w = bgr.shape[:2]
-        return [self._remap_to_frame(det, origin, full_w, full_h) for det in found]
+        found = [self._remap_to_frame(det, origin, full_w, full_h) for det in found]
+        self.faint = [det for det in found if det.confidence < self.threshold]
+        return [det for det in found if det.confidence >= self.threshold]
 
 
 class TensorRTDetector(YOLODetector):
     """舊名稱。engine、onnx、pt 都走 ultralytics，不再自己綁 TensorRT。"""
+
+
+class SupplementedDetector(Detector):
+    """原模型照舊認它學過的卡，補充模型只負責原模型沒學過的卡。
+
+    兩者框到同一個東西時留信心高的：原模型遇到沒學過的單位會硬認成長得像的卡，
+    補充模型偶爾也會把騎士這類舊單位看成新卡。
+    """
+
+    def __init__(self, base: YOLODetector, extra: YOLODetector) -> None:
+        self.base, self.extra = base, extra
+        self.new_names: frozenset[str] = frozenset()
+        self._pool = None
+
+    @property
+    def imgsz(self) -> int:
+        return self.base.imgsz
+
+    def load(self) -> None:
+        self.base.load()
+        self.extra.load()
+        known, wider = ({_split_name(raw, False)[0] for raw in _ordered_names(d._model.names)}
+                        for d in (self.base, self.extra))
+        self.new_names = frozenset(wider - known)
+        if not self.new_names:
+            raise ValueError(f"補充權重沒有新的卡：{self.extra.weights_path}")
+        if self.base.inference_settings()[0] == "cpu":
+            # 用處理器時兩個模型各約 120 ms，同時跑才不會把反應拖慢一倍。
+            from concurrent.futures import ThreadPoolExecutor
+
+            self._pool = ThreadPoolExecutor(1, thread_name_prefix="extra-detector")
+
+    def detect(self, frame) -> list[Detection]:
+        if not self.new_names:
+            self.load()
+        if self._pool is None:
+            extra, found = self.extra.detect(frame), self.base.detect(frame)
+        else:
+            pending = self._pool.submit(self.extra.detect, frame)
+            found = self.base.detect(frame)
+            extra = pending.result()
+        self.faint = sorted(
+            [*getattr(self.base, "faint", ()),
+             *(d for d in getattr(self.extra, "faint", ()) if d.name in self.new_names)],
+            key=lambda d: d.confidence, reverse=True,
+        )
+        added = [d for d in extra if d.name in self.new_names]
+        added = [new for new in added
+                 if all(d.confidence < new.confidence for d in found if _covered(d.bbox, new.bbox))]
+        return added + [d for d in found if not any(_covered(d.bbox, new.bbox) for new in added)]
+
+
+def _covered(a, b) -> bool:
+    """較小的框有六成以上落在另一個框裡。大小差很多的重複框，IoU 看不出來。"""
+    width = min(a[0] + a[2], b[0] + b[2]) - max(a[0], b[0])
+    height = min(a[1] + a[3], b[1] + b[3]) - max(a[1], b[1])
+    return width > 0 and height > 0 and width * height >= 0.6 * min(a[2] * a[3], b[2] * b[3])
 
 
 BAR_FOOT_OFFSET_PX = 16.0

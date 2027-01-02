@@ -1,0 +1,57 @@
+{
+  "decks": {
+    "hog": {"cards": ["hog_rider", "skeletons", "cannon", "zap", "fireball", "electro_spirit", "musketeer", "valkyrie"],
+            "levels": [11, 11, 10, 8, 10, 9, 9, 7], "tower": 10, "king": 10, "evolutions": ["cannon"], "hero": "musketeer",
+            "date": "2027-01-02", "source": "the deck page in the game at 15:40, before match 627"},
+    "hog_cycle": {"cards": ["hog_rider", "musketeer", "cannon", "skeletons", "ice_spirit", "ice_golem", "fireball", "the_log"],
+            "levels": [11, 9, 10, 11, 11, 9, 10, 9], "tower": 10, "king": 10, "evolutions": ["cannon"], "hero": "musketeer",
+            "date": "2027-01-02", "source": "collection page on 2027-01-01 at 14:10; skeletons from a recording and the fireball from the deck page on 2027-01-02; the log is assumed, not read"}
+  },
+  "items": {
+    "recognition errors on": {"want": true, "live": "always", "date": "2026-12-26"},
+    "missed units": {
+      "want": {"unit_miss_prob": 0.013, "burst_start_prob": 0.017, "burst_max_frames": 5, "unit_lost_prob": 0.025},
+      "live": "13 of 140 enemies missed (4.6 to 14.3%)", "date": "2026-12-26", "source": "60 frames of 5 hog matches"
+    },
+    "wrong names": {
+      "want": {"unit_mistaken_prob": 0.03, "unit_label_error_prob": 0.002},
+      "live": "3 of 127 enemies had a wrong name", "date": "2026-12-26", "source": "the same frames"
+    },
+    "units that are not there": {
+      "want": {"unit_invented_prob": 0.05},
+      "live": "8 of 135 readings were nobody", "date": "2026-12-26", "source": "the same frames"
+    },
+    "position error": {
+      "want": {"position_std_tiles": 0.03, "position_offset_std_tiles": 0.32},
+      "live": "median 0.38 tiles, 0.32 per axis", "date": "2026-12-26", "source": "the same frames"
+    },
+    "own cards unread": {
+      "want": {"hand_slot_missing_prob": 0.003},
+      "live": "0.28% of looks while the card is in hand", "date": "2026-12-27", "source": "hand readings of 92 hog matches",
+      "standing": [{"value": {"hand_slot_missing_prob": 0.015}, "reason": "five times the live rate; kept because it costs little and guards against a worse day"}]
+    },
+    "play delay": {
+      "want": [0.22, 0.77, 0.01], "live": "0.25, 0.5 or 0.75 s from the choice to the card coming down", "date": "2026-12-26",
+      "source": "plays of the hog matches"
+    },
+    "level lead of the opponent": {
+      "want": {"live_levels": 1.0, "gaps": {"-1": 0.15, "0": 0.3, "1": 0.35, "2": 0.2}}, "live": "towers from 1 below to 2 above ours", "date": "2026-12-26",
+      "source": "hog matches"
+    },
+    "battles at our levels": {
+      "want": 1.0, "live": "every match", "date": "2026-12-27",
+      "standing": [
+        {"value": 0.75, "reason": "training: a quarter of the battles cover every card and level, so that it does not only know the low arenas"},
+        {"value": 0.5, "reason": "exam: half of the battles are wide, as in every exam so far, so that the scores can be compared"}
+      ]
+    },
+    "opponents' cards": {
+      "want": {"counted": "2026-12-31", "share": 0.7}, "live": "cards shown in the latest 130 ladder matches, 3,430 to 4,011 trophies", "date": "2026-12-31",
+      "source": "decks.LIVE_CARDS; the other battles draw from every card of the low arenas, so that rare cards appear too"
+    },
+    "spells and units in view": {"want": true, "live": "run_live --full-view", "date": "2026-12-27", "source": "live branch a892645"},
+    "tower levels in view": {"want": false, "live": "no view.json next to the version", "date": "2026-12-27"},
+    "cells a cannon needs": {"want": 9, "live": "3 by 3, from placements of 86 matches", "date": "2026-12-26"},
+    "looks per second": {"want": 4.0, "live": "3.95 to 4.0", "date": "2026-12-27", "source": "hogclimb7"}
+  }
+}

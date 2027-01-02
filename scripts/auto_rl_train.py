@@ -51,7 +51,7 @@ def _click(name: str, point: tuple[float, float], side: str = "") -> UiAction:
 class CampFlow:
     """打完點確定，再點訓練營。連續非對戰 stuck_s 秒就先點畫面中央喚醒。"""
 
-    def __init__(self, *, end_s: float = 2.0, stuck_s: float = 60.0) -> None:
+    def __init__(self, *, end_s: float = 2.0, stuck_s: float = 60.0, manual_lobby: bool = False) -> None:
         self.end_s = float(end_s)
         self.stuck_s = float(stuck_s)
         self.matches = 0
@@ -63,6 +63,7 @@ class CampFlow:
         self._next_recover = 0.0
         self._last_seek = -1e9
         self._boot = True
+        self.manual_lobby = manual_lobby
 
     def consume_finished(self) -> bool:
         flag = self.just_finished
@@ -79,6 +80,12 @@ class CampFlow:
             return None
         if self._non_since is None:
             self._non_since = now
+        if self.manual_lobby:
+            if self._saw_battle and not self._end_sent and now - self._non_since >= self.end_s:
+                self._end_sent = True
+                self.matches += 1
+                self.just_finished = True
+            return None
         if self._queue:
             return self._queue.pop(0)
         held = now - self._non_since
@@ -510,21 +517,7 @@ def learner_result(state, decisions: int):
 
 
 def reset_match(engine) -> None:
-    from cr_agent.estimator.belief_engine import BeliefEngine
-    from cr_agent.perception.tracks import DeploymentTracker
-
-    catalog = engine.catalog
-    costs = catalog.costs() if catalog is not None else {}
-    evos = catalog.evo_map() if catalog is not None else {}
-    crowns = catalog.crown_table() if catalog is not None else {}
-    engine.belief = BeliefEngine(costs, evos, crowns)
-    engine.tracker = DeploymentTracker()
-    engine._spell_at = {}
-    engine._screen = "non_battle"
-    engine._non_battle_frames = 0
-    hud = getattr(engine, "hud", None)
-    if hud is not None and hasattr(hud, "evolution"):
-        hud.evolution.charges.clear()
+    engine.reset_match()
     inner = getattr(engine.policy, "inner", engine.policy)
     if hasattr(inner, "_memory"):
         inner._memory.clear()
@@ -555,10 +548,11 @@ def run_training_camp(
     stop=lambda: False,
     max_matches: int = 0,
 ) -> int:
-    if hasattr(capture, "open"):
-        capture.open()
     origin = None
+    updates = 0
     try:
+        if hasattr(capture, "open"):
+            capture.open()
         while True:
             if stop():
                 print("停止訓練")
@@ -580,22 +574,33 @@ def run_training_camp(
                 trace.push(result.state, result.action)
             action = flow.update(screen, now)
             if flow.consume_finished():
-                _note(session.add_match([trace.finish()]))
+                previous = session.episodes
+                update = session.add_match([trace.finish()])
+                _note(update)
+                if flow.manual_lobby and session.episodes > previous:
+                    print(f"已完成 {session.episodes} 場", flush=True)
+                    if update and "loss" in update:
+                        updates += 1
+                        print(f"累計更新 {updates} 次", flush=True)
                 origin = None
                 reset_match(engine)
                 if max_matches > 0 and session.episodes >= max_matches:
                     print(f"達到 {max_matches} 場")
                     return 0
-            if action is not None:
+            if action is not None and not flow.manual_lobby:
                 print(f"點擊 {action.name} ({action.x:.0f}, {action.y:.0f})")
                 perform(clicker, action)
                 sleep(0.7)
             else:
                 sleep(0.02)
     finally:
-        close = getattr(capture, "close", None)
-        if close is not None:
-            close()
+        try:
+            if flow.manual_lobby and callable(release := getattr(clicker, "release", None)):
+                release()
+        finally:
+            close = getattr(capture, "close", None)
+            if close is not None:
+                close()
 
 
 def run_dual_friendly(
@@ -744,12 +749,12 @@ def build_driver(kind: str, arena, window: str, serial: str | None, port: int):
     return SendInputDriver(window, arena.viewport_crop)
 
 
-def build_engine(policy, catalog, arena, driver, *, execute: bool):
+def build_engine(policy, catalog, arena, driver, *, execute: bool, detector_weights=None, deck=()):
     from cr_agent.estimator.belief_engine import BeliefEngine
     from cr_agent.exec.humanizer import Humanizer
     from cr_agent.loop.engine import Engine
     from cr_agent.perception.detector import select_detector
-    from cr_agent.perception.hud_reader import HudReader, TemplateCardClassifier
+    from cr_agent.perception.hud_reader import HudReader, LiveCardClassifier, TemplateCardClassifier, build_card_classifier
     from cr_agent.policy.tactical_guard import TacticalGuard
 
     guard = TacticalGuard(
@@ -763,18 +768,28 @@ def build_engine(policy, catalog, arena, driver, *, execute: bool):
         building_cards=arena.building_cards,
         bypass_geometry_snap=True,
     )
+    classifier = (build_card_classifier(ROOT / "assets/cards") if deck
+                  else TemplateCardClassifier(ROOT / "assets/cards"))
+    if detector_weights:
+        from cr_agent.perception.detector import YOLODetector
+
+        detector = YOLODetector(detector_weights, threshold=0.35)
+        detector.load()
+    else:
+        detector = select_detector(calibration=arena)
     return Engine(
         BeliefEngine(catalog.costs(), catalog.evo_map(), catalog.crown_table()),
         guard,
         catalog,
         arena,
-        detector=select_detector(calibration=arena),
-        hud=HudReader(catalog, TemplateCardClassifier(ROOT / "assets" / "cards")),
+        detector=detector,
+        hud=HudReader(catalog, LiveCardClassifier(deck, classifier) if deck else classifier),
         humanizer=Humanizer() if execute else None,
         driver=driver if execute else None,
         execute=execute,
         pace=execute,
         bc_weights=None,
+        own_deck=deck,
     )
 
 
@@ -804,7 +819,12 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--lr", type=float, default=3e-4)
     parser.add_argument("--stuck-seconds", type=float, default=60.0)
     parser.add_argument("--end-seconds", type=float, default=2.0)
-    parser.add_argument("--driver", choices=("sendinput", "adb"), default="sendinput")
+    parser.add_argument("--capture", choices=("window", "mumu"), default="window")
+    parser.add_argument("--driver", choices=("sendinput", "adb", "mumu"), default="sendinput")
+    parser.add_argument("--detector")
+    parser.add_argument("--deck")
+    parser.add_argument("--manual-lobby", action="store_true")
+    parser.add_argument("--checkpoint-root", type=Path)
     parser.add_argument("--arena", default=str(ROOT / "configs" / "arena_calibration.yaml"))
     parser.add_argument("--cards", default=str(ROOT / "configs" / "cards.yaml"))
     return parser
@@ -887,7 +907,12 @@ def publish_vision_eval(
 
 
 def main() -> int:
-    args = build_parser().parse_args()
+    parser = build_parser()
+    args = parser.parse_args()
+    if (args.capture == "mumu") != (args.driver == "mumu"):
+        parser.error("請同時指定 --capture mumu --driver mumu，確保擷取與觸控同一個實例。")
+    if args.mode != "training-camp" and (args.capture == "mumu" or args.manual_lobby or args.detector or args.deck):
+        parser.error("MuMu、手動大廳、專用偵測權重與牌組參數僅適用訓練營。")
     window_1 = chosen_window(args)
     if args.mode == "dual-friendly" and not args.window_2:
         print("雙開友誼戰需要 --window-2")
@@ -942,7 +967,7 @@ def main() -> int:
             teacher=teacher,
             kl_coef=args.kl_coef,
             anchor_path=init,
-            checkpoint_root=ROOT / "runs" / "rl_self_play" / "checkpoints",
+            checkpoint_root=args.checkpoint_root or (ROOT / "runs" / "rl_self_play" / "checkpoints"),
         )
         print(
             f"FirstLight 初始權重 {init}，錨點 {anchor}，工作檔 {weights}"
@@ -960,18 +985,30 @@ def main() -> int:
         )
     try:
         if args.mode == "training-camp":
-            driver = build_driver(args.driver, arena, window_1, args.serial_1, 1111)
-            engine = build_engine(policy, catalog, arena, driver, execute=True)
-            return run_training_camp(
-                capture=WindowCaptureSource(window_1, viewport_crop=arena.viewport_crop),
-                clicker=driver,
-                engine=engine,
-                flow=CampFlow(end_s=args.end_seconds, stuck_s=args.stuck_seconds),
-                trace=make_trace(policy),
-                session=session,
-                stop=emergency_stop_requested,
-                max_matches=args.max_matches,
-            )
+            if __package__:
+                from .start import validate_deck
+            else:
+                from start import validate_deck
+
+            deck = tuple(validate_deck(args.deck, cards_path=args.cards)) if args.deck else ()
+            if args.capture == "mumu":
+                from cr_agent.exec.input_driver import MumuDriver
+                from cr_agent.mumu_ipc import load_mumu
+                from cr_agent.perception.capture import MumuCaptureSource
+
+                connection = load_mumu(None, window_1, None)
+                capture = MumuCaptureSource(connection)
+                driver = MumuDriver(connection, arena.screen_to_device)
+            else:
+                capture = WindowCaptureSource(window_1, viewport_crop=arena.viewport_crop)
+                driver = build_driver(args.driver, arena, window_1, args.serial_1, 1111)
+            engine = build_engine(policy, catalog, arena, driver, execute=True,
+                                  detector_weights=args.detector, deck=deck)
+            return run_training_camp(capture=capture, clicker=driver, engine=engine,
+                                     flow=CampFlow(end_s=args.end_seconds, stuck_s=args.stuck_seconds,
+                                                   manual_lobby=args.manual_lobby),
+                                     trace=make_trace(policy), session=session,
+                                     stop=emergency_stop_requested, max_matches=args.max_matches)
         frozen_policy = None
         opponent_policies = None
         on_eval = None
@@ -1051,7 +1088,7 @@ def main() -> int:
     except KeyboardInterrupt:
         print("中斷")
         return 0
-    except OSError as exc:
+    except (OSError, RuntimeError, ValueError) as exc:
         print(exc)
         return 2
 

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from cr_agent.estimator.card_cycle import CardCycle
-from cr_agent.estimator.clock import elixir_per_second, multiplier
+from cr_agent.estimator.clock import STARTING_ELIXIR, elixir_per_second, multiplier
 from cr_agent.estimator.opponent_elixir import OpponentElixir
 from cr_agent.state.tables import resolve_card_name
 from cr_agent.estimator.spell_reconciler import SpellReconciler
@@ -19,13 +19,20 @@ class BeliefEngine:
         evo_cycles: dict[str, int] | None = None,
         damage_table: dict[str, float] | None = None,
         *,
-        start_low: float = 5.0,
-        start_high: float = 5.0,
+        start_low: float = STARTING_ELIXIR,
+        start_high: float = STARTING_ELIXIR,
     ) -> None:
         self.costs = dict(costs)
-        self.elixir = OpponentElixir(start_low, start_high)
-        self.cycle = CardCycle(evo_cycles)
-        self.spells = SpellReconciler(damage_table)
+        self._start = (start_low, start_high)
+        self._evo_cycles = evo_cycles
+        self._damage_table = damage_table
+        self.reset()
+
+    def reset(self) -> None:
+        """新的一局：時間、對手聖水、牌序與法術紀錄全部回到開局值。"""
+        self.elixir = OpponentElixir(*self._start)
+        self.cycle = CardCycle(self._evo_cycles)
+        self.spells = SpellReconciler(self._damage_table)
         self.elapsed = 0.0
         self.unknown_cards = 0
 
@@ -53,6 +60,11 @@ class BeliefEngine:
         else:
             self.elixir.observe_play(float(cost))
         self.cycle.observe_play(resolved, deployed_evolved)
+
+    def observe_unnamed(self, elapsed_s: float) -> None:
+        """對手確定出了一張牌，但認不出是哪張。牌序不動，只放寬聖水。"""
+        self.advance_to(elapsed_s)
+        self.elixir.observe_unnamed()
 
     def attribute_damage(
         self,

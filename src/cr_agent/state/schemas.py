@@ -27,6 +27,7 @@ class UnitState:
     air: bool = False
     track_id: int | None = None
     bbox: tuple[float, float, float, float] | None = None
+    velocity: tuple[float, float] | None = None  # 格／秒，只有飛行、滾動中的法術有。
 
 
 @dataclass(frozen=True)
@@ -70,6 +71,20 @@ class TowerState:
     troop: str = "princess"
 
 
+# 模型能用的英雄技能：技能編號和要花的聖水。
+CHAMPION_ABILITIES = {"musketeer": (19, 3), "skeleton_king": (20, 2)}
+
+
+@dataclass(frozen=True)
+class AbilityState:
+    """己方場上英雄的技能按鈕。"""
+
+    name: str
+    slot: int  # 第幾個技能按鈕
+    ready: bool  # 現在按得下去
+    track_id: int | None = None  # 英雄本體在 units 裡的編號
+
+
 @dataclass(frozen=True)
 class GameState:
     elapsed_s: float
@@ -85,6 +100,8 @@ class GameState:
     towers: dict[str, TowerState] = field(default_factory=dict)
     screen: str = "battle"
     own_deck: tuple[str, ...] = ()
+    abilities: tuple[AbilityState, ...] = ()
+    full_view: bool = False  # 也告訴模型國王塔是否啟動、對手每張牌離回手還差幾張；只給學過的版本
 
     def __post_init__(self) -> None:
         if len(self.hand) != 4:
@@ -101,11 +118,14 @@ class ActionCommand:
     target_y: float | None = None
     is_drag: bool = False
     reason: str = ""
+    ability: str | None = None  # kind 是 ability 時，要按哪個英雄的技能
 
     def __post_init__(self) -> None:
-        if self.kind not in ("play", "wait"):
-            raise ValueError("kind 只能是 play 或 wait")
-        if self.kind == "wait":
+        if self.kind not in ("play", "wait", "ability"):
+            raise ValueError("kind 只能是 play、wait 或 ability")
+        if self.kind == "ability" and not self.ability:
+            raise ValueError("按技能需要英雄名")
+        if self.kind != "play":
             return
         if self.card_slot is None or not 0 <= self.card_slot <= 3:
             raise ValueError("出牌槽位必須是 0 到 3")
@@ -115,6 +135,10 @@ class ActionCommand:
 
 def wait_action() -> ActionCommand:
     return ActionCommand("wait")
+
+
+def ability_action(name: str, *, reason: str = "") -> ActionCommand:
+    return ActionCommand("ability", ability=name, reason=reason)
 
 
 def play_action(

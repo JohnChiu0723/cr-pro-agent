@@ -1,6 +1,7 @@
 """訓練手牌槽 CNN，並把權重寫到 models/card_cnn.pt。
 
-卡圖不足 125 張時，沿用 fetch_card_icons 的 RoyaleAPI 圖庫把原圖補進 assets/cards_raw/。
+卡圖來源有兩個：assets/cards（RoyaleAPI 圖庫）與 assets/cards_game（遊戲內卡片說明頁）。
+預設寫到 runs/card_cnn/，驗收過再換掉 models/card_cnn.pt。加 --fetch 才會連網補圖。
 """
 
 from __future__ import annotations
@@ -87,45 +88,62 @@ def _read_rgb(path: Path):
     return cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
 
 
-def augment(image, rng, *, heavy: bool):
+def _grey_wipe(canvas, rng):
+    """聖水不足的手牌：整張去色，從 12 點鐘起掃出一塊比較亮的扇形。"""
+
     import cv2
     import numpy as np
 
-    canvas = np.ascontiguousarray(image)
-    if heavy and rng.random() < 0.65:
-        gray = cv2.cvtColor(canvas, cv2.COLOR_RGB2GRAY)
-        scale = float(rng.uniform(0.45, 0.75))
-        gray = np.clip(gray.astype(np.float32) * scale, 0, 255).astype(np.uint8)
-        canvas = cv2.cvtColor(gray, cv2.COLOR_GRAY2RGB)
+    grey = cv2.cvtColor(canvas, cv2.COLOR_RGB2GRAY).astype(np.float32) * float(rng.uniform(0.8, 1.1))
+    height, width = grey.shape
+    pick = float(rng.random())
+    sweep = 0.0 if pick < 0.05 else 360.0 if pick < 0.10 else float(rng.uniform(0.0, 360.0))
+    ys, xs = np.mgrid[0:height, 0:width]
+    angle = np.degrees(np.arctan2(xs - width / 2.0, height / 2.0 - ys)) % 360.0
+    if rng.random() < 0.5:
+        angle = (360.0 - angle) % 360.0
+    lit = angle < sweep
+    grey[lit] += (255.0 - grey[lit]) * float(rng.uniform(0.3, 0.55))
+    grey = np.clip(grey, 0, 255).astype(np.uint8)
+    return np.repeat(grey[..., None], 3, axis=2)
+
+
+def _elixir_drop(canvas, rng, *, grey: bool):
+    """底部中央露出的一小塊聖水滴。"""
+
+    import cv2
+
     height, width = canvas.shape[:2]
-    if heavy and rng.random() < 0.85:
-        bar = max(4, int(height * float(rng.uniform(0.16, 0.28))))
-        shade = int(rng.integers(18, 55))
-        canvas[height - bar :, :] = (shade, shade, shade)
-        cv2.putText(
-            canvas,
-            str(int(rng.integers(1, 15))),
-            (3, height - 3),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.38,
-            (235, 235, 235),
-            1,
-            cv2.LINE_AA,
-        )
-    if heavy and rng.random() < 0.85:
-        cv2.putText(
-            canvas,
-            str(int(rng.integers(1, 10))),
-            (2, 14),
-            cv2.FONT_HERSHEY_SIMPLEX,
-            0.5,
-            (255, 255, 255),
-            1,
-            cv2.LINE_AA,
-        )
-    dx = int(rng.integers(-4, 5))
-    dy = int(rng.integers(-4, 5))
-    scale = float(rng.uniform(0.94, 1.06))
+    radius = max(3, int(width * float(rng.uniform(0.13, 0.2))))
+    centre = (width // 2 + int(rng.integers(-3, 4)), height + int(rng.integers(-radius, radius // 2 + 1)))
+    shade = int(rng.integers(50, 110))
+    colour = (shade, shade, shade) if grey else tuple(int(v + rng.integers(-15, 16)) for v in (205, 30, 210))
+    cv2.circle(canvas, centre, radius + 2, (15, 15, 15), -1, cv2.LINE_AA)
+    cv2.circle(canvas, centre, radius, colour, -1, cv2.LINE_AA)
+    if rng.random() < 0.5:
+        scale = radius / 20.0
+        origin = (centre[0] - int(10 * scale), centre[1] + int(11 * scale))
+        cv2.putText(canvas, str(int(rng.integers(1, 10))), origin, cv2.FONT_HERSHEY_SIMPLEX, scale, (245, 245, 245), 2, cv2.LINE_AA)
+    return canvas
+
+
+def augment(image, rng, *, heavy: bool, grey: bool | None = None):
+    """heavy 是乾淨卡圖，補上實機手牌的樣子；grey 指定要不要變灰，None 表示隨機。"""
+
+    import cv2
+    import numpy as np
+
+    canvas = np.ascontiguousarray(image).copy()
+    if heavy:
+        make_grey = rng.random() < 0.55 if grey is None else bool(grey)
+        if make_grey:
+            canvas = np.ascontiguousarray(_grey_wipe(canvas, rng))
+        if rng.random() < 0.8:
+            canvas = _elixir_drop(canvas, rng, grey=make_grey)
+    height, width = canvas.shape[:2]
+    dx = int(rng.integers(-7, 8))
+    dy = int(rng.integers(-7, 8))
+    scale = float(rng.uniform(0.9, 1.12))
     matrix = np.array(
         [[scale, 0.0, dx + (1.0 - scale) * width / 2.0], [0.0, scale, dy + (1.0 - scale) * height / 2.0]],
         dtype=np.float32,
@@ -137,6 +155,7 @@ def augment(image, rng, *, heavy: bool):
         flags=cv2.INTER_LINEAR,
         borderMode=cv2.BORDER_REFLECT_101,
     )
+    canvas = np.clip(canvas.astype(np.float32) * float(rng.uniform(0.9, 1.1)), 0, 255).astype(np.uint8)
     if heavy and float(rng.random()) < 0.7:
         canvas = cv2.GaussianBlur(canvas, (3, 3), float(rng.uniform(0.2, 0.85)))
     if float(rng.random()) < 0.9:
@@ -169,9 +188,8 @@ class _CardSet:
         class_id = index % len(self.groups)
         replica = index // len(self.groups)
         images = self.groups[class_id]
-        image = images[replica % len(images)]
-        # 第 0 張是卡圖。後面是實機槽位，已經帶費用圈，不再整張塗灰。
-        heavy = replica % len(images) == 0
+        # 卡圖要補上實機手牌的樣子；實機槽位本來就有，不再加工。
+        image, heavy = images[replica % len(images)]
         if self.train:
             rng = np.random.default_rng()
         else:
@@ -259,8 +277,88 @@ def _accuracy(model, loader, device) -> float:
     return correct / total
 
 
+def playable_names(pool_path: Path) -> set[str] | None:
+    """能放進牌組的卡。活動卡常和本尊同圖，塔兵不會出現在手牌，都不當類別。"""
+
+    if not pool_path.is_file():
+        return None
+    cards = json.loads(pool_path.read_text(encoding="utf-8"))["cards"]
+    return {str(card["name"]) for card in cards}
+
+
+def load_art(folders: list[Path], keep: set[str] | None = None) -> dict[str, list]:
+    """同名卡圖收在一起，每個來源各算一張。覺醒版（_ev1）跟著本尊保留。"""
+
+    art: dict[str, list] = {}
+    for folder in folders:
+        for path in card_paths(folder) if folder.is_dir() else []:
+            if keep is not None and path.stem.removesuffix("_ev1") not in keep:
+                continue
+            rgb = _read_rgb(path)
+            if rgb is not None:
+                art.setdefault(path.stem, []).append(rgb)
+    return art
+
+
+def class_order(names, base_meta: Path | None) -> list[str]:
+    """舊類別的位置不動，新類別依字母接在最後。"""
+
+    names = set(names)
+    base = []
+    if base_meta is not None and base_meta.is_file():
+        base = [str(name) for name in json.loads(base_meta.read_text(encoding="utf-8"))["classes"]]
+    kept = [name for name in base if name in names]
+    return kept + sorted(names - set(kept))
+
+
+def source_holdout(model, classes: list[str], held: dict[str, list], device, *, copies: int = 20) -> dict:
+    """用另一個來源的卡圖驗收：彩色與灰階各 copies 份固定增強。"""
+
+    import numpy as np
+    import torch
+
+    model.eval()
+    report: dict = {"cards": 0, "wrong": {}}
+    report["cards"] = sum(name in held for name in classes)
+    for mode, grey in (("color", False), ("gray", True)):
+        hits = total = 0
+        for name in classes:
+            for image in held.get(name, []):
+                views = [
+                    image_to_tensor(augment(image, np.random.default_rng(7000 + k), heavy=True, grey=grey), IMAGE_SIZE)
+                    for k in range(copies)
+                ]
+                with torch.inference_mode():
+                    guesses = model(torch.cat(views).to(device)).argmax(-1).tolist()
+                good = sum(classes[g] == name for g in guesses)
+                hits += good
+                total += copies
+                if good < copies:
+                    bad = [classes[g] for g in guesses if classes[g] != name]
+                    report["wrong"][f"{name}/{mode}"] = {b: bad.count(b) for b in sorted(set(bad))}
+        report[mode] = hits / max(1, total)
+    return report
+
+
+def warm_start(model, classes: list[str], weights: Path) -> None:
+    """接著現有權重練：舊卡的輸出列照卡名搬過來，新卡的列維持隨機起始。"""
+    import torch
+
+    old_classes = json.loads(weights.with_name("card_cnn_meta.json").read_text(encoding="utf-8"))["classes"]
+    old = torch.load(weights, map_location="cpu", weights_only=True)["state_dict"]
+    state = {key: value.clone() for key, value in model.state_dict().items()}
+    for key, value in old.items():
+        if value.ndim and value.shape[0] == len(old_classes) and state[key].shape[0] == len(classes):
+            for row, name in enumerate(old_classes):
+                if name in classes:
+                    state[key][classes.index(name)] = value[row].to(state[key].device)
+        else:
+            state[key] = value
+    model.load_state_dict(state)
+
+
 def train(
-    folder: Path,
+    art: dict[str, list],
     out_path: Path,
     meta_path: Path,
     *,
@@ -268,35 +366,37 @@ def train(
     copies: int,
     batch_size: int,
     extras: dict[str, list] | None = None,
+    base_meta: Path | None = None,
+    held: dict[str, list] | None = None,
+    device_name: str = "auto",
+    init: Path | None = None,
 ) -> dict:
     import torch
     from torch.utils.data import DataLoader
 
     extras = extras or {}
-    paths = card_paths(folder)
-    groups = []
-    classes = []
-    for path in paths:
-        rgb = _read_rgb(path)
-        if rgb is None:
-            continue
-        samples = [rgb]
-        samples.extend(extras.get(path.stem, []))
-        groups.append(samples)
-        classes.append(path.stem)
-    empty = extras.get("empty") or []
-    if empty:
-        groups.append(list(empty))
-        classes.append("empty")
+    names = set(art)
+    if extras.get("empty"):
+        names.add("empty")
+    classes = class_order(names, base_meta)
+    groups = [
+        [(image, True) for image in art.get(name, [])] + [(image, False) for image in extras.get(name, [])]
+        for name in classes
+    ]
     if len(classes) < 8:
         raise RuntimeError(f"可用卡圖只有 {len(classes)} 張")
-    device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    if device_name == "auto":
+        device_name = "cuda" if torch.cuda.is_available() else "cpu"
+    device = torch.device(device_name)
     model = CardSlotCNN(len(classes)).to(device)
+    if init is not None:
+        warm_start(model, classes, init)
     train_set = _CardSet(groups, copies, train=True, seed=11)
     val_set = _CardSet(groups, max(4, copies // 6), train=False, seed=29)
     train_loader = DataLoader(train_set, batch_size=batch_size, shuffle=True, num_workers=0, pin_memory=device.type == "cuda")
     val_loader = DataLoader(val_set, batch_size=batch_size, shuffle=False, num_workers=0)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=1e-3, weight_decay=1e-4)
+    optimizer = torch.optim.AdamW(model.parameters(), lr=2e-3 if init is None else 5e-4, weight_decay=1e-4)
+    schedule = torch.optim.lr_scheduler.CosineAnnealingLR(optimizer, T_max=max(1, epochs))
     criterion = torch.nn.CrossEntropyLoss(label_smoothing=0.05)
     best = -1.0
     best_state = None
@@ -313,6 +413,7 @@ def train(
             optimizer.step()
             running += float(loss.item()) * int(labels.shape[0])
             seen += int(labels.shape[0])
+        schedule.step()
         accuracy = _accuracy(model, val_loader, device)
         print(f"epoch {epoch} loss={running / max(1, seen):.4f} val={accuracy:.4f}", flush=True)
         if accuracy >= best:
@@ -329,6 +430,11 @@ def train(
         "val_accuracy": best,
         "min_confidence": 0.0,
     }
+    if held:
+        model.load_state_dict(best_state)
+        meta["source_holdout"] = source_holdout(model, classes, held, device)
+        print(f"另一來源卡圖 {json.dumps(meta['source_holdout'], ensure_ascii=False)}", flush=True)
+    meta_path.parent.mkdir(parents=True, exist_ok=True)
     meta_path.write_text(json.dumps(meta, ensure_ascii=False, indent=2), encoding="utf-8")
     return {"classes": len(classes), "val_accuracy": best, "device": str(device), "classes_list": classes}
 
@@ -392,46 +498,63 @@ def calibrate_confidence(weights: Path, meta_path: Path, labels_path: Path, over
     return best_threshold
 
 
-def main() -> int:
+def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description="訓練 CardSlotCNN")
     parser.add_argument("--cards", default="assets/cards")
+    parser.add_argument("--extra-cards", action="append", help="其他來源的卡圖資料夾（預設 assets/cards_game）")
     parser.add_argument("--raw", default="assets/cards_raw")
-    parser.add_argument("--out", default="models/card_cnn.pt")
-    parser.add_argument("--meta", default="models/card_cnn_meta.json")
-    parser.add_argument("--epochs", type=int, default=8)
-    parser.add_argument("--copies", type=int, default=24)
+    parser.add_argument("--fetch", action="store_true", help="缺圖時連網補下載；預設完全離線")
+    parser.add_argument("--out", default="runs/card_cnn/card_cnn.pt")
+    parser.add_argument("--meta", default="runs/card_cnn/card_cnn_meta.json")
+    parser.add_argument("--base-meta", default="models/card_cnn_meta.json", help="沿用這份類別順序")
+    parser.add_argument("--pool", default="training/crforge_rl/card_pool.json", help="只訓練這份清單裡的卡")
+    parser.add_argument("--holdout-source", choices=("none", "cards", "extra"), default="none",
+                        help="把一個來源整個留出，訓練後只拿來驗收")
+    parser.add_argument("--epochs", type=int, default=20)
+    parser.add_argument("--init", type=Path, help="接著這份權重練（旁邊要有 card_cnn_meta.json），補新卡時用")
+    parser.add_argument("--copies", type=int, default=48)
     parser.add_argument("--batch-size", type=int, default=128)
+    parser.add_argument("--device", choices=("auto", "cpu", "cuda"), default="auto")
+    parser.add_argument("--threads", type=int, default=0)
     parser.add_argument("--target-cards", type=int, default=TARGET_CARDS)
     parser.add_argument("--labels", default="data/perception_labels/live_b.jsonl")
     parser.add_argument("--overlay-dir", default="runs/live_b/overlay")
     parser.add_argument("--arena", default="configs/arena_calibration.yaml")
-    args = parser.parse_args()
+    args = parser.parse_args(argv)
+    if args.threads > 0:
+        import torch
+
+        torch.set_num_threads(args.threads)
     folder = ROOT / args.cards
-    try:
-        added = fill_missing_cards(folder, ROOT / args.raw, target=args.target_cards)
-    except (OSError, urllib.error.URLError, TimeoutError, ValueError) as exc:
-        print(f"補圖中斷：{exc}")
-        added = 0
-    count = len(card_paths(folder))
-    print(f"卡圖 {count} 張，這次補上 {added} 張", flush=True)
-    if count < args.target_cards:
-        print(f"尚未到 {args.target_cards} 張，用現有圖庫繼續訓練", flush=True)
-    icons = {}
-    for path in card_paths(folder):
-        rgb = _read_rgb(path)
-        if rgb is not None:
-            icons[path.stem] = rgb
+    if args.fetch:
+        try:
+            print(f"補上 {fill_missing_cards(folder, ROOT / args.raw, target=args.target_cards)} 張卡圖", flush=True)
+        except (OSError, urllib.error.URLError, TimeoutError, ValueError) as exc:
+            print(f"補圖中斷：{exc}")
+    keep = playable_names(ROOT / args.pool)
+    main_art = load_art([folder], keep)
+    extra_art = load_art([ROOT / name for name in (args.extra_cards or ["assets/cards_game"])], keep)
+    held = None
+    if args.holdout_source == "none":
+        art = {name: main_art.get(name, []) + extra_art.get(name, []) for name in set(main_art) | set(extra_art)}
+    else:
+        art, held = (extra_art, main_art) if args.holdout_source == "cards" else (main_art, extra_art)
+    print(f"卡圖 {len(art)} 類、{sum(map(len, art.values()))} 張", flush=True)
+    icons = {name: images[0] for name, images in art.items()}
     extras = load_live_groups(ROOT / args.labels, ROOT / args.overlay_dir, ROOT / args.arena, icons)
-    live_counts = {key: len(value) for key, value in extras.items()}
-    print(f"實機槽位 {live_counts}", flush=True)
+    print(f"實機槽位 { {key: len(value) for key, value in extras.items()} }", flush=True)
     result = train(
-        folder,
+        art,
         ROOT / args.out,
         ROOT / args.meta,
         epochs=args.epochs,
         copies=args.copies,
         batch_size=args.batch_size,
         extras=extras,
+        base_meta=ROOT / args.base_meta,
+        held=held,
+        device_name=args.device,
+        init=args.init and ROOT / args.init,
     )
     print(f"驗證準確率 {result['val_accuracy']:.4f}", flush=True)
     print(f"已寫入 {args.out}（{result['classes']} 類，{result['device']}）", flush=True)
@@ -442,7 +565,8 @@ def main() -> int:
         ROOT / args.overlay_dir,
         ROOT / args.arena,
     )
-    _print_batch_latency(ROOT / args.out, ROOT / args.meta)
+    if args.device != "cpu":
+        _print_batch_latency(ROOT / args.out, ROOT / args.meta)
     return 0
 
 

@@ -1,0 +1,26 @@
+{
+  "rounds": 280, "exam_pairs": 700, "trial_pairs": 1400, "fails_before_review": 3,
+  "items": [
+    {"id": "deck_compare_easier", "title": "換牌比較太難時，用低 1 級的對手加考 700 組", "kind": "report", "when": "decks_below_10",
+     "why": "兩副牌都低於 10% 就看不出差別", "pass_line": "只報結果，照 deck_compare 原本的判定線，不影響訓練", "hours": 0.6,
+     "steps": [{"kind": "run", "name": "easier", "cmd": ["bash", "runs/verify/deck_compare/easier.sh", "{out}/easier.json"], "done": "{out}/easier.json"}]},
+    {"id": "winnable", "title": "把練習調成有機會贏", "kind": "test", "when": "too_hard",
+     "why": "對手塔高 1 級只贏 3.9%，高 2 級 0%，佔練習約四成", "pass_line": "新設定的訊號比例減舊設定，95% 下緣大於 0", "hours": 3.5,
+     "steps": [{"kind": "signal", "name": "old", "profile": "old"}, {"kind": "signal", "name": "new", "profile": "winnable"}],
+     "decide": "signal", "adopt": {"train_profile": "winnable"}},
+    {"id": "live_levels", "title": "對手等級改成和實機一樣", "kind": "levels",
+     "why": "練習裡對手的牌比實機約高 1 級", "pass_line": "這是改對題目，不當成變強。換牌比較兩副牌都低於 15%，或練習已改用有機會贏的等級：只用在考試；其他：練習也用", "hours": 0},
+    {"id": "seeker", "title": "專門找弱點的對手", "kind": "test",
+     "why": "現有對手可能沒有逼出弱點", "pass_line": "比最強的現有對手多贏 5 個百分點以上，而且 95% 下緣大於 0", "hours": 8.5,
+     "steps": [{"kind": "seeker", "name": "train1", "rounds": 55}, {"kind": "versus", "name": "look1", "pairs": 700, "stop_below_itself": 5},
+               {"kind": "seeker", "name": "train2", "rounds": 110}, {"kind": "versus", "name": "look2", "pairs": 700}],
+     "decide": "versus", "adopt": {"extra": ["--guest", "{out}/seeker/policy.pt", "0.15"]}},
+    {"id": "hog_defence", "title": "擋野豬騎士", "kind": "test", "why": "實機 541 場：每場走過來 0.66 次，平均每場掉 0.124 座塔", "pass_line": "模擬像實機（差 25% 以內），而且換掉第一張的勝率多 2 個百分點以上、95% 下緣大於 0、少掉 0.04 座塔以上（runs/verify/scene/standard.md）", "hours": 3.5, "steps": [{"kind": "run", "name": "scene", "cmd": ["py", "-3.12", "-u", "runs/verify/scene/go.py", "{version}", "{out}"], "done": "{out}/done"}], "decide": ["py", "-3.12", "runs/verify/scene/go.py", "decide", "{out}"], "adopt": {"extra": ["--practise", "hog_rider", "0.3"]}},
+    {"id": "after_spending", "title": "剛花完聖水就被大牌攻擊", "kind": "test", "blocked_by": "要先寫能在模擬裡重現的局面", "steps": [],
+     "why": "實機弱點表第一名：贏 40%，沒遇到時 62%", "pass_line": "重現後再寫", "hours": null},
+    {"id": "late_defence", "title": "防守太晚，或有聖水卻沒防守", "kind": "test", "blocked_by": "要先寫能在模擬裡重現的局面", "steps": [],
+     "why": "實機塔血主要是防守沒擋住", "pass_line": "重現後再寫", "hours": null},
+    {"id": "royal_hogs", "title": "擋不住皇家野豬", "kind": "test", "blocked_by": "要先寫能在模擬裡重現的局面", "steps": [],
+     "why": "實機弱點表", "pass_line": "重現後再寫", "hours": null}
+  ]
+}

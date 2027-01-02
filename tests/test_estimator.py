@@ -69,14 +69,14 @@ class ElixirTests(unittest.TestCase):
         broken.observe_play(4)
         self.assertEqual(broken.misses, 1)
         self.assertAlmostEqual(broken.low, 0)
-        self.assertAlmostEqual(broken.high, 6)
+        self.assertAlmostEqual(broken.high, 2)
 
     def test_piecewise_multiplier(self):
         belief = BeliefEngine({})
         belief.elapsed = 118
         belief.advance_to(122)
         gain = 2 / 2.8 + 4 / 2.8
-        self.assertAlmostEqual(belief.elixir.low, 5 + gain)
+        self.assertAlmostEqual(belief.elixir.low, 6 + gain)
         self.assertEqual(belief.phase(), 2)
 
 
@@ -165,7 +165,7 @@ class SpellTests(unittest.TestCase):
         name = belief.attribute_damage(0, 172)
         self.assertEqual(name, "fireball")
         self.assertEqual(belief.cycle_state().play_log, ("fireball",))
-        self.assertAlmostEqual(belief.elixir.low, 1)
+        self.assertAlmostEqual(belief.elixir.low, 2)
 
     def test_ambiguous_or_explained_damage_is_ignored(self):
         spells = SpellReconciler({"fireball": 100, "zap": 100})

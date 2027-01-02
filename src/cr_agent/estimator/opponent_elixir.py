@@ -5,7 +5,8 @@
 不寫進 leaked，避免把不確定的浪費當成事實。
 
 看到費用 C 的出牌時，先把下限抬到至少 C 再扣 C，上限也扣 C。
-若原本上限仍小於 C，這筆觀察和區間矛盾，整段重設成 [0, 10-C] 並記一次失準。
+若原本上限仍小於 C，代表先前少估了。他剛花掉 C，手上不會剩多少：下限歸 0，
+上限只放寬到「少估的量 + 1」，並記一次失準。以前重設成 [0, 10-C]，差一點點也會憑空多出好幾滴。
 """
 
 from __future__ import annotations
@@ -16,6 +17,8 @@ from cr_agent.state.schemas import ElixirInterval
 from cr_agent.state.tables import resolve_card_name
 
 CAP = 10.0
+# 看到落兵時鐘但認不出是哪張牌時，費用多半落在這個範圍。
+UNNAMED_COST = (2.0, 5.0)
 _LOG = logging.getLogger(__name__)
 
 
@@ -46,8 +49,9 @@ class OpponentElixir:
         if cost <= 0:
             raise ValueError("費用必須是正數")
         if self.high + 1e-9 < cost:
+            short = cost - self.high
             self.low = 0.0
-            self.high = max(0.0, CAP - cost)
+            self.high = max(0.0, min(CAP - cost, short + 1.0))
             self.misses += 1
             return
         self.low = max(self.low, cost) - cost
@@ -62,6 +66,12 @@ class OpponentElixir:
         _LOG.warning("cards.yaml 尚未收錄 %s，不扣費，對手聖水區間放寬為 [0.0, 10.0]", card)
         self.low = 0.0
         self.high = CAP
+
+    def observe_unnamed(self) -> None:
+        """確定出了一張牌但不知道是哪張：下限扣多、上限扣少，區間變寬而不是整條重設。"""
+        cheap, dear = UNNAMED_COST
+        self.high = max(0.0, max(self.high, cheap) - cheap)
+        self.low = min(self.high, max(0.0, self.low - dear))
 
     def snapshot(self) -> ElixirInterval:
         return ElixirInterval(self.low, self.high, self.leaked, self.misses)

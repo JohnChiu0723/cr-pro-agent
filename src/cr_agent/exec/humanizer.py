@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 import random
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 
 
 @dataclass(frozen=True)
@@ -22,6 +22,14 @@ class Gesture:
     slot: int
     reaction_s: float
     samples: tuple[TouchSample, ...]
+
+
+def after_waiting(gesture: Gesture, waited_s: float) -> Gesture:
+    """反應時間從看到畫面那一刻起算。算出牌已經花掉的時間不再等一次，手勢本身不變。"""
+    skip = min(max(0.0, waited_s), gesture.reaction_s)
+    if not skip:
+        return gesture
+    return replace(gesture, samples=tuple(replace(sample, t_s=sample.t_s - skip) for sample in gesture.samples))
 
 
 def clamp_jitter(jx: float, jy: float, limit: float = 4.0) -> tuple[float, float]:
@@ -122,6 +130,14 @@ class Humanizer:
             samples = self._taps(slot_xy, end, reaction)
         self._locks[command.card_slot] = (_signature(elixir, hand), now)
         return Gesture(chosen, command.card_slot, reaction, tuple(samples))
+
+    def tap(self, xy: tuple[float, float], *, complexity: float = 0.0) -> Gesture:
+        """單點一個按鈕，例如英雄技能。"""
+        reaction = self.sample_reaction(complexity)
+        jx, jy = clamp_jitter(self.rng.gauss(0.0, 1.7), self.rng.gauss(0.0, 1.7))
+        x, y = xy[0] + jx, xy[1] + jy
+        return Gesture("tap", -1, reaction, (
+            TouchSample(reaction, x, y, True), TouchSample(reaction + self._hold(), x, y, False)))
 
     def _hold(self) -> float:
         return self.rng.uniform(0.045, 0.115)

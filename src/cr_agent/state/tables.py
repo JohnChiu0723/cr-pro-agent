@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from functools import lru_cache
 
 
 _ALIASES: dict[str, str] = {}
@@ -12,6 +13,7 @@ def set_aliases(aliases: dict[str, str] | None) -> None:
     """整張別名表換掉。載入 cards.yaml 時呼叫，讓 resolve_card_name 全程式一致。"""
     global _ALIASES
     _ALIASES = {str(key): str(value) for key, value in (aliases or {}).items()}
+    _resolve.cache_clear()
 
 
 def resolve_card_name(raw_name: str) -> str:
@@ -19,7 +21,12 @@ def resolve_card_name(raw_name: str) -> str:
 
     先去掉敵我前綴與進化前後綴，再查 aliases。別名指到自己時就停。
     """
-    name = str(raw_name).strip().lower().replace("-", "_").replace(" ", "_")
+    return _resolve(str(raw_name))
+
+
+@lru_cache(maxsize=4096)
+def _resolve(raw_name: str) -> str:
+    name = raw_name.strip().lower().replace("-", "_").replace(" ", "_")
     if name.startswith("ally_"):
         name = name[5:]
     elif name.startswith("enemy_"):
