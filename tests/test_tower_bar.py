@@ -369,3 +369,43 @@ def test_health_number_of_a_nearly_dead_tower_is_not_a_short_bar():
         seen.append(tower_bar_ratio(image, name))
     assert seen[:2] == [0.02, 0.02]
     assert all(0.15 < ratio < 0.5 for ratio in seen[2:])
+
+
+@pytest.mark.parametrize("pair", [0, 1], ids=["picture", "text"])
+def test_emote_over_a_healthy_tower_is_not_an_empty_bar(pair):
+    # 實機裁片：對手的表情泡泡蓋住血條，黑邊以前讀成 2%。上兩張是圖案，下兩張是文字。
+    from pathlib import Path
+
+    import cv2
+
+    from cr_agent.perception.tower_bar import TowerBarTracker
+
+    crops = cv2.imread(str(Path(__file__).parent / "fixtures" / "emote_over_tower_bar.png"))[..., ::-1]
+    plain, bubble = np.zeros((2, 1280, 720, 3), dtype=np.uint8)
+    plain[130:215, 120:245], bubble[130:215, 120:245] = np.split(crops, 4)[2 * pair:2 * pair + 2]
+    tracker = TowerBarTracker()
+    images = [plain] * 6 + [bubble] * 10 + [plain] * 6
+    seen = [tracker.update(i * 0.25, image)["enemy_left"] for i, image in enumerate(images)][4:]
+    assert min(seen) == max(seen) > 0.6
+
+
+def test_tower_that_stays_empty_is_believed_and_one_that_goes_down_is_not_late(tracker):
+    steps = [i * 0.25 for i in range(40)]
+    full = 43 / 80
+    seen = [value for value, _ in _track(tracker, [(t, 40 if t < 1 else 0) for t in steps])]
+    assert seen[steps.index(3.75)] == full and seen[steps.index(4.0)] == 0.02
+    tracker.reset()
+    seen = [value for value, _ in _track(tracker, [(t, 40 if t < 1 else 0 if t < 2 else None) for t in steps])]
+    assert seen[steps.index(3.5)] == full and seen[steps.index(3.75)] == 0.0
+
+
+def test_bubble_that_fades_out_does_not_fell_the_tower(tracker):
+    samples = [(0, 40)] + [(i * 0.25, 0) for i in range(1, 12)] + [(2.75 + i * 0.25, None) for i in range(1, 4)] + [(3.75, 40)]
+    values = [value for value, _ in _track(tracker, samples)]
+    assert values == [43 / 80] * len(values)
+
+
+def test_two_short_bubbles_over_a_king_do_not_add_up(tracker):
+    state = type(tracker._towers["ally_king"])(value=0.9, last_seen=0.0)
+    readings = [(1, 0.02), (1.25, None), (1.5, None), (1.75, None), (5, 0.02), (5.25, 0.9)]
+    assert [state.update(t, value, king=True) for t, value in readings] == [0.9] * 6

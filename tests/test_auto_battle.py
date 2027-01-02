@@ -89,6 +89,14 @@ def test_chest_is_read_by_floor_pattern_whatever_its_colour():
     assert reader.page(np.full((1280, 720, 3), 90, np.uint8)) == "unknown"
 
 
+def test_choose_a_reward_page_is_not_taken_for_a_badge_page():
+    """兩頁的藍格底一樣，只差徽章兩側的光；點中間可能替人選了獎勵。"""
+    x0, y0, x1, y1 = PAGE_PATCHES["badge_up"][0]
+    image = np.full((1280, 720, 3), (10, 60, 130), np.uint8)
+    image[y0:y1, x0:x1] = cv2.cvtColor(cv2.imread(str(ASSETS / "badge_up_0.png")), cv2.COLOR_BGR2RGB)
+    assert PageReader().page(image) == "unknown"
+
+
 def test_chest_takes_many_taps_and_match_pages_do_not_need_a_player():
     nav = Navigator("battle")
     taps = [nav.step("chest", t, ready=False) for t in range(0, 20)]
@@ -604,6 +612,65 @@ def test_cancelled_search_means_somebody_is_there(tmp_path):
     world.page = lambda image: "unknown" if len(tapped_at) == 1 and world.now < tapped_at[0] + 3 else read(image)
     assert runner.run() == "已打完指定場數"
     assert tapped_at[1] - tapped_at[0] >= 60
+
+
+def test_program_is_closed_when_the_person_who_cancelled_starts_playing(tmp_path):
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    runner.start_child, opened = _loading_children(world, 9)
+    read, tap, tapped_at, theirs = world.page, world.tap, [], []
+
+    def tap_or_cancel(name):
+        tapped_at.append(world.now)
+        if len(tapped_at) > 1:
+            tap(name)
+
+    def page(image):
+        if len(tapped_at) == 1:
+            after = world.now - tapped_at[0]
+            if after < 3:
+                return "unknown"
+            if 10 <= after < 30:
+                theirs.append(opened[0][2].running())
+                return "battle"
+        return read(image)
+
+    runner.tap, world.page = tap_or_cancel, page
+    assert runner.run() == "已打完指定場數"
+    assert theirs and not any(theirs[1:]) and len(opened) == 2
+
+
+def test_a_lost_connection_is_waited_out_however_long_it_takes(tmp_path):
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    runner.start_child, opened = _loading_children(world, 9)
+    read, restarts = world.page, []
+    # 圖示會閃，暗的那幾張看起來就是大廳。
+    world.page = lambda image: "offline" if 4 <= world.now < 1000 and world.now % 4 < 2 else read(image)
+    runner.recover = lambda: restarts.append(world.now)
+    assert runner.run() == "已打完指定場數"
+    assert len(restarts) > auto_battle.MAX_FAILURES and not opened[0][2].running()
+    assert world.now < 1100
+
+
+def test_a_connection_lost_while_searching_is_waited_out(tmp_path):
+    world = _World(["victory"])
+    runner = _runner(world, tmp_path, 1)
+    runner.idle_s = 60
+    read, tap, tapped_at = world.page, world.tap, []
+    runner.recover = lambda: None
+
+    def tap_while_offline(name):
+        tapped_at.append(world.now)
+        if len(tapped_at) > 1:
+            tap(name)
+
+    runner.tap = tap_while_offline
+    world.page = lambda image: "offline" if len(tapped_at) == 1 and world.now < tapped_at[0] + 300 else read(image)
+    assert runner.run() == "已打完指定場數"
+    assert len(tapped_at) >= 2 and tapped_at[1] - tapped_at[0] >= 300
 
 
 def test_account_name_moving_for_a_moment_is_not_a_new_account(tmp_path):

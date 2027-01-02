@@ -214,6 +214,10 @@ def _has_red(image_rgb: np.ndarray, name: str, shift: int) -> bool:
 
 _FALL_S, _FALL_HEALTHY_S = 1.5, 3.0
 _LOW_RATIO = 0.15
+# An emote's bubble covers a bar for up to 2.7 seconds and its dark outline reads as
+# an empty bar. A healthy tower must look empty for longer than that.
+_EMPTY_S = 3.0
+_AFTER_EMPTY_S = 1.0  # The bubble fades out too, so it must be gone this long.
 _MIN_MISSING = 3  # One slow frame must not count as a long absence.
 
 
@@ -224,11 +228,32 @@ class _TowerState:
     fallen: bool = False
     missing: int = 0
     streak: int = 0  # Negative for drops, positive for increases or recovery.
+    empty_since: float | None = None  # When a healthy tower first looked empty,
+    last_empty: float | None = None  # and when it last did.
 
     def update(self, elapsed_s: float, reading: float | None, *, king: bool) -> float | None:
+        healthy = self.value is not None and self.value >= _LOW_RATIO
+        if reading == _EMPTY and healthy and not self.fallen:
+            if self.empty_since is None:
+                self.empty_since = elapsed_s
+            self.last_empty = elapsed_s
+            if elapsed_s < self.empty_since + _EMPTY_S:
+                # Leave last_seen alone: a tower that goes down now must not be noticed later.
+                self.streak = self.missing = 0
+                return self.value
+            self.value, self.last_seen, self.missing = reading, elapsed_s, 0
+            self.empty_since = self.last_empty = None
+            return reading
+        if reading is not None:
+            self.empty_since = self.last_empty = None
+
         if reading is None:
             self.streak = 0
             self.missing += 1
+            if self.missing >= _MIN_MISSING:
+                self.empty_since = None
+            if self.last_empty is not None and elapsed_s < self.last_empty + _AFTER_EMPTY_S:
+                return 0.0 if self.fallen else self.value
             if not king and self.last_seen is not None and self.missing >= _MIN_MISSING:
                 # Our own card label can cover a healthy tower's bar for almost two
                 # seconds. A tower that was nearly dead needs less doubt.

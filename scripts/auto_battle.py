@@ -43,6 +43,8 @@ CLOSABLE = ("chest", "news")
 SETTLED_S, RESCUE_S = 8.0, 180.0
 # 出牌程式載入模型要 7 到 10 秒，和等大廳安靜同時進行；大廳先穩定這麼久才開始載入。
 PREPARE_S = 1.0
+BLINK_S = 5.0  # 斷線圖示會閃，這麼久沒看到才算連上了。
+OFFLINE_S = 60.0  # 斷線時每隔這麼久重開遊戲重新連線一次。
 
 
 def player_active(within_s: float = 60.0) -> bool:
@@ -254,12 +256,17 @@ class AutoBattle:
         self.outcomes: list[str | None] = []
         self._last_page = ""
         self.problem: str | None = None
+        self.offline_at = -BLINK_S
         self.prepared = None  # 等大廳安靜時先開好的 (資料夾, 出牌程式)
 
     def read_page(self, image) -> str:
         page = self.reader.page(image)
         if page == "unknown" and self.screen_state(image) == "battle":
             page = "battle"
+        if page == "offline":
+            self.offline_at = self.clock()
+        elif page in ("lobby", "trophy_road") and self.clock() - self.offline_at < BLINK_S:
+            page = "offline"
         if page != self._last_page:
             self._last_page = page
             self.save(image, f"{int(self.clock()):08d}_{page}")
@@ -389,6 +396,20 @@ class AutoBattle:
                 if (prepare and self.prepared is None and page == "lobby"
                         and need - PREPARE_S - SETTLED_S <= now - since >= PREPARE_S and self.enough_memory()):
                     self.prepared = self.open_child()
+            elif page == "offline" and not self.player_active():
+                # 網路或伺服器的問題，等它恢復：不算有人在用，也不算重開失敗。
+                self.drop_prepared()
+                since, resting = None, None
+                lost = now if lost is None else lost
+                if now - lost >= OFFLINE_S and self.recover is not None:
+                    print("遊戲斷線，重開遊戲重新連線。", flush=True)
+                    try:
+                        self.recover()
+                    except RecoveryError as error:
+                        print(f"重開遊戲失敗，過一會再試：{error}", flush=True)
+                    self.recoveries += 1
+                    self.navigator.reset()
+                    lost = None
             else:
                 self.drop_prepared()
                 if resting is not None and need < self.idle_s:
@@ -445,10 +466,16 @@ class AutoBattle:
                         continue
                     strange = 0
                     left_lobby = left_lobby or (searching and page != "lobby")
-                    if self.idle_s and left_lobby and page == "lobby":
-                        print("配對被取消，可能有人在用遊戲。", flush=True)
+                    cancelled = left_lobby and page == "lobby"
+                    if self.idle_s and (cancelled or page == "offline"):
+                        print("配對被取消，可能有人在用遊戲。" if cancelled else "遊戲斷線，先等連線恢復。", flush=True)
                         searching = left_lobby = False
-                        self.wait_for_idle(somebody=True)
+                        # 等的時候有人換頁，這個程式就要關掉，免得他自己開打時替他出牌。
+                        self.prepared = run_dir, child
+                        self.wait_for_idle(somebody=cancelled)
+                        if self.prepared is None:
+                            self.prepared = self.open_child()
+                        (run_dir, child), self.prepared = self.prepared, None
                         started = self.clock()
                         continue
                     name = self.navigator.step(page, now, ready=child.ready.is_set())

@@ -28,17 +28,26 @@ PAGE_PATCHES = {
     # 打開後下面的字也分「已解鎖」和「重複拼圖」，所以只認金屬吊環和「拼圖」標題。
     "ornament": ((288, 430, 432, 500),),
     "ornament_open": ((300, 318, 422, 380),),
+    # 史詩拼圖的底色是亮紫色，和上面那張差一點點超過上限。
+    "ornament_open_purple": ((300, 318, 422, 380),),
     # 另一款比較大、會左右搖的吊飾，兩個擺動位置各一張。重開遊戲後它還在，不收掉就回不了大廳。
     "ornament_big": ((318, 390, 402, 450),),
     "ornament_big_swung": ((318, 390, 402, 450),),
+    # 徽章升級（對戰勝利、卡牌收藏等級）：藍格底加徽章兩側的青色光。選獎勵的頁底色一樣但沒有光，不能混。
+    "badge_up": ((0, 900, 200, 1130), (185, 440, 240, 560), (480, 440, 535, 560)),
+    # 「失去連線，請重新登入」。不按它，重開遊戲就會重新連線。
+    "offline": ((112, 568, 216, 602),),
 }
 # 每日任務重置後「對戰」按鈕少了下面兩行字，標題往下移 21 像素。
 MOVED_DOWN = {"lobby": ((0, 21),)}
 # 和寶箱一樣點中間就好的頁。
-LIKE_CHEST = ("ornament", "ornament_open", "ornament_big", "ornament_big_swung")
+LIKE_CHEST = ("ornament", "ornament_open", "ornament_open_purple", "ornament_big", "ornament_big_swung", "badge_up")
 # 開寶箱：底色隨等級變，地板花紋不變。實機寶箱畫面 0.66 以上，其他畫面最高 0.10。
 CHEST_FLOOR = ((0, 900, 200, 1130), (520, 900, 720, 1130))
 MIN_FLOOR = 0.45
+# 斷線時畫面中央的紅色無線訊號圖示，會閃爍。出現時按「對戰」沒有用，開打也會整場失去控制。
+OFFLINE_ICON = (300, 595, 420, 690)
+MIN_OFFLINE = 0.6  # 斷線畫面多在 0.65 以上，正常畫面最高 0.21。
 ACCOUNT_PATCH = (20, 255, 130, 288)
 # 平均絕對差（0-255）。用絕對差而不是正規化相關，變暗的背景頁才不會被當成大廳。
 MAX_DIFF = 18.0
@@ -93,6 +102,7 @@ class PageReader:
         # 只留在本機的圖；沒有就無法確認帳號，一律當成不是。
         account = folder / "account.png"
         self.account = _load(account) if account.is_file() else None
+        self.offline_icon = _load(folder / "offline_icon.png")[..., 0] > 127
         self.floor = [floor_pattern(_load(folder / f"chest_floor_{i}.png")[..., 0]) for i in range(len(CHEST_FLOOR))]
 
     def scores(self, image_rgb) -> dict[str, float]:
@@ -109,8 +119,15 @@ class PageReader:
     def page(self, image_rgb) -> str:
         page, diff = min(self.scores(image_rgb).items(), key=lambda item: item[1])
         if diff <= MAX_DIFF:
+            if page in ("lobby", "trophy_road") and self.offline(image_rgb):
+                return "offline"
             return "chest" if page in LIKE_CHEST else page
         return "chest" if self.floor_score(image_rgb) >= MIN_FLOOR else "unknown"
+
+    def offline(self, image_rgb) -> bool:
+        x0, y0, x1, y1 = OFFLINE_ICON
+        red, green, blue = image_rgb[y0:y1, x0:x1].astype(np.int16)[self.offline_icon].T
+        return bool(np.mean((red > 150) & (red - green > 50) & (red - blue > 50)) >= MIN_OFFLINE)
 
     def floor_score(self, image_rgb) -> float:
         import cv2
