@@ -21,6 +21,8 @@ FOLDER = Path(__file__).resolve().parents[3] / "assets" / "emotes"
 FACE, BUBBLE = FOLDER / "laugh.png", FOLDER / "button.png"
 # 對話泡泡按鈕的中心；最左邊的手牌從 x=162 開始。
 BUTTON = (70, 1093)
+# 樣板 button.png 的左上角在畫面上的位置。
+BUTTON_LOOK_AT = (22, 1053)
 # 1,321 張爬杯畫面有 99% 不到 1；訓練營的叉叉至少 117。
 BUTTON_RMS_MAX = 10.0
 # 大笑只會出現在手牌上方的這一塊（左、上、右、下）。
@@ -65,7 +67,7 @@ def _bubble():
 
 def button_shown(image) -> bool:
     look = _bubble()
-    top, left = BUTTON[1] - look.shape[0] // 2, BUTTON[0] - look.shape[1] // 2
+    left, top = BUTTON_LOOK_AT
     patch = image[top:top + look.shape[0], left:left + look.shape[1], :3].astype(np.float32)
     return float(np.sqrt(((patch - look) ** 2).mean())) <= BUTTON_RMS_MAX
 

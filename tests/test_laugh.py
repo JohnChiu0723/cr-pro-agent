@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import random
 import threading
+from pathlib import Path
 from types import SimpleNamespace
 
 import numpy as np
@@ -14,7 +15,7 @@ from cr_agent.exec.humanizer import Humanizer
 from cr_agent.loop import engine as engine_module
 from cr_agent.loop.engine import Engine
 from cr_agent.loop.laugh import (
-    BUBBLE, BUTTON, CLOSE_TAPS, COVERED, FIRST_S, GAP_S, MAX_FAILS, Laugh, button_shown, load_face, quiet, words_shown,
+    BUBBLE, BUTTON, BUTTON_LOOK_AT, CLOSE_TAPS, COVERED, FIRST_S, GAP_S, MAX_FAILS, Laugh, button_shown, load_face, quiet, words_shown,
 )
 from cr_agent.perception.capture import Frame
 from cr_agent.state.schemas import CardSlot, UnitState, play_action, wait_action
@@ -23,6 +24,7 @@ from scripts.auto_battle import child_command
 from scripts.run_live import build_parser, laugh_sender
 
 LAUGH_AT = (576, 949)
+FIXTURES = Path(__file__).parent / "fixtures"
 FACE = np.random.default_rng(3).integers(0, 255, (60, 70, 3), np.uint8)
 
 
@@ -59,7 +61,7 @@ class Game:
                 image[y:y + 60, x:x + 70] = FACE
         elif self.bubble is not None:
             high, wide = self.bubble.shape[:2]
-            x, y = BUTTON[0] - wide // 2, BUTTON[1] - high // 2
+            x, y = BUTTON_LOOK_AT
             image[y:y + high, x:x + wide] = self.bubble
         return image
 
@@ -88,6 +90,24 @@ def test_laughs_at_random_times_with_two_taps_each():
     gaps = np.diff(times[::2])
     assert (gaps >= GAP_S[0]).all() and (gaps <= GAP_S[1] + 1).all() and np.ptp(gaps) > 1
     assert not game.open and not laugh.busy
+
+
+def corner(name):
+    """真實畫面的左下角（x 0 到 130、y 1030 到 1150），放回原來的位置。"""
+    import cv2
+
+    image = np.zeros((1280, 720, 3), np.uint8)
+    image[1030:1150, :130] = cv2.imread(str(FIXTURES / f"emote_button_{name}.png"))[:, :, ::-1]
+    return image
+
+
+def test_the_button_is_recognised_where_a_real_match_shows_it():
+    real = corner("battle")
+    assert button_shown(real)
+    assert not button_shown(np.roll(real, 2, axis=0))  # 位置差 2 像素就認不出來，樣板要放對地方
+    assert not button_shown(corner("camp"))
+    x, y = BUTTON
+    assert (real[y - 4:y + 4, x - 4:x + 4].min(axis=-1) < 60).any()  # 點的是泡泡中間的三個點
 
 
 def test_never_taps_where_training_camp_has_its_leave_button():
