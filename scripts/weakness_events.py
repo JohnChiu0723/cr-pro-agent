@@ -465,6 +465,7 @@ def read_live(folder: Path, cards: dict) -> Match | None:
     ahead = [("enemy" if e in enemy_drops else "own") for e in sorted(own_drops + enemy_drops, key=lambda e: e["t"]) if e["left"] == 0]
     facts |= {"seconds": round(span, 1), "looks_per_s": looks and round(looks, 2), "react_ms": react, "unread_cards": unread,
               "own_lost": round(lost, 3), "enemy_lost": round(sum(e["drop"] for e in enemy_drops), 3),
+              "own_drops": [{k: e[k] for k in ("t", "tower", "drop", "near", "cause")} for e in own_drops],
               "causes": {k: round(v, 3) for k, v in causes.items()}, "first_tower": ahead[0] if ahead else None,
               "overtime": end >= 180, "states": _state_blocks(frames, own_drops, enemy_drops)}
     return match
