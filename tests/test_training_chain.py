@@ -51,7 +51,7 @@ def chain(tmp_path, monkeypatch):
         def exam(self, name, new, old, pairs, seed, staged=False):
             self.log.append(("exam", name, Path(new).name, pairs, seed))
             gain, margin, accepted = self.results.get(name.split("-")[0], (0, 3, False))
-            return {"name": name, "gain": gain, "margin": margin, "profile": self.state["profile"]["exam"], "accepted": accepted}
+            return {"name": name, "gain": gain, "margin": margin, "profile": self.state["profile"]["exam"], "accepted": accepted, "pairs": 700, "file": str(self.home / f"{name}.json")}
 
         def step(self, item, step, out, names):
             self.log.append(("step", item["id"]))
@@ -61,6 +61,9 @@ def chain(tmp_path, monkeypatch):
 
     Fake.rounds, Fake.results, Fake.log = {str(main): 680}, {}, []
     monkeypatch.setattr(tc, "BASE", tmp_path / "base.pt")
+    monkeypatch.setattr(tc, "ROOT", tmp_path)
+    monkeypatch.setattr(tc, "RUNS", tmp_path / "runs")
+    monkeypatch.setattr(tc, "LIVE", tmp_path / "live")
 
     def make():
         one = Fake(tmp_path / "chain", config)
@@ -139,13 +142,31 @@ def test_a_clear_step_back_returns_to_the_last_good_save(chain):
     assert Path(c.state["main"]["folder"]).name == "back-960-to-680" and c.state["good"]["round"] == 680
 
 
-def test_a_formal_pass_becomes_the_version_to_beat(chain):
+def test_a_formal_pass_becomes_the_version_to_beat(chain, tmp_path):
     c = chain()
     turns(c, "train")
     c.results |= {"main": (4, 3, None), "formal": (4, 2, True)}
     turns(c, "formal")
     c.turn()
     assert c.state["phase"] == "train" and Path(c.state["rival"]).parent.name == "passed" and Path(c.state["rival"]).is_file()
+    offer = json.loads((tmp_path / "live/candidate.json").read_text(encoding="utf-8"))
+    folder = tmp_path / offer["folder"]
+    assert offer["passed"] and len(offer["sha256"]) == 16 and (folder / "round-1/policy.pt").is_file()
+    assert len(json.loads((folder / "state.json").read_text())["deck"]) == 8
+
+
+def test_an_offer_waits_for_the_live_trial_and_the_weakness_is_told_once(chain, tmp_path):
+    c = chain()
+    tc.write(tmp_path / "live/trial.json", {"state": "compare"})
+    tc.write(tmp_path / "live/training.json", {"weaknesses": [{"id": "a", "name": "甲", "loses": .2, "confidence": "可能有關"}, {"id": "b", "name": "乙", "loses": .3, "confidence": "還不確定"}]})
+    c.state["offer"] = {"sha256": "x"}
+    c.turn()
+    c.weakest()
+    assert not (tmp_path / "live/candidate.json").exists() and c.state["offer"]
+    assert (c.home / "notices.md").read_text(encoding="utf-8").count("實機最明顯的弱點：甲") == 1
+    tc.write(tmp_path / "live/trial.json", {"state": "rejected"})
+    c.turn()
+    assert (tmp_path / "live/candidate.json").is_file() and "offer" not in c.state
 
 
 def test_stopped_twice_asks_for_a_look_and_can_be_retried(chain):
@@ -249,3 +270,58 @@ def test_long_training_is_started_again_after_a_restart_and_after_a_stop_by_luck
     (long / "guard.json").write_text(json.dumps({"iteration": 660, "problems": ["broken"]}))
     c.turn()
     assert len(started) == 1 and c.state["phase"] == "blocked"
+
+
+def test_every_step_back_gets_a_folder_of_its_own(tmp_path, monkeypatch):
+    monkeypatch.setattr(tc, "RUNS", tmp_path)
+    for name in ("latest-400.pt", "snapshot-399.pt", "snapshot-419.pt"):
+        (tmp_path / name).write_text(name)
+    c = tc.Chain(tmp_path / "chain")
+    first, second = (c.folder("back", tmp_path, tmp_path / "latest-400.pt", 400) for _ in range(2))
+    assert first != second and (second / "latest.pt").read_text() == "latest-400.pt"
+    assert [p.name for p in second.glob("snapshot-*")] == ["snapshot-399.pt"]
+
+
+def test_a_full_disk_waits_without_giving_the_item_up(chain):
+    c = chain()
+
+    def full(*_):
+        raise tc.Halt("disk")
+
+    c.step = full
+    turns(c, "blocked")
+    assert c.state["item"] == {"id": "one", "step": 0} and c.state["done"] == {} and c.state["retry"] == "item"
+
+
+def test_an_unfinished_queue_file_is_refused_and_a_removed_one_is_dropped(chain):
+    c = chain()
+    (c.home / "queue").mkdir()
+    (c.home / "queue/a.json").write_text(json.dumps({"id": "new", "title": "new", "kind": "test", "pass_line": "x", "steps": []}))
+    assert "new" not in [i["id"] for i in c.items()]
+    c.save(phase="item", item={"id": "gone", "step": 0})
+    c.turn()
+    assert c.state["phase"] == "pick" and c.state["item"] is None
+
+
+def test_pause_starts_nothing(chain):
+    c = chain()
+    (c.home / "PAUSE").touch()
+    c.turn()
+    assert c.state["phase"] == "pick" and not c.log
+
+
+def test_normal_win_rates_start_again_when_the_levels_change(tmp_path):
+    guard = tc.VERIFY / "hog_cycle/guard.py"
+    if not guard.is_file():
+        pytest.skip("local training tools are missing")
+    kinds = ("current", "everlight", "push_left", "push_right", "rush", "saver", "snapshot", "turtle")
+    steady = {"plays_per_game": 38, "elixir_at_play_mean": 7.4, "gate_prob_mean": .066, "entropy_mean": .074, "reference_kl": .07,
+              "explained_variance": .82, "opponent_plays_per_game": 27, "games": 80, "faults": 0}
+    rows = [steady | {"iteration": i, "wins": 8 * w, "opponent_results": {k: {"win": w, "loss": 10 - w} for k in kinds}}
+            for i, w in ((i, 4 if i < 200 else 1) for i in range(330))]
+    c = tc.Chain(tmp_path / "chain")
+    (tmp_path / "starts.txt").write_text("0\n200\n")
+    (tmp_path / "profiles.txt").write_text("0 old\n200 old\n")
+    assert len(c.problems(tmp_path, rows, "old")) == 9
+    (tmp_path / "profiles.txt").write_text("0 old\n200 live\n")
+    assert c.problems(tmp_path, rows, "live") == [] == c.problems(tmp_path, rows[:250], "live")

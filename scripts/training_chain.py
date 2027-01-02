@@ -12,6 +12,7 @@ A file runs/chain/PAUSE stops the work until it is removed.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import importlib.util
 import json
 import math
@@ -24,7 +25,9 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 CHAIN, RUNS, VERIFY = ROOT / "runs/chain", ROOT / "runs/crforge", ROOT / "runs/verify"
+LIVE = ROOT / "runs/live_loop"  # Files shared with the thread that plays the live matches.
 CONFIG = ROOT / "configs/training_chain.json"
+sys.path[:0] = [str(ROOT), str(ROOT / "src")]
 BASE = RUNS / "deck_hog/ppo_v4/block-5.pt"
 LONG = RUNS / "deck_hog_cycle/long_v1"
 PYTHON = [sys.executable, "-u"]
@@ -44,6 +47,10 @@ STALL_S, FREE_GB = 40 * 60, 5
 
 class NeedsJudgement(Exception):
     """This step cannot go on without a look by the person or Claude in charge."""
+
+
+class Halt(NeedsJudgement):
+    """The computer is in trouble, not the step: everything waits and nothing is given up."""
 
 
 class Paused(Exception):
@@ -153,9 +160,10 @@ class Chain:
         for path in sorted((self.home / "queue").glob("*.json")):
             try:
                 item = read(path)
-                assert {"id", "title", "kind", "pass_line"} <= item.keys() and item["id"] not in {i["id"] for i in self.config["items"] + more}
+                needed = {"id", "title", "kind", "pass_line"} | ({"steps", "decide", "adopt"} if item["kind"] == "test" and not item.get("blocked_by") else set())
+                assert needed <= item.keys() and item["kind"] in ("test", "report") and item["id"] not in {i["id"] for i in self.config["items"] + more}
                 more.append(item)
-            except (ValueError, AssertionError) as error:
+            except (ValueError, KeyError, TypeError, AssertionError) as error:
                 self.tell(f"待試清單讀不懂 {path.name}：{error!r}", once=f"queue-{path.name}-{path.stat().st_mtime_ns}")
         return self.config["items"] + more
 
@@ -171,7 +179,7 @@ class Chain:
         if (self.home / "PAUSE").exists():
             raise Paused
         if shutil.disk_usage(ROOT).free < FREE_GB << 30:
-            raise NeedsJudgement(f"硬碟剩不到 {FREE_GB} GB")
+            raise Halt(f"硬碟剩不到 {FREE_GB} GB")
         Path(log).parent.mkdir(parents=True, exist_ok=True)
         environment = {k: v for k, v in os.environ.items() if k != "CHAIN_MODE"} | {"CHAIN_PROFILE": profile, "PYTHONPATH": "src;.", "PYTHONUTF8": "1"}
         with open(log, "a", encoding="utf-8") as out:
@@ -194,9 +202,11 @@ class Chain:
 
     def folder(self, name, source, latest, before) -> Path:
         """A new folder that goes on from a save. The older selves are shared with the old folder, not copied."""
-        out = RUNS / "deck_hog_cycle/chain" / name
-        if (out / "latest.pt").is_file():
-            return out
+        home, again = RUNS / "deck_hog_cycle/chain", 1
+        out = home / name
+        while (out / "latest.pt").is_file():  # Going back to the same round twice must not end up in the version that failed.
+            again += 1
+            out = home / f"{name}-{again}"
         out.mkdir(parents=True, exist_ok=True)
         for one in Path(source).glob("snapshot-*.pt"):
             if int(one.stem.split("-")[1]) < before and not (out / one.name).exists():
@@ -221,6 +231,8 @@ class Chain:
                 return None
             with open(folder / "starts.txt", "a") as out:
                 out.write(f"{start}\n")
+            with open(folder / "profiles.txt", "a") as out:
+                out.write(f"{start} {profile}\n")
             differs = (["--differs", LEVELS] if profile != "old" else []) + (["--differs", GUEST] if "--guest" in extra else [])
             began, seen = time.time(), [None]
 
@@ -264,22 +276,26 @@ class Chain:
         finally:
             sys.argv = kept
         starts = [int(x) for x in (Path(folder) / "starts.txt").read_text().split()]
-        steady = [r for r in rows if not any(s <= r["iteration"] < s + 10 for s in starts)]
+        since = None
+        for line in (Path(folder) / "profiles.txt").read_text().splitlines():  # Other levels make another normal.
+            at, name = line.split()
+            since = (int(at), name) if since is None or since[1] != name else since
+        steady = [r for r in rows if r["iteration"] >= since[0] and not any(s <= r["iteration"] < s + 10 for s in starts)]
         lucky = [int(x) for x in (Path(folder) / "luck.txt").read_text().split()] if (Path(folder) / "luck.txt").is_file() else []
-        kinds, line = {}, None
+        kinds, floor = {}, None
         if Path(folder) != LONG and len(steady) >= 100:
             first = steady[:80]
             for kind in guard.NORMAL:
                 n = sum(sum(r["opponent_results"].get(kind, {}).values()) for r in first)
                 kinds[kind] = sum(r["opponent_results"].get(kind, {}).get("win", 0) for r in first) / max(1, n)
-            line = .75 * sum(r["wins"] for r in first) / max(1, sum(r["games"] for r in first))
+            floor = .75 * sum(r["wins"] for r in first) / max(1, sum(r["games"] for r in first))
         elif profile == "old":
             kinds = guard.NORMAL
         guard.NORMAL = kinds
-        found = [p for p in guard.problems(rows, starts) if not p.endswith("below 17%") or (line is None and profile == "old")]
+        found = [p for p in guard.problems(rows, starts) if not p.endswith("below 17%") or (floor is None and profile == "old")]
         last = steady[-20:]
-        if line and len(last) == 20 and (rate := sum(r["wins"] for r in last) / max(1, sum(r["games"] for r in last))) < line:
-            found.append(f"wins {rate:.1%}, normal {line / .75:.1%}")
+        if floor and len(last) == 20 and (rate := sum(r["wins"] for r in last) / max(1, sum(r["games"] for r in last))) < floor:
+            found.append(f"wins {rate:.1%}, normal {floor / .75:.1%}")
         # After a stop that was luck the same 20 rounds must not stop it again.
         return [p for p in found if not (" against " in p and lucky and rows[-1]["iteration"] < lucky[-1] + 20)]
 
@@ -299,7 +315,8 @@ class Chain:
         report = read(out)
         gain, games = report["results"][0]["gain"]["all"], [r["valid_games"] + r["faults"] for r in report["results"][:2]]
         if sum(r["faults"] for r in report["results"][:2]) > .01 * sum(games):
-            raise NeedsJudgement(f"考試壞掉的對局超過 1%：{out}")
+            os.replace(out, bad := out.with_name(f"{out.stem}-faulty-{int(time.time())}.json"))  # A retry plays it again.
+            raise NeedsJudgement(f"考試壞掉的對局超過 1%：{bad}")
         return {"name": name, "gain": round(100 * gain["mean"], 1), "margin": round(100 * gain["margin_95"], 1), "pairs": gain["pairs"],
                 "profile": profile, "accepted": report["results"][0].get("accepted"), "file": str(out)}
 
@@ -409,8 +426,41 @@ class Chain:
         passed.parent.mkdir(exist_ok=True)
         shutil.copy(good["policy"], passed)
         self.state["rival"] = str(passed)
-        self.tell(f"新版過了正式考試：{found['gain']:+.1f} ± {found['margin']:.1f}，存在 {passed}。要不要換到實機由人安排，之後改成要打贏這一版")
+        text = f"對前一版 {found['gain']:+.1f} ± {found['margin']:.1f} 個百分點，{found['pairs']} 組模擬對局"
+        self.tell(f"新版過了正式考試：{text}，存在 {passed}。之後改成要打贏這一版")
+        self.offer(passed, good["round"], text, found["file"])
         return "train"
+
+    def offer(self, passed, at, text, report):
+        """Put the version where the live side looks for it. That side tries it in real matches and decides."""
+        from training.crforge_rl.decks import FOCUS_DECKS
+        folder = RUNS / "deck_hog_cycle" / f"live_{passed.stem}"
+        (folder / "round-1").mkdir(parents=True, exist_ok=True)
+        shutil.copy(passed, folder / "round-1/policy.pt")
+        if (checked := Path(report).with_name(f"{Path(report).stem}-live-check.json")).is_file():
+            shutil.copy(checked, folder / "round-1/live-check.json")
+        write(folder / "state.json", {"best_round": 1, "deck": list(FOCUS_DECKS["hog_cycle"].cards)})
+        # The view is the one it was examined with.
+        self.state["offer"] = {"folder": folder.relative_to(ROOT).as_posix(), "sha256": hashlib.sha256(passed.read_bytes()).hexdigest()[:16],
+                               "round": at, "full_view": True, "lead_tower_up": False, "plain_own_hand": False, "exam": text, "passed": True}
+        self.send_offer()
+
+    def send_offer(self):
+        """Never during a live trial: then the offer waits, and a newer version takes its place."""
+        if not self.state.get("offer"):
+            return
+        if (read(LIVE / "trial.json") or {}).get("state") in ("smoke", "compare"):
+            self.tell("實機正在試打別的版本，新版先等", once=f"wait-{self.state['offer']['sha256']}")
+            return
+        write(LIVE / "candidate.json", self.state.pop("offer"))
+
+    def weakest(self):
+        """Tell once what the newest live matches show; a cause has to be made in the simulator before it can be practised."""
+        found = read(LIVE / "training.json") or {}
+        likely = [w for w in found.get("weaknesses", ()) if w.get("confidence") in ("確定有關", "可能有關")]
+        if likely:
+            top = max(likely, key=lambda w: w.get("loses") or 0)
+            self.tell(f"實機最明顯的弱點：{top['name']}，少贏 {100 * top['loses']:.0f} 個百分點（{top['confidence']}，不等於造成）。要先寫出能重現的局面才能練", once=f"weak-{top['id']}-{top['confidence']}")
 
     def fits(self, item) -> bool:
         when = item.get("when")
@@ -426,6 +476,7 @@ class Chain:
 
     def pick(self):
         """The first thing on the list that was not done and can be started; otherwise more practice."""
+        self.weakest()
         for item in self.items():
             if item["id"] in self.state["done"] or (self.state["review"] and item["kind"] != "report"):
                 continue
@@ -452,7 +503,8 @@ class Chain:
 
     def item(self):
         here = self.state["item"]
-        item = next(i for i in self.items() if i["id"] == here["id"])
+        if (item := self.listed(here)) is None:
+            return "pick"
         if item["kind"] == "levels":
             return self.set_levels(item)
         out = self.home / "items" / item["id"]
@@ -469,6 +521,8 @@ class Chain:
                 self.finish(item, f"做完，結果在 {out}")
                 return "pick"
             useful, text = self.decide(item, out, names)
+        except Halt:
+            raise
         except NeedsJudgement as error:
             self.finish(item, f"停下，要人看：{error}")
             return "train"
@@ -520,7 +574,7 @@ class Chain:
 
     def versus(self, out, step, names) -> dict:
         """How much harder the seeker is for the frozen version than each present opponent, in the same battles."""
-        report = out / f"{step['name']}.json"
+        report, profile = out / f"{step['name']}.json", self.state["profile"]["train"]  # The levels it was trained at.
         past = out / "past.pt"
         if not past.is_file():
             import torch
@@ -538,7 +592,8 @@ class Chain:
                 break
             self.beat(f"考試 {step['name']}")
             self.run([*PYTHON, ROOT / "scripts/chain_run.py", "versus", "--weights", seeker, "--account", target, "--also", past, BASE, "--opponents", target, *MATCH,
-                      "--full-view", target, seeker, past, "--pairs", step["pairs"], "--seed", 22000 + int(step["name"][-1]), "--workers", 6, "--out", report], report.with_suffix(".log"))
+                      "--full-view", target, seeker, past, "--pairs", step["pairs"], "--seed", 22000 + int(step["name"][-1]), "--workers", 6,
+                      *(["--differs", LEVELS] if profile != "old" else []), "--out", report], report.with_suffix(".log"), profile=profile)
         if not report.is_file():
             raise NeedsJudgement(f"考試開不起來：{report.with_suffix('.log')}")
         return harder(read(report))
@@ -562,6 +617,14 @@ class Chain:
                 raise NeedsJudgement(f"判斷程式沒有結果：{done.stderr[-300:]}") from None
         raise NeedsJudgement(f"不認得的判斷 {rule}")
 
+    def listed(self, here):
+        """The item that is being tried, or None when somebody took it off the list."""
+        item = next((i for i in self.items() if i["id"] == here["id"]), None)
+        if item is None:
+            self.tell(f"「{here['id']}」已經不在清單裡，不做了")
+            self.state["item"] = None
+        return item
+
     def set_levels(self, item):
         rates, profile = deck_rates(), self.state["profile"]
         if not rates:
@@ -577,7 +640,8 @@ class Chain:
     def trial(self):
         """Practise with the change in a folder of its own; the main line stays where it was."""
         here, good = self.state["item"], self.state["good"]
-        item = next(i for i in self.items() if i["id"] == here["id"])
+        if (item := self.listed(here)) is None:
+            return "pick"
         if "folder" not in here:
             here |= {"folder": str(self.folder(f"trial-{item['id']}-{good['round']}", good["folder"], good["latest"], good["round"])),
                      "before": good["policy"], "target": good["round"] + item.get("rounds", self.config["rounds"]), "seed": self.seed(40000)}
@@ -594,7 +658,8 @@ class Chain:
 
     def trial_exam(self):
         here = self.state["item"]
-        item = next(i for i in self.items() if i["id"] == here["id"])
+        if (item := self.listed(here)) is None:
+            return "pick"
         new = self.frozen(here["folder"], here["target"])
         found = self.exam(f"trial-{item['id']}-{here['seed']}", new, here["before"], self.config["trial_pairs"], here["seed"])
         text = f"{found['gain']:+.1f} ± {found['margin']:.1f}"
@@ -614,11 +679,14 @@ class Chain:
     def turn(self):
         """One step of the chain; its end is saved before the next begins."""
         phase = self.state["phase"]
+        if (self.home / "PAUSE").exists():
+            self.beat("暫停中")
+            time.sleep(self.poll)
+            return
+        self.send_offer()
         try:
             following = {"exam": self.exam_main}.get(phase, getattr(self, phase, None))()
         except Paused:
-            self.beat("暫停中")
-            time.sleep(self.poll)
             return
         except NeedsJudgement as error:
             self.tell(f"要人看：{error}")
@@ -681,7 +749,14 @@ def stop_tree(pid):
 
 
 def clear_orphans():
-    """Steps left by a chain that was closed: they hold the graphics card and nobody reads their result."""
+    """Steps left by a chain that was closed: they hold the graphics card and nobody reads their result.
+
+    While long.sh lives, the exam and the deck comparison are its own.
+    """
+    if running("long.sh"):
+        return
+    for script in ("after_exam.sh", "easier.sh", "go.sh", "go_easier.sh", "run_decks.py", "run_easier.py"):
+        stop_script(script)
     stop_script("chain_run.py")
 
 
